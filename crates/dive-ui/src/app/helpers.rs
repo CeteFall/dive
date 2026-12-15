@@ -1,0 +1,492 @@
+use base64::Engine as _;
+use chrono::{DateTime, Local, Utc};
+use dive_proto::{
+    ImageAttachment, ProjectEntry, ProviderCategory, ProviderProfile, ProviderProtocol,
+    ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, ThreadId, ThreadSummary, ToolCall,
+    ToolResult, TurnStreamChunk, WhaleId, find_provider_preset,
+};
+use gpui::{Image, ImageFormat};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
+
+pub const SIDEBAR_FULL_WIDTH: f32 = 252.0;
+pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_PENDING_IMAGES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Keybindings,
+    Models,
+    Ocean,
+}
+
+impl SettingsTab {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Keybindings => "Keybindings",
+            Self::Models => "Models",
+            Self::Ocean => "Ocean & Dive",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageStyle {
+    Standard,
+    Subtle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarViewMode {
+    Projects,
+    Sessions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAnchor {
+    Sidebar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidePanelTab {
+    Changes,
+    Activity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerPopover {
+    ProviderModel,
+    Effort,
+    Sandbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderPresetFilter {
+    All,
+    Cloud,
+    Gateway,
+    Local,
+}
+
+impl ProviderPresetFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Cloud, Self::Gateway, Self::Local];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Cloud => "Cloud",
+            Self::Gateway => "Gateways",
+            Self::Local => "Local",
+        }
+    }
+
+    pub fn matches(self, category: ProviderCategory) -> bool {
+        match self {
+            Self::All => true,
+            Self::Cloud => category == ProviderCategory::Cloud,
+            Self::Gateway => category == ProviderCategory::Gateway,
+            Self::Local => category == ProviderCategory::Local,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GitChangedFile {
+    pub status: String,
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalEntry {
+    pub command: String,
+    pub cwd_display: String,
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub running: bool,
+}
+
+pub enum TerminalEvent {
+    Output(String),
+    Cwd(PathBuf),
+    Finished(Option<i32>),
+}
+
+pub struct PendingImage {
+    pub id: u64,
+    pub attachment: ImageAttachment,
+    pub preview: Arc<Image>,
+}
+
+pub struct LiveToolEntry {
+    pub call: ToolCall,
+    pub result: Option<ToolResult>,
+    pub started_at: Instant,
+    pub completed_at: Option<Instant>,
+}
+
+pub struct ActiveStreamState {
+    pub thread_id: ThreadId,
+    pub started_at: Instant,
+    pub reasoning_full: String,
+    pub reasoning_shown_chars: usize,
+    pub content_full: String,
+    pub content_shown_chars: usize,
+    pub live_tools: Vec<LiveToolEntry>,
+    pub reasoning_expanded: bool,
+    pub rx: mpsc::Receiver<TurnStreamChunk>,
+}
+
+impl ActiveStreamState {
+    pub fn drain_and_advance(&mut self) -> (bool, Option<ThreadSummary>, bool) {
+        let mut changed = false;
+        let mut title_updated = None;
+        let mut title_generating = false;
+
+        while let Ok(chunk) = self.rx.try_recv() {
+            changed = true;
+            match chunk {
+                TurnStreamChunk::StepStarted { step } => {
+                    if step > 0
+                        && !self.reasoning_full.is_empty()
+                        && !self.reasoning_full.ends_with("\n\n")
+                    {
+                        self.reasoning_full.push_str("\n\n");
+                    }
+                }
+                TurnStreamChunk::ReasoningDelta(d) => self.reasoning_full.push_str(&d),
+                TurnStreamChunk::ContentDelta(d) => self.content_full.push_str(&d),
+                TurnStreamChunk::ToolInvoked(call) => self.live_tools.push(LiveToolEntry {
+                    call,
+                    result: None,
+                    started_at: Instant::now(),
+                    completed_at: None,
+                }),
+                TurnStreamChunk::ToolCompleted(res) => {
+                    if let Some(entry) = self
+                        .live_tools
+                        .iter_mut()
+                        .rev()
+                        .find(|t| t.call.id == res.tool_call_id && t.result.is_none())
+                    {
+                        entry.result = Some(res);
+                        entry.completed_at = Some(Instant::now());
+                    }
+                }
+                TurnStreamChunk::TitleGenerating => title_generating = true,
+                TurnStreamChunk::TitleUpdated(s) => title_updated = Some(s),
+            }
+        }
+
+        let r_total = self.reasoning_full.chars().count();
+        if self.reasoning_shown_chars < r_total {
+            let rem = r_total - self.reasoning_shown_chars;
+            self.reasoning_shown_chars += (rem / 4).max(3).min(rem);
+            changed = true;
+        }
+        let c_total = self.content_full.chars().count();
+        if self.content_shown_chars < c_total {
+            let rem = c_total - self.content_shown_chars;
+            self.content_shown_chars += (rem / 5).max(2).min(rem);
+            changed = true;
+        }
+        (changed, title_updated, title_generating)
+    }
+}
+
+pub struct TitleRewriteAnim {
+    old_chars: Vec<char>,
+    new_chars: Vec<char>,
+    started_at: Instant,
+    erase_ms: f32,
+    type_ms: f32,
+}
+
+impl TitleRewriteAnim {
+    pub fn new(old_title: &str, new_title: &str) -> Self {
+        let old_chars: Vec<char> = old_title.chars().collect();
+        let new_chars: Vec<char> = new_title.chars().collect();
+        Self {
+            erase_ms: (old_chars.len() as f32 * 10.0).clamp(160.0, 280.0),
+            type_ms: (new_chars.len() as f32 * 12.0).clamp(200.0, 380.0),
+            old_chars,
+            new_chars,
+            started_at: Instant::now(),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.started_at.elapsed().as_secs_f32() * 1000.0 >= self.erase_ms + self.type_ms + 80.0
+    }
+
+    pub fn sample(&self) -> (String, bool, bool) {
+        let elapsed_ms = self.started_at.elapsed().as_secs_f32() * 1000.0;
+        if elapsed_ms < self.erase_ms {
+            let keep = ((1.0 - ease_in_quad(elapsed_ms / self.erase_ms))
+                * self.old_chars.len() as f32)
+                .round() as usize;
+            (self.old_chars.iter().take(keep).collect(), true, false)
+        } else if elapsed_ms < self.erase_ms + self.type_ms {
+            let show = (ease_out_cubic((elapsed_ms - self.erase_ms) / self.type_ms)
+                * self.new_chars.len() as f32)
+                .round() as usize;
+            (self.new_chars.iter().take(show).collect(), true, true)
+        } else {
+            (self.new_chars.iter().collect(), false, true)
+        }
+    }
+}
+
+pub fn format_message_timestamp(ts: DateTime<Utc>) -> String {
+    let local = ts.with_timezone(&Local);
+    if local.date_naive() == Local::now().date_naive() {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%m/%d %H:%M").to_string()
+    }
+}
+
+pub fn format_relative_active_time(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - updated_at).num_seconds();
+    if secs < 60 {
+        "now".into()
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else if secs < 86_400 * 7 {
+        format!("{}d", secs / 86_400)
+    } else if secs < 86_400 * 30 {
+        format!("{}w", secs / (86_400 * 7))
+    } else if secs < 86_400 * 365 {
+        format!("{}mo", secs / (86_400 * 30))
+    } else {
+        format!("{}y", secs / (86_400 * 365))
+    }
+}
+
+pub fn thread_matches_search_query(
+    thread: &ThreadSummary,
+    projects: &[ProjectEntry],
+    query_lower: &str,
+) -> bool {
+    if query_lower.is_empty()
+        || thread.title.to_ascii_lowercase().contains(query_lower)
+        || thread
+            .id
+            .0
+            .to_string()
+            .to_ascii_lowercase()
+            .contains(query_lower)
+    {
+        return true;
+    }
+    thread.worktree.as_deref().is_some_and(|wt| {
+        wt.to_ascii_lowercase().contains(query_lower)
+            || projects
+                .iter()
+                .any(|p| p.path == wt && p.name.to_ascii_lowercase().contains(query_lower))
+    })
+}
+
+pub fn provider_is_local_no_key(p: &ProviderProfile) -> bool {
+    p.preset_id
+        .as_deref()
+        .and_then(find_provider_preset)
+        .is_some_and(|preset| !preset.requires_api_key)
+}
+
+pub fn provider_brand_color(provider: Option<&ProviderProfile>) -> u32 {
+    match provider.map(|p| p.preset_id.as_deref().unwrap_or(p.id.as_str())) {
+        Some("openai") => 0x34d399,
+        Some("anthropic") => 0xf59e0b,
+        Some("gemini") => 0x818cf8,
+        Some("openrouter") => 0xa78bfa,
+        Some("xai") => 0xe5e7eb,
+        Some("groq") => 0xfb923c,
+        Some("moonshot") => 0x60a5fa,
+        Some("zhipu") => 0x3b82f6,
+        Some("dashscope") => 0x8b5cf6,
+        Some("siliconflow") => 0xec4899,
+        _ => 0x38bdf8,
+    }
+}
+
+pub fn default_runtime_settings() -> RuntimeSettingsSnapshot {
+    RuntimeSettingsSnapshot {
+        providers: vec![ProviderProfile {
+            id: "deepseek".into(),
+            name: "DeepSeek".into(),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: "https://api.deepseek.com/v1".into(),
+            has_api_key: false,
+            models: vec!["deepseek-reasoner".into(), "deepseek-chat".into()],
+            preset_id: Some("deepseek".into()),
+        }],
+        active_provider_id: "deepseek".into(),
+        active_model: "deepseek-reasoner".into(),
+        reasoning_effort: ReasoningEffort::Medium,
+        sandbox_mode: SandboxMode::WorktreeOnly,
+        projects: vec![],
+        active_project_id: None,
+    }
+}
+
+pub fn shorten_home_path(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() && path.starts_with(&home) {
+            return format!("~{}", &path[home.len()..]);
+        }
+    }
+    path.to_string()
+}
+
+pub fn attachment_cache_key(att: &ImageAttachment) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    att.media_type.hash(&mut h);
+    att.data_base64.len().hash(&mut h);
+    att.data_base64[..att.data_base64.len().min(256)].hash(&mut h);
+    att.data_base64[att.data_base64.len().saturating_sub(256)..].hash(&mut h);
+    h.finish()
+}
+
+pub fn detect_image_format(path: Option<&Path>, bytes: &[u8]) -> Option<(ImageFormat, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((ImageFormat::Png, "image/png"));
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some((ImageFormat::Jpeg, "image/jpeg"));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some((ImageFormat::Gif, "image/gif"));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some((ImageFormat::Webp, "image/webp"));
+    }
+    if bytes.starts_with(b"BM") {
+        return Some((ImageFormat::Bmp, "image/bmp"));
+    }
+    match path?.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some((ImageFormat::Png, "image/png")),
+        "jpg" | "jpeg" => Some((ImageFormat::Jpeg, "image/jpeg")),
+        "webp" => Some((ImageFormat::Webp, "image/webp")),
+        "gif" => Some((ImageFormat::Gif, "image/gif")),
+        "bmp" => Some((ImageFormat::Bmp, "image/bmp")),
+        "tif" | "tiff" => Some((ImageFormat::Tiff, "image/tiff")),
+        _ => None,
+    }
+}
+
+pub fn load_image_from_path(path: &Path, id: u64) -> Result<PendingImage, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Failed to read `{}`: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("Image `{}` is empty.", path.display()));
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Image `{}` exceeds the 20 MB limit ({:.1} MB).",
+            path.display(),
+            bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let (format, media_type) = detect_image_format(Some(path), &bytes).ok_or_else(|| {
+        format!(
+            "Unsupported image format: `{}` (PNG, JPEG, WebP, GIF supported).",
+            path.display()
+        )
+    })?;
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty());
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(PendingImage {
+        id,
+        attachment: ImageAttachment {
+            media_type: media_type.to_string(),
+            data_base64,
+            filename,
+        },
+        preview: Arc::new(Image { format, bytes, id }),
+    })
+}
+
+pub fn pending_from_gpui_image(image: Image, id: u64, index: usize) -> Result<PendingImage, String> {
+    if image.bytes.is_empty() {
+        return Err("Clipboard image is empty.".into());
+    }
+    if image.bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Clipboard image exceeds the 20 MB limit ({:.1} MB).",
+            image.bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let (format, media_type) = detect_image_format(None, &image.bytes)
+        .unwrap_or((image.format, image.format.mime_type()));
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+    Ok(PendingImage {
+        id,
+        attachment: ImageAttachment {
+            media_type: media_type.to_string(),
+            data_base64,
+            filename: Some(format!("pasted-{}.{}", index + 1, format.extension())),
+        },
+        preview: Arc::new(Image {
+            format,
+            bytes: image.bytes,
+            id,
+        }),
+    })
+}
+
+pub fn decode_attachment_preview(att: &ImageAttachment) -> Option<Arc<Image>> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(att.data_base64.trim())
+        .ok()?;
+    let format = ImageFormat::from_mime_type(&att.media_type)
+        .or_else(|| detect_image_format(None, &bytes).map(|(f, _)| f))?;
+    Some(Arc::new(Image {
+        format,
+        bytes,
+        id: attachment_cache_key(att),
+    }))
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+pub fn ease_in_quad(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t
+}
+
+pub fn anim_progress(started: Option<Instant>, duration_ms: f32) -> f32 {
+    started.map_or(1.0, |t0| {
+        ease_out_cubic((t0.elapsed().as_secs_f32() * 1000.0) / duration_ms)
+    })
+}
+
+pub fn parse_hex_color(s: &str) -> Option<u32> {
+    let t = s.trim().trim_start_matches('#');
+    (t.len() == 6).then(|| u32::from_str_radix(t, 16).ok()).flatten()
+}
+
+pub fn peer_accent_from_id(id: &WhaleId) -> u32 {
+    const PALETTE: [u32; 6] = [0x34d399, 0x38bdf8, 0xa78bfa, 0xfbbf24, 0xf472b6, 0x2dd4bf];
+    let h = id
+        .0
+        .bytes()
+        .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+    PALETTE[h % PALETTE.len()]
+}
+
+pub fn take_chars(s: &str, count: usize) -> String {
+    s.chars().take(count).collect()
+}

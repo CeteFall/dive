@@ -1405,7 +1405,6 @@ dependencies = [
 name = "dive-auth"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "chrono",
  "dive-proto",
  "ed25519-dalek 2.2.0",
@@ -1528,7 +1527,6 @@ dependencies = [
  "dive-proto",
  "dive-sandbox",
  "dive-store",
- "dive-workspace",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

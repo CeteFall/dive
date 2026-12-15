@@ -1,0 +1,475 @@
+mod actions;
+mod helpers;
+mod overlays;
+mod panels;
+mod settings;
+mod sidebar;
+mod ui_kit;
+mod workspace;
+
+use crate::composer_triggers::{ActiveTrigger, CompletionCandidate, SkillEntry, discover_skills};
+use crate::ipc_client::IpcClient;
+use crate::keybindings::{KeybindingAction, KeybindingStore};
+use crate::text_input::{
+    InputChangedEvent, InputNavEvent, InputPasteImageEvent, InputSubmitEvent, TextInput,
+};
+use dive_proto::{
+    ApprovalDecision, ApprovalRequest, CapabilityGrant, IslandEndpoint, PresenceEvent,
+    ProviderProtocol, RuntimeSettingsSnapshot, ThreadEvent, ThreadId, ThreadSummary, WhaleProfile,
+};
+use gpui::{
+    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, KeyBinding, ScrollHandle,
+    SharedString, Window, actions, div, prelude::*, rgb,
+};
+use helpers::*;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::time::Instant;
+
+actions!(
+    dive_workspace,
+    [
+        NewThread,
+        FocusSessionSearch,
+        ToggleSettings,
+        ToggleSidebar,
+        ToggleTerminal,
+        ToggleSidePanel,
+        FocusComposer,
+        ToggleMessageStyle,
+        EscapeAction,
+        PrevThread,
+        NextThread,
+        SelectSlot1,
+        SelectSlot2,
+        SelectSlot3,
+        SelectSlot4,
+        RefreshDaemon,
+        CloseWindow,
+    ]
+);
+
+pub fn bind_workspace_keys(cx: &mut App, kb: &KeybindingStore) {
+    let cmd_k_taken = KeybindingAction::ALL
+        .into_iter()
+        .any(|a| kb.binding(a).eq_ignore_ascii_case("cmd-k"));
+    let mut bindings = vec![
+        KeyBinding::new("escape", EscapeAction, None),
+        KeyBinding::new("ctrl-shift-tab", PrevThread, None),
+        KeyBinding::new("ctrl-tab", NextThread, None),
+        KeyBinding::new("cmd-1", SelectSlot1, None),
+        KeyBinding::new("cmd-2", SelectSlot2, None),
+        KeyBinding::new("cmd-3", SelectSlot3, None),
+        KeyBinding::new("cmd-4", SelectSlot4, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+    ];
+    if !cmd_k_taken {
+        bindings.push(KeyBinding::new("cmd-k", FocusComposer, None));
+    }
+
+    let dynamic: [(KeybindingAction, Box<dyn gpui::Action>); 11] = [
+        (KeybindingAction::NewThread, Box::new(NewThread)),
+        (KeybindingAction::SearchSessions, Box::new(FocusSessionSearch)),
+        (KeybindingAction::ToggleSettings, Box::new(ToggleSettings)),
+        (KeybindingAction::ToggleSidebar, Box::new(ToggleSidebar)),
+        (KeybindingAction::ToggleTerminal, Box::new(ToggleTerminal)),
+        (KeybindingAction::ToggleSidePanel, Box::new(ToggleSidePanel)),
+        (KeybindingAction::FocusComposer, Box::new(FocusComposer)),
+        (KeybindingAction::ToggleMessageStyle, Box::new(ToggleMessageStyle)),
+        (KeybindingAction::PrevThread, Box::new(PrevThread)),
+        (KeybindingAction::NextThread, Box::new(NextThread)),
+        (KeybindingAction::RefreshDaemon, Box::new(RefreshDaemon)),
+    ];
+
+    for (action_id, action_box) in dynamic {
+        let loaded = KeyBinding::load(kb.binding(action_id), action_box.boxed_clone(), None, false, None, cx)
+            .or_else(|_| KeyBinding::load(action_id.default_binding(), action_box, None, false, None, cx));
+        if let Ok(binding) = loaded {
+            bindings.push(binding);
+        }
+    }
+    cx.bind_keys(bindings);
+}
+
+pub struct DiveApp {
+    focus_handle: FocusHandle,
+    ipc: IpcClient,
+    managed_daemon: Option<Child>,
+
+    // Navigation & preferences
+    settings_open: Option<SettingsTab>,
+    sidebar_open: bool,
+    sidebar_width_px: f32,
+    sidebar_anim: Option<(f32, f32, Instant)>,
+    sidebar_view_mode: SidebarViewMode,
+    collapsed_projects: HashSet<String>,
+    show_archived: bool,
+    thread_menu: Option<(ThreadId, MenuAnchor)>,
+    thread_menu_y: f32,
+    composer_popover: Option<ComposerPopover>,
+    project_menu_open: bool,
+    renaming_thread: Option<ThreadId>,
+    generating_title: Option<ThreadId>,
+    message_style: MessageStyle,
+    expand_reasoning_by_default: bool,
+    expanded_items: HashSet<usize>,
+    scroll_handle: ScrollHandle,
+
+    // Live daemon state
+    daemon_online: bool,
+    initial_sync_done: bool,
+    loading_thread: Option<ThreadId>,
+    profile: Option<WhaleProfile>,
+    islands: Vec<IslandEndpoint>,
+    presence: Vec<PresenceEvent>,
+    threads: Vec<ThreadSummary>,
+    active_thread: Option<ThreadId>,
+    events: Vec<ThreadEvent>,
+    peers: Vec<CapabilityGrant>,
+    approvals: Vec<(ApprovalRequest, ApprovalDecision)>,
+    runtime_settings: RuntimeSettingsSnapshot,
+    editing_provider_id: Option<String>,
+    editing_provider_protocol: ProviderProtocol,
+    editing_provider_preset_id: Option<String>,
+    provider_preset_filter: ProviderPresetFilter,
+    fetching_provider_models: bool,
+    discovered_models: Vec<String>,
+
+    // Streaming & animations
+    streaming: Option<ActiveStreamState>,
+    active_stream_cancel: Option<Arc<AtomicBool>>,
+    title_anims: HashMap<ThreadId, TitleRewriteAnim>,
+    modal_opened_at: Option<Instant>,
+    popover_opened_at: Option<Instant>,
+    project_menu_opened_at: Option<Instant>,
+    menu_opened_at: Option<Instant>,
+    toast_shown_at: Option<Instant>,
+    anim_epoch: Instant,
+    anim_loop_active: bool,
+
+    // Interactive inputs
+    prompt_input: Entity<TextInput>,
+    sidebar_search_input: Entity<TextInput>,
+    sidebar_search_query: String,
+    rename_input: Entity<TextInput>,
+    peer_input: Entity<TextInput>,
+    provider_name_input: Entity<TextInput>,
+    api_key_input: Entity<TextInput>,
+    base_url_input: Entity<TextInput>,
+    model_input: Entity<TextInput>,
+
+    // Images & hover/nav state
+    pending_images: Vec<PendingImage>,
+    image_preview_cache: HashMap<u64, Arc<Image>>,
+    lightbox_image: Option<(Arc<Image>, Option<String>)>,
+    next_image_id: u64,
+    hovered_thread: Option<ThreadId>,
+    hovered_message: Option<usize>,
+    copied_message: Option<(usize, Instant)>,
+    hovered_nav_turn: Option<usize>,
+    last_jumped_turn: Option<usize>,
+
+    // Keybindings
+    keybindings: KeybindingStore,
+    recording_keybinding: Option<KeybindingAction>,
+
+    // Bottom Terminal (⌘J)
+    terminal_open: bool,
+    terminal_cwd: PathBuf,
+    terminal_entries: Vec<TerminalEntry>,
+    terminal_history: Vec<String>,
+    terminal_history_idx: Option<usize>,
+    terminal_input: Entity<TextInput>,
+    terminal_scroll: ScrollHandle,
+    terminal_rx: Option<mpsc::Receiver<TerminalEvent>>,
+    terminal_running_pid: Option<u32>,
+
+    // Right Side Panel (Changes & Activity)
+    side_panel_open: bool,
+    side_panel_tab: SidePanelTab,
+    git_branch: Option<String>,
+    git_changes: Vec<GitChangedFile>,
+    selected_diff_file: Option<String>,
+    selected_diff_text: String,
+    loading_git_changes: bool,
+    loading_git_diff: bool,
+
+    // Composer autocomplete (@ files, $ skills, / commands)
+    composer_trigger: Option<ActiveTrigger>,
+    composer_candidates: Vec<CompletionCandidate>,
+    composer_selected_idx: usize,
+    project_files_cache: Vec<String>,
+    project_files_root: Option<PathBuf>,
+    skills_cache: Vec<SkillEntry>,
+
+    auto_start_attempted: bool,
+    llm_synced_once: bool,
+    sending_prompt: bool,
+    toast: Option<(SharedString, bool)>,
+}
+
+impl Drop for DiveApp {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.managed_daemon.take() {
+            let _ = child.kill();
+        }
+    }
+}
+
+impl Focusable for DiveApp {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl DiveApp {
+    pub fn new(
+        ipc: IpcClient,
+        keybindings: KeybindingStore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let prompt_input = cx.new(|cx| {
+            TextInput::new("Ask anything. @ files, $ skills, / commands", cx)
+                .borderless()
+                .allow_empty_submit()
+        });
+        let terminal_input = cx.new(|cx| {
+            TextInput::new("Run command in project directory...", cx)
+                .borderless()
+                .compact()
+        });
+        let sidebar_search_input = cx.new(|cx| {
+            TextInput::new("Search", cx)
+                .borderless()
+                .compact()
+                .allow_empty_submit()
+        });
+        let rename_input = cx.new(|cx| TextInput::new("Enter session title...", cx));
+        let peer_input = cx.new(|cx| TextInput::new("Paste peer WhaleId (64-char hex)...", cx));
+        let provider_name_input =
+            cx.new(|cx| TextInput::new("e.g. DeepSeek, Local vLLM, OpenRouter", cx));
+        let api_key_input =
+            cx.new(|cx| TextInput::new("sk-... (leave blank to keep saved key)", cx));
+        let base_url_input = cx.new(|cx| {
+            let mut i = TextInput::new("https://api.deepseek.com/v1", cx);
+            i.set_text("https://api.deepseek.com/v1", window, cx);
+            i
+        });
+        let model_input = cx.new(|cx| {
+            let mut i = TextInput::new("deepseek-reasoner, deepseek-chat", cx);
+            i.set_text("deepseek-reasoner, deepseek-chat", window, cx);
+            i
+        });
+
+        cx.subscribe_in(&prompt_input, window, |this, _, ev: &InputSubmitEvent, w, cx| {
+            this.handle_prompt_submit(ev.text.clone(), w, cx);
+        })
+        .detach();
+        cx.subscribe_in(&prompt_input, window, |this, _, ev: &InputChangedEvent, _, cx| {
+            this.update_composer_autocomplete(&ev.text, cx);
+        })
+        .detach();
+        cx.subscribe_in(&prompt_input, window, |this, _, ev: &InputNavEvent, w, cx| {
+            this.handle_composer_nav(ev.key, w, cx);
+        })
+        .detach();
+        cx.subscribe_in(&prompt_input, window, |this, _, ev: &InputPasteImageEvent, _, cx| {
+            this.handle_pasted_images(ev.images.clone(), ev.paths.clone(), cx);
+        })
+        .detach();
+        cx.subscribe_in(&sidebar_search_input, window, |this, _, ev: &InputChangedEvent, _, cx| {
+            this.sidebar_search_query = ev.text.clone();
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe_in(&sidebar_search_input, window, |this, _, ev: &InputSubmitEvent, w, cx| {
+            let q = ev.text.trim().to_ascii_lowercase();
+            let hit = this
+                .threads
+                .iter()
+                .find(|t| !t.archived && (q.is_empty() || thread_matches_search_query(t, &this.runtime_settings.projects, &q)))
+                .or_else(|| this.threads.iter().find(|t| q.is_empty() || thread_matches_search_query(t, &this.runtime_settings.projects, &q)))
+                .map(|t| t.id);
+            if let Some(tid) = hit {
+                this.select_thread(tid, cx);
+                this.focus_prompt(w, cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&rename_input, window, |this, _, ev: &InputSubmitEvent, w, cx| {
+            this.commit_rename(ev.text.clone(), w, cx);
+        })
+        .detach();
+        cx.subscribe_in(&terminal_input, window, |this, _, ev: &InputSubmitEvent, w, cx| {
+            this.run_terminal_command(ev.text.clone(), w, cx);
+        })
+        .detach();
+        cx.subscribe_in(&terminal_input, window, |this, _, ev: &InputNavEvent, w, cx| {
+            this.handle_terminal_history_nav(ev.key, w, cx);
+        })
+        .detach();
+
+        let mut app = Self {
+            focus_handle: cx.focus_handle(),
+            ipc,
+            managed_daemon: None,
+            settings_open: None,
+            sidebar_open: true,
+            sidebar_width_px: SIDEBAR_FULL_WIDTH,
+            sidebar_anim: None,
+            sidebar_view_mode: SidebarViewMode::Projects,
+            collapsed_projects: HashSet::new(),
+            show_archived: false,
+            thread_menu: None,
+            thread_menu_y: 86.0,
+            composer_popover: None,
+            project_menu_open: false,
+            renaming_thread: None,
+            generating_title: None,
+            message_style: MessageStyle::Subtle,
+            expand_reasoning_by_default: false,
+            expanded_items: HashSet::new(),
+            scroll_handle: ScrollHandle::new(),
+            daemon_online: false,
+            initial_sync_done: false,
+            loading_thread: None,
+            profile: None,
+            islands: vec![],
+            presence: vec![],
+            threads: vec![],
+            active_thread: None,
+            events: vec![],
+            peers: vec![],
+            approvals: vec![],
+            runtime_settings: default_runtime_settings(),
+            editing_provider_id: None,
+            editing_provider_protocol: ProviderProtocol::OpenAiCompatible,
+            editing_provider_preset_id: None,
+            provider_preset_filter: ProviderPresetFilter::All,
+            fetching_provider_models: false,
+            discovered_models: Vec::new(),
+            streaming: None,
+            active_stream_cancel: None,
+            title_anims: HashMap::new(),
+            modal_opened_at: None,
+            popover_opened_at: None,
+            project_menu_opened_at: None,
+            menu_opened_at: None,
+            toast_shown_at: None,
+            anim_epoch: Instant::now(),
+            anim_loop_active: false,
+            prompt_input,
+            sidebar_search_input,
+            sidebar_search_query: String::new(),
+            rename_input,
+            peer_input,
+            provider_name_input,
+            api_key_input,
+            base_url_input,
+            model_input,
+            pending_images: Vec::new(),
+            image_preview_cache: HashMap::new(),
+            lightbox_image: None,
+            next_image_id: 1,
+            hovered_thread: None,
+            hovered_message: None,
+            copied_message: None,
+            hovered_nav_turn: None,
+            last_jumped_turn: None,
+            keybindings,
+            recording_keybinding: None,
+            terminal_open: false,
+            terminal_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            terminal_entries: Vec::new(),
+            terminal_history: Vec::new(),
+            terminal_history_idx: None,
+            terminal_input,
+            terminal_scroll: ScrollHandle::new(),
+            terminal_rx: None,
+            terminal_running_pid: None,
+            side_panel_open: false,
+            side_panel_tab: SidePanelTab::Changes,
+            git_branch: None,
+            git_changes: Vec::new(),
+            selected_diff_file: None,
+            selected_diff_text: String::new(),
+            loading_git_changes: false,
+            loading_git_diff: false,
+            composer_trigger: None,
+            composer_candidates: Vec::new(),
+            composer_selected_idx: 0,
+            project_files_cache: Vec::new(),
+            project_files_root: None,
+            skills_cache: discover_skills(None),
+            auto_start_attempted: false,
+            llm_synced_once: false,
+            sending_prompt: false,
+            toast: None,
+        };
+        app.ensure_anim_loop(cx);
+        app.start_sync_loop(cx);
+        app.refresh_from_daemon(cx);
+        app
+    }
+}
+
+impl Render for DiveApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg_opacity = if self.settings_open.is_some() {
+            1.0 - 0.55 * anim_progress(self.modal_opened_at, 150.0)
+        } else {
+            1.0
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(0x111217))
+            .text_color(rgb(0xf3f4f6))
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.attach_image_paths(paths.0.iter().cloned().collect(), cx);
+            }))
+            .on_action(cx.listener(Self::on_new_thread))
+            .on_action(cx.listener(Self::on_focus_session_search))
+            .on_action(cx.listener(Self::on_toggle_settings))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_terminal))
+            .on_action(cx.listener(Self::on_toggle_side_panel))
+            .on_action(cx.listener(Self::on_focus_composer))
+            .on_action(cx.listener(Self::on_toggle_message_style))
+            .on_action(cx.listener(Self::on_escape))
+            .on_action(cx.listener(Self::on_prev_thread))
+            .on_action(cx.listener(Self::on_next_thread))
+            .on_action(cx.listener(Self::on_select_slot_1))
+            .on_action(cx.listener(Self::on_select_slot_2))
+            .on_action(cx.listener(Self::on_select_slot_3))
+            .on_action(cx.listener(Self::on_select_slot_4))
+            .on_action(cx.listener(Self::on_refresh_daemon))
+            .on_action(cx.listener(Self::on_close_window))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .size_full()
+                    .overflow_hidden()
+                    .opacity(bg_opacity)
+                    .when(self.sidebar_width_px > 0.5, |el| el.child(self.render_sidebar(cx)))
+                    .child(self.render_workspace_view(cx))
+                    .when(self.side_panel_open, |el| el.child(self.render_right_side_panel(cx))),
+            )
+            .when(self.project_menu_open, |el| el.child(self.render_project_menu_overlay(cx)))
+            .when_some(self.thread_menu, |el, (tid, anchor)| el.child(self.render_thread_menu_overlay(tid, anchor, cx)))
+            .when_some(self.composer_trigger.clone(), |el, trigger| el.child(self.render_composer_autocomplete_overlay(&trigger, cx)))
+            .when_some(self.composer_popover, |el, pop| el.child(self.render_composer_popover_overlay(pop, cx)))
+            .when_some(self.settings_open, |el, tab| el.child(self.render_settings_modal(tab, cx)))
+            .when_some(self.lightbox_image.clone(), |el, (image, filename)| el.child(self.render_lightbox_overlay(image, filename, cx)))
+    }
+}

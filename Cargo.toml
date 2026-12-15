@@ -68,7 +68,6 @@ dive-proto = { path = "crates/dive-proto" }
 dive-auth = { path = "crates/dive-auth" }
 dive-net = { path = "crates/dive-net" }
 dive-sandbox = { path = "crates/dive-sandbox" }
-dive-workspace = { path = "crates/dive-workspace" }
 dive-llm = { path = "crates/dive-llm" }
 dive-store = { path = "crates/dive-store" }
 dive-harness = { path = "crates/dive-harness" }

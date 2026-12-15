@@ -13,7 +13,6 @@ dive-net.workspace = true
 dive-proto.workspace = true
 dive-sandbox.workspace = true
 dive-store.workspace = true
-dive-workspace.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
