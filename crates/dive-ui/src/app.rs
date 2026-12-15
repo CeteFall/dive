@@ -1,11 +1,19 @@
 use base64::Engine as _;
 use chrono::{DateTime, Local, Utc};
+use crate::composer_triggers::{
+    ActiveTrigger, CompletionCandidate, SkillEntry, SlashCommand, TriggerKind, apply_completion,
+    build_candidates, collect_project_files, discover_skills, expand_skills_in_prompt,
+    parse_active_trigger,
+};
 use crate::icons::{Icon, icon, icon_rotated};
 use crate::ipc_client::IpcClient;
 use crate::keybindings::{
     KeybindingAction, KeybindingStore, format_keystroke_display, keystroke_from_key_down,
 };
-use crate::text_input::{InputPasteImageEvent, InputSubmitEvent, TextInput};
+use crate::text_input::{
+    InputChangedEvent, InputNavEvent, InputNavKey, InputPasteImageEvent, InputSubmitEvent,
+    TextInput,
+};
 use dive_proto::{
     ApprovalDecision, ApprovalRequest, Capability, CapabilityGrant, ImageAttachment,
     IslandEndpoint, LocalIpcRequest, LocalIpcResponse, PresenceEvent, ProjectEntry,
@@ -229,6 +237,27 @@ fn provider_is_local_no_key(p: &ProviderProfile) -> bool {
         .and_then(find_provider_preset)
         .map(|preset| !preset.requires_api_key)
         .unwrap_or(false)
+}
+
+fn provider_brand_color(provider: Option<&ProviderProfile>) -> u32 {
+    let Some(p) = provider else {
+        return 0x38bdf8;
+    };
+    let key = p.preset_id.as_deref().unwrap_or(p.id.as_str());
+    match key {
+        "deepseek" => 0x38bdf8,
+        "openai" => 0x34d399,
+        "anthropic" => 0xf59e0b,
+        "gemini" => 0x818cf8,
+        "openrouter" => 0xa78bfa,
+        "xai" => 0xe5e7eb,
+        "groq" => 0xfb923c,
+        "moonshot" => 0x60a5fa,
+        "zhipu" => 0x3b82f6,
+        "dashscope" => 0x8b5cf6,
+        "siliconflow" => 0xec4899,
+        _ => 0x38bdf8,
+    }
 }
 
 fn default_runtime_settings() -> RuntimeSettingsSnapshot {
@@ -670,6 +699,14 @@ pub struct DiveApp {
     loading_git_changes: bool,
     loading_git_diff: bool,
 
+    // Composer autocomplete (@ files, $ skills, / commands)
+    composer_trigger: Option<ActiveTrigger>,
+    composer_candidates: Vec<CompletionCandidate>,
+    composer_selected_idx: usize,
+    project_files_cache: Vec<String>,
+    project_files_root: Option<PathBuf>,
+    skills_cache: Vec<SkillEntry>,
+
     auto_start_attempted: bool,
     llm_synced_once: bool,
     sending_prompt: bool,
@@ -698,7 +735,7 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let prompt_input = cx.new(|cx| {
-            TextInput::new("Ask Dive anything... (paste or drop images)", cx)
+            TextInput::new("Ask anything. @ files, $ skills, / commands", cx)
                 .borderless()
                 .allow_empty_submit()
         });
@@ -724,7 +761,25 @@ impl DiveApp {
             &prompt_input,
             window,
             |this, _input, ev: &InputSubmitEvent, window, cx| {
-                this.send_prompt_text(ev.text.clone(), window, cx);
+                this.handle_prompt_submit(ev.text.clone(), window, cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &prompt_input,
+            window,
+            |this, _input, ev: &InputChangedEvent, _window, cx| {
+                this.update_composer_autocomplete(&ev.text, cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &prompt_input,
+            window,
+            |this, _input, ev: &InputNavEvent, window, cx| {
+                this.handle_composer_nav(ev.key, window, cx);
             },
         )
         .detach();
@@ -837,6 +892,12 @@ impl DiveApp {
             selected_diff_text: String::new(),
             loading_git_changes: false,
             loading_git_diff: false,
+            composer_trigger: None,
+            composer_candidates: Vec::new(),
+            composer_selected_idx: 0,
+            project_files_cache: Vec::new(),
+            project_files_root: None,
+            skills_cache: discover_skills(None),
             auto_start_attempted: false,
             llm_synced_once: false,
             sending_prompt: false,
@@ -1523,7 +1584,12 @@ impl DiveApp {
     }
 
     fn on_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
-        if self.recording_keybinding.is_some() {
+        if self.composer_trigger.is_some() {
+            self.composer_trigger = None;
+            self.composer_candidates.clear();
+            self.composer_selected_idx = 0;
+            cx.notify();
+        } else if self.recording_keybinding.is_some() {
             self.recording_keybinding = None;
             cx.notify();
         } else if self.lightbox_image.is_some() {
@@ -2041,10 +2107,203 @@ impl DiveApp {
         cx.notify();
     }
 
+    fn ensure_project_files_and_skills_loaded(&mut self, cx: &mut Context<Self>) {
+        let proj_root = self.effective_project_dir();
+        if self.project_files_root == proj_root && (!self.project_files_cache.is_empty() || proj_root.is_none()) {
+            return;
+        }
+        self.project_files_root = proj_root.clone();
+        self.skills_cache = discover_skills(proj_root.as_deref());
+        let Some(root) = proj_root else {
+            self.project_files_cache.clear();
+            return;
+        };
+        let target_root = root.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { collect_project_files(&root) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.project_files_root.as_ref() == Some(&target_root) {
+                    app.project_files_cache = files;
+                    let text = app.prompt_input.read(cx).text();
+                    app.recompute_composer_candidates(&text);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn recompute_composer_candidates(&mut self, text: &str) {
+        let Some(trigger) = parse_active_trigger(text) else {
+            self.composer_trigger = None;
+            self.composer_candidates.clear();
+            self.composer_selected_idx = 0;
+            return;
+        };
+        let candidates = build_candidates(&trigger, &self.project_files_cache, &self.skills_cache);
+        if self.composer_selected_idx >= candidates.len() {
+            self.composer_selected_idx = 0;
+        }
+        self.composer_trigger = Some(trigger);
+        self.composer_candidates = candidates;
+    }
+
+    fn update_composer_autocomplete(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(trigger) = parse_active_trigger(text) {
+            if matches!(trigger.kind, TriggerKind::File | TriggerKind::Skill) {
+                self.ensure_project_files_and_skills_loaded(cx);
+            }
+            self.recompute_composer_candidates(text);
+        } else {
+            self.composer_trigger = None;
+            self.composer_candidates.clear();
+            self.composer_selected_idx = 0;
+        }
+        cx.notify();
+    }
+
+    fn handle_composer_nav(
+        &mut self,
+        key: InputNavKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_trigger.is_none() || self.composer_candidates.is_empty() {
+            return;
+        }
+        let len = self.composer_candidates.len();
+        match key {
+            InputNavKey::Up => {
+                self.composer_selected_idx = if self.composer_selected_idx == 0 {
+                    len - 1
+                } else {
+                    self.composer_selected_idx - 1
+                };
+                cx.notify();
+            }
+            InputNavKey::Down => {
+                self.composer_selected_idx = (self.composer_selected_idx + 1) % len;
+                cx.notify();
+            }
+            InputNavKey::Tab => {
+                let idx = self.composer_selected_idx;
+                self.accept_composer_candidate(idx, window, cx);
+            }
+        }
+    }
+
+    fn accept_composer_candidate(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(trigger) = self.composer_trigger.clone() else {
+            return;
+        };
+        let Some(candidate) = self.composer_candidates.get(idx).cloned() else {
+            return;
+        };
+
+        self.composer_trigger = None;
+        self.composer_candidates.clear();
+        self.composer_selected_idx = 0;
+
+        if let Some(cmd) = candidate.slash_cmd {
+            self.prompt_input
+                .update(cx, |input, cx| input.clear(window, cx));
+            self.execute_slash_command(cmd, window, cx);
+            return;
+        }
+
+        let current_text = self.prompt_input.read(cx).text();
+        let next_text = apply_completion(&current_text, trigger.token_start, &candidate.insert_text);
+        self.prompt_input
+            .update(cx, |input, cx| input.set_text(next_text, window, cx));
+        self.focus_prompt(window, cx);
+        cx.notify();
+    }
+
+    fn execute_slash_command(
+        &mut self,
+        cmd: SlashCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            SlashCommand::New | SlashCommand::Clear => {
+                self.create_new_thread(cx);
+                self.focus_prompt(window, cx);
+            }
+            SlashCommand::Model => {
+                self.toggle_composer_popover(ComposerPopover::ProviderModel, cx);
+            }
+            SlashCommand::Effort => {
+                self.toggle_composer_popover(ComposerPopover::Effort, cx);
+            }
+            SlashCommand::Sandbox => {
+                self.toggle_composer_popover(ComposerPopover::Sandbox, cx);
+            }
+            SlashCommand::Terminal => {
+                self.toggle_terminal(window, cx);
+            }
+            SlashCommand::Changes => {
+                if !self.side_panel_open {
+                    self.side_panel_tab = SidePanelTab::Changes;
+                    self.toggle_side_panel(cx);
+                } else if self.side_panel_tab != SidePanelTab::Changes {
+                    self.side_panel_tab = SidePanelTab::Changes;
+                    self.refresh_git_changes(cx);
+                } else {
+                    self.toggle_side_panel(cx);
+                }
+            }
+            SlashCommand::Settings => {
+                self.set_settings_open(Some(SettingsTab::General), cx);
+            }
+            SlashCommand::Title => {
+                if let Some(tid) = self.active_thread {
+                    self.generate_thread_title(tid, cx);
+                } else {
+                    self.show_toast("Start a session first before generating a title.", false, cx);
+                }
+            }
+            SlashCommand::Compact => {
+                self.send_prompt_text(
+                    "Summarize our conversation so far into a concise technical brief covering decisions made, files changed, and open next steps.".into(),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn handle_prompt_submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_trigger.is_some() && !self.composer_candidates.is_empty() {
+            let idx = self.composer_selected_idx;
+            self.accept_composer_candidate(idx, window, cx);
+            return;
+        }
+        if let Some(cmd) = SlashCommand::parse_exact(&text) {
+            self.prompt_input
+                .update(cx, |input, cx| input.clear(window, cx));
+            self.execute_slash_command(cmd, window, cx);
+            return;
+        }
+        self.send_prompt_text(text, window, cx);
+    }
+
     fn send_prompt_text(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
         if (prompt.trim().is_empty() && self.pending_images.is_empty()) || self.sending_prompt {
             return;
         }
+        self.composer_trigger = None;
+        self.composer_candidates.clear();
+        self.composer_selected_idx = 0;
+        let prompt = expand_skills_in_prompt(&prompt, &self.skills_cache);
         if !self.daemon_online {
             self.toast = Some((
                 "Local daemon is still starting. Retry in a moment.".into(),
@@ -3721,7 +3980,6 @@ impl DiveApp {
         let active_title_generating =
             self.active_thread.is_some() && self.generating_title == self.active_thread;
         let pulse = 0.45 + 0.55 * (self.anim_epoch.elapsed().as_secs_f32() * 5.0).sin().abs();
-        let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
         let sidebar_ratio = (self.sidebar_width_px / SIDEBAR_FULL_WIDTH).clamp(0.0, 1.0);
         let topbar_pl = 80.0 - 60.0 * sidebar_ratio;
 
@@ -4213,92 +4471,56 @@ impl DiveApp {
                                             .flex_1()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .gap_1()
-                                            // 1) Model & Provider switcher (borderless ghost pill)
+                                            .gap_1p5()
+                                            // Left 1) Paperclip attachment button (images/files)
                                             .child(
                                                 div()
-                                                    .id("composer-model-picker")
+                                                    .id("composer-attach-image-btn")
                                                     .flex_shrink_0()
+                                                    .h(px(28.0))
                                                     .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .bg(if self.composer_popover
-                                                        == Some(ComposerPopover::ProviderModel)
-                                                    {
-                                                        rgb(0x222634)
+                                                    .rounded_lg()
+                                                    .bg(if !self.pending_images.is_empty() {
+                                                        rgb(0x1f2638)
                                                     } else {
                                                         rgba(0x00000000)
                                                     })
-                                                    .hover(|s| s.bg(rgb(0x1f222e)))
+                                                    .hover(|s| s.bg(rgb(0x222634)))
                                                     .cursor_pointer()
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
-                                                    .gap_1p5()
-                                                    .text_xs()
-                                                    .text_color(rgb(0xd1d5db))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.toggle_composer_popover(
-                                                                ComposerPopover::ProviderModel,
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    )
-                                                    .child(icon(Icon::Layers, 13.0, 0x8b92a5))
-                                                    .child(active_model)
-                                                    .child(icon(Icon::ChevronDown, 11.0, 0x6b7280)),
-                                            )
-                                            // 2) Reasoning effort switcher
-                                            .child(
-                                                div()
-                                                    .id("composer-effort-picker")
-                                                    .flex_shrink_0()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .bg(if self.composer_popover
-                                                        == Some(ComposerPopover::Effort)
-                                                    {
-                                                        rgb(0x222634)
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .hover(|s| s.bg(rgb(0x1f222e)))
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
+                                                    .justify_center()
                                                     .gap_1()
-                                                    .text_xs()
-                                                    .text_color(if effort == ReasoningEffort::Off {
-                                                        rgb(0x6b7280)
-                                                    } else {
-                                                        rgb(0xa5b4fc)
-                                                    })
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            this.toggle_composer_popover(
-                                                                ComposerPopover::Effort,
-                                                                cx,
-                                                            );
+                                                            this.open_image_picker(cx);
                                                         }),
                                                     )
                                                     .child(icon(
-                                                        Icon::Zap,
-                                                        13.0,
-                                                        if effort == ReasoningEffort::Off {
-                                                            0x6b7280
+                                                        Icon::Paperclip,
+                                                        15.0,
+                                                        if !self.pending_images.is_empty() {
+                                                            0x60a5fa
                                                         } else {
-                                                            0x818cf8
+                                                            0x8b92a5
                                                         },
                                                     ))
-                                                    .child(effort.label())
-                                                    .child(icon(Icon::ChevronDown, 11.0, 0x6b7280)),
+                                                    .when(!self.pending_images.is_empty(), |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(0x93c5fd))
+                                                                .child(format!(
+                                                                    "{}",
+                                                                    self.pending_images.len()
+                                                                )),
+                                                        )
+                                                    }),
                                             )
-                                            // 3) Sandbox mode switcher (or No workspace indicator in No Project mode)
+                                            // Left 2) Subtle Sandbox mode indicator (or No Project pill)
                                             .child(if in_no_project_mode {
                                                 div()
                                                     .id("composer-no-project-pill")
@@ -4373,7 +4595,6 @@ impl DiveApp {
                                                     )
                                                     .child(icon(sandbox_icon, 13.0, sandbox_icon_col))
                                                     .child(sandbox_mode.label())
-                                                    .child(icon(Icon::ChevronDown, 11.0, 0x6b7280))
                                                     .into_any_element()
                                             }),
                                     )
@@ -4383,68 +4604,75 @@ impl DiveApp {
                                             .flex_row()
                                             .items_center()
                                             .flex_shrink_0()
-                                            .gap_1p5()
-                                            .child(
+                                            .gap_2()
+                                            // Right 1) Unified `[Icon] <Model> <Effort>` display (matches sleek single-row style)
+                                            .child({
+                                                let brand_color =
+                                                    provider_brand_color(self.active_provider());
                                                 div()
-                                                    .id("composer-attach-image-btn")
+                                                    .id("composer-model-picker")
                                                     .flex_shrink_0()
-                                                    .h(px(28.0))
-                                                    .px_2()
+                                                    .px_2p5()
+                                                    .py_1()
                                                     .rounded_lg()
-                                                    .bg(if !self.pending_images.is_empty() {
-                                                        rgb(0x1f2638)
+                                                    .bg(if self.composer_popover
+                                                        == Some(ComposerPopover::ProviderModel)
+                                                    {
+                                                        rgb(0x222634)
                                                     } else {
                                                         rgba(0x00000000)
                                                     })
-                                                    .hover(|s| s.bg(rgb(0x222634)))
+                                                    .hover(|s| s.bg(rgb(0x1f222e)))
                                                     .cursor_pointer()
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
-                                                    .justify_center()
-                                                    .gap_1()
+                                                    .gap_1p5()
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            this.open_image_picker(cx);
+                                                            this.toggle_composer_popover(
+                                                                ComposerPopover::ProviderModel,
+                                                                cx,
+                                                            );
                                                         }),
                                                     )
-                                                    .child(icon(
-                                                        Icon::Image,
-                                                        14.5,
-                                                        if !self.pending_images.is_empty() {
-                                                            0x60a5fa
-                                                        } else {
-                                                            0x8b92a5
-                                                        },
-                                                    ))
-                                                    .when(!self.pending_images.is_empty(), |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(rgb(0x93c5fd))
-                                                                .child(format!(
-                                                                    "{}",
-                                                                    self.pending_images.len()
-                                                                )),
-                                                        )
-                                                    }),
-                                            )
+                                                    .child(icon(Icon::DiveMark, 14.5, brand_color))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(0xf3f4f6))
+                                                            .child(active_model),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(if effort
+                                                                == ReasoningEffort::Off
+                                                            {
+                                                                rgb(0x525866)
+                                                            } else {
+                                                                rgb(0x8b92a5)
+                                                            })
+                                                            .child(effort.label()),
+                                                    )
+                                            })
+                                            // Right 2) Circular Send / Running button
                                             .child(
                                                 div()
                                                     .id("composer-send-btn")
                                                     .flex_shrink_0()
-                                                    .size(px(28.0))
-                                                    .rounded_lg()
+                                                    .size(px(30.0))
+                                                    .rounded_full()
                                                     .bg(if self.sending_prompt {
-                                                        rgb(0x272b38)
+                                                        rgb(0xef4444)
                                                     } else {
                                                         rgb(0x2563eb)
                                                     })
                                                     .hover(|s| {
                                                         s.bg(if self.sending_prompt {
-                                                            rgb(0x272b38)
+                                                            rgb(0xdc2626)
                                                         } else {
                                                             rgb(0x3b82f6)
                                                         })
@@ -4458,16 +4686,13 @@ impl DiveApp {
                                                         cx.listener(|this, _, window, cx| {
                                                             let text =
                                                                 this.prompt_input.read(cx).text();
-                                                            this.send_prompt_text(text, window, cx);
+                                                            this.handle_prompt_submit(
+                                                                text, window, cx,
+                                                            );
                                                         }),
                                                     )
                                                     .child(if self.sending_prompt {
-                                                        icon_rotated(
-                                                            Icon::Loader,
-                                                            15.0,
-                                                            0xffffff,
-                                                            spin_rad,
-                                                        )
+                                                        icon(Icon::Square, 11.0, 0xffffff)
                                                     } else {
                                                         icon(Icon::ArrowUp, 15.0, 0xffffff)
                                                     }),
@@ -8830,6 +9055,75 @@ impl DiveApp {
                     .child(div().my_0p5().h(px(1.0)).w_full().bg(rgb(0x222532)))
                     .child(
                         div()
+                            .px_2p5()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x6b7280))
+                            .child("EFFORT"),
+                    )
+                    .child({
+                        let current_effort = self.runtime_settings.reasoning_effort;
+                        let mut strip = div()
+                            .p_0p5()
+                            .rounded_lg()
+                            .bg(rgb(0x101218))
+                            .border_1()
+                            .border_color(rgb(0x222532))
+                            .flex()
+                            .flex_row()
+                            .gap_0p5();
+                        for eff in ReasoningEffort::ALL {
+                            let selected = eff == current_effort;
+                            strip = strip.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "pop-inline-eff-{}",
+                                        eff.label()
+                                    )))
+                                    .flex_1()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if selected {
+                                        rgb(0x252a38)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if selected {
+                                            rgb(0x252a38)
+                                        } else {
+                                            rgb(0x1a1d27)
+                                        })
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .font_weight(if selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if selected {
+                                        rgb(0xf3f4f6)
+                                    } else {
+                                        rgb(0x8b92a5)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.set_reasoning_effort(eff, false, cx);
+                                        }),
+                                    )
+                                    .child(eff.label()),
+                            );
+                        }
+                        strip
+                    })
+                    .child(div().my_0p5().h(px(1.0)).w_full().bg(rgb(0x222532)))
+                    .child(
+                        div()
                             .id("pop-add-provider")
                             .w_full()
                             .px_2p5()
@@ -8940,10 +9234,18 @@ impl DiveApp {
                         div()
                             .px_2p5()
                             .pt_0p5()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x6b7280))
-                            .child("REASONING EFFORT"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(icon(Icon::Zap, 11.5, 0x818cf8))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x6b7280))
+                                    .child("REASONING EFFORT"),
+                            ),
                     )
                     .child(rows)
                     .into_any_element()
@@ -9059,11 +9361,10 @@ impl DiveApp {
             }
         };
 
-        let left_offset = match popover {
-            ComposerPopover::ProviderModel => px(0.0),
-            ComposerPopover::Effort => px(120.0),
-            ComposerPopover::Sandbox => px(200.0),
-        };
+        let align_right = matches!(
+            popover,
+            ComposerPopover::ProviderModel | ComposerPopover::Effort
+        );
 
         let pop_p = anim_progress(self.popover_opened_at, 115.0);
         let term_offset = if self.terminal_open { 220.0 } else { 0.0 };
@@ -9104,9 +9405,165 @@ impl DiveApp {
                             .mx_auto()
                             .w_full()
                             .max_w(px(780.0))
-                            .pl(left_offset)
+                            .flex()
+                            .flex_row()
+                            .when(align_right, |el| el.justify_end().pr(px(36.0)))
+                            .when(!align_right, |el| el.justify_start().pl(px(36.0)))
                             .child(card),
                     ),
+            )
+            .when(self.side_panel_open, |el| {
+                el.child(div().w(px(340.0)).flex_shrink_0())
+            })
+    }
+
+    fn render_composer_autocomplete_overlay(
+        &self,
+        trigger: &ActiveTrigger,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let term_offset = if self.terminal_open { 220.0 } else { 0.0 };
+        let pb = 98.0 + term_offset;
+
+        let mut list = div().flex().flex_col().gap_0p5();
+        if self.composer_candidates.is_empty() {
+            let empty_msg = match trigger.kind {
+                TriggerKind::File => {
+                    if self.effective_project_dir().is_none() {
+                        "Attach a project to reference files with @"
+                    } else {
+                        "No matching project files"
+                    }
+                }
+                TriggerKind::Skill => "No matching skills",
+                TriggerKind::Command => "No matching commands",
+            };
+            list = list.child(
+                div()
+                    .px_2p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(rgb(0x6b7280))
+                    .child(empty_msg),
+            );
+        } else {
+            for (idx, item) in self.composer_candidates.iter().enumerate() {
+                let selected = idx == self.composer_selected_idx;
+                let (row_icon, icon_col) = match item.kind {
+                    TriggerKind::File => (Icon::FileCode, 0x60a5fa),
+                    TriggerKind::Skill => (Icon::Sparkles, 0xc084fc),
+                    TriggerKind::Command => (Icon::CommandIcon, 0x34d399),
+                };
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("composer-ac-{idx}")))
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if selected {
+                            rgb(0x212636)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(|s| s.bg(rgb(0x232838)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.accept_composer_candidate(idx, window, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .min_w_0()
+                                .gap_2()
+                                .child(icon(row_icon, 13.0, icon_col))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xf3f4f6))
+                                        .child(item.label.clone()),
+                                ),
+                        )
+                        .when(!item.detail.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x6b7280))
+                                    .child(item.detail.clone()),
+                            )
+                        }),
+                );
+            }
+        }
+
+        let card = div()
+            .id("composer-autocomplete-card")
+            .w(px(420.0))
+            .max_h(px(280.0))
+            .p_1p5()
+            .rounded_xl()
+            .bg(rgb(0x161820))
+            .border_1()
+            .border_color(rgba(0xffffff1c))
+            .shadow_2xl()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .px_2p5()
+                    .pt_0p5()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x6b7280))
+                            .child(trigger.kind.heading()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(0x525866))
+                            .child("↑↓ navigate · ⇥ / ↩ select"),
+                    ),
+            )
+            .child(list);
+
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(pb))
+            .flex()
+            .flex_row()
+            .when(self.sidebar_width_px > 0.5, |el| {
+                el.child(div().w(px(self.sidebar_width_px)).flex_shrink_0())
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_6()
+                    .child(div().mx_auto().w_full().max_w(px(780.0)).child(card)),
             )
             .when(self.side_panel_open, |el| {
                 el.child(div().w(px(340.0)).flex_shrink_0())
@@ -10053,6 +10510,10 @@ impl Render for DiveApp {
             // Floating session `...` action menu
             .when_some(self.thread_menu, |el, (tid, anchor)| {
                 el.child(self.render_thread_menu_overlay(tid, anchor, cx))
+            })
+            // Floating composer autocomplete popup (@ files, $ skills, / commands)
+            .when_some(self.composer_trigger.clone(), |el, trigger| {
+                el.child(self.render_composer_autocomplete_overlay(&trigger, cx))
             })
             // Floating composer switcher popovers (Provider/Model, Effort, Sandbox)
             .when_some(self.composer_popover, |el, pop| {

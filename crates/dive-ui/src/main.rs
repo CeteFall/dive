@@ -1,4 +1,5 @@
 mod app;
+mod composer_triggers;
 mod icons;
 mod ipc_client;
 mod keybindings;

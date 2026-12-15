@@ -38,6 +38,9 @@ actions!(
         Cut,
         Copy,
         Submit,
+        NavUp,
+        NavDown,
+        NavTab,
     ]
 );
 
@@ -82,6 +85,9 @@ pub fn bind_input_keys(cx: &mut App) {
         KeyBinding::new("ctrl-e", End, Some("DiveTextInput")),
         KeyBinding::new("enter", Submit, Some("DiveTextInput")),
         KeyBinding::new("cmd-enter", Submit, Some("DiveTextInput")),
+        KeyBinding::new("up", NavUp, Some("DiveTextInput")),
+        KeyBinding::new("down", NavDown, Some("DiveTextInput")),
+        KeyBinding::new("tab", NavTab, Some("DiveTextInput")),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some("DiveTextInput")),
     ]);
 }
@@ -89,6 +95,23 @@ pub fn bind_input_keys(cx: &mut App) {
 #[derive(Debug, Clone)]
 pub struct InputSubmitEvent {
     pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct InputChangedEvent {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputNavKey {
+    Up,
+    Down,
+    Tab,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct InputNavEvent {
+    pub key: InputNavKey,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +155,8 @@ pub struct TextInput {
 }
 
 impl EventEmitter<InputSubmitEvent> for TextInput {}
+impl EventEmitter<InputChangedEvent> for TextInput {}
+impl EventEmitter<InputNavEvent> for TextInput {}
 impl EventEmitter<InputPasteImageEvent> for TextInput {}
 
 impl TextInput {
@@ -236,6 +261,9 @@ impl TextInput {
             self.selection_reversed = false;
             self.marked_range = None;
             window.notify_text_input_changed(&self.focus_handle);
+            cx.emit(InputChangedEvent {
+                text: self.content.to_string(),
+            });
             cx.notify();
         }
     }
@@ -251,6 +279,9 @@ impl TextInput {
             self.selection_reversed = false;
             self.marked_range = None;
             window.notify_text_input_changed(&self.focus_handle);
+            cx.emit(InputChangedEvent {
+                text: self.content.to_string(),
+            });
             cx.notify();
         }
     }
@@ -260,6 +291,24 @@ impl TextInput {
         if !text.is_empty() || self.allow_empty_submit {
             cx.emit(InputSubmitEvent { text });
         }
+    }
+
+    fn nav_up(&mut self, _: &NavUp, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputNavEvent {
+            key: InputNavKey::Up,
+        });
+    }
+
+    fn nav_down(&mut self, _: &NavDown, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputNavEvent {
+            key: InputNavKey::Down,
+        });
+    }
+
+    fn nav_tab(&mut self, _: &NavTab, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputNavEvent {
+            key: InputNavKey::Tab,
+        });
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -710,6 +759,9 @@ impl EntityInputHandler for TextInput {
         self.selection_reversed = false;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputChangedEvent {
+            text: self.content.to_string(),
+        });
         cx.notify();
     }
 
@@ -747,6 +799,9 @@ impl EntityInputHandler for TextInput {
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputChangedEvent {
+            text: self.content.to_string(),
+        });
         cx.notify();
     }
 
@@ -1025,6 +1080,9 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::nav_up))
+            .on_action(cx.listener(Self::nav_down))
+            .on_action(cx.listener(Self::nav_tab))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
