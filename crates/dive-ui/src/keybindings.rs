@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum KeybindingAction {
     NewThread,
+    SearchSessions,
     ToggleSidebar,
     ToggleTerminal,
     ToggleSidePanel,
@@ -19,8 +20,9 @@ pub enum KeybindingAction {
 }
 
 impl KeybindingAction {
-    pub const ALL: [KeybindingAction; 10] = [
+    pub const ALL: [KeybindingAction; 11] = [
         KeybindingAction::NewThread,
+        KeybindingAction::SearchSessions,
         KeybindingAction::ToggleSidebar,
         KeybindingAction::ToggleTerminal,
         KeybindingAction::ToggleSidePanel,
@@ -35,6 +37,7 @@ impl KeybindingAction {
     pub fn id(self) -> &'static str {
         match self {
             KeybindingAction::NewThread => "new_thread",
+            KeybindingAction::SearchSessions => "search_sessions",
             KeybindingAction::ToggleSidebar => "toggle_sidebar",
             KeybindingAction::ToggleTerminal => "toggle_terminal",
             KeybindingAction::ToggleSidePanel => "toggle_side_panel",
@@ -50,6 +53,7 @@ impl KeybindingAction {
     pub fn label(self) -> &'static str {
         match self {
             KeybindingAction::NewThread => "New session",
+            KeybindingAction::SearchSessions => "Search sessions",
             KeybindingAction::ToggleSidebar => "Toggle left sidebar",
             KeybindingAction::ToggleTerminal => "Toggle bottom terminal",
             KeybindingAction::ToggleSidePanel => "Toggle right side panel",
@@ -65,6 +69,7 @@ impl KeybindingAction {
     pub fn default_binding(self) -> &'static str {
         match self {
             KeybindingAction::NewThread => "cmd-n",
+            KeybindingAction::SearchSessions => "cmd-f",
             KeybindingAction::ToggleSidebar => "cmd-b",
             KeybindingAction::ToggleTerminal => "cmd-j",
             KeybindingAction::ToggleSidePanel => "cmd-shift-b",

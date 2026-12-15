@@ -39,6 +39,7 @@ actions!(
     dive_workspace,
     [
         NewThread,
+        FocusSessionSearch,
         ToggleSettings,
         ToggleSidebar,
         ToggleTerminal,
@@ -70,8 +71,12 @@ pub fn bind_workspace_keys(cx: &mut App, kb: &KeybindingStore) {
         KeyBinding::new("cmd-w", CloseWindow, None),
     ];
 
-    let dynamic: [(KeybindingAction, Box<dyn gpui::Action>); 10] = [
+    let dynamic: [(KeybindingAction, Box<dyn gpui::Action>); 11] = [
         (KeybindingAction::NewThread, Box::new(NewThread)),
+        (
+            KeybindingAction::SearchSessions,
+            Box::new(FocusSessionSearch),
+        ),
         (KeybindingAction::ToggleSettings, Box::new(ToggleSettings)),
         (KeybindingAction::ToggleSidebar, Box::new(ToggleSidebar)),
         (KeybindingAction::ToggleTerminal, Box::new(ToggleTerminal)),
@@ -187,6 +192,40 @@ fn format_message_timestamp(ts: DateTime<Utc>) -> String {
     } else {
         local.format("%m/%d %H:%M").to_string()
     }
+}
+
+fn thread_matches_search_query(
+    thread: &ThreadSummary,
+    projects: &[ProjectEntry],
+    query_lower: &str,
+) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if thread.title.to_ascii_lowercase().contains(query_lower) {
+        return true;
+    }
+    if thread
+        .id
+        .0
+        .to_string()
+        .to_ascii_lowercase()
+        .contains(query_lower)
+    {
+        return true;
+    }
+    if let Some(wt) = thread.worktree.as_deref() {
+        if wt.to_ascii_lowercase().contains(query_lower) {
+            return true;
+        }
+        if projects
+            .iter()
+            .any(|p| p.path == wt && p.name.to_ascii_lowercase().contains(query_lower))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -657,6 +696,8 @@ pub struct DiveApp {
 
     // Interactive native macOS IME inputs
     prompt_input: Entity<TextInput>,
+    sidebar_search_input: Entity<TextInput>,
+    sidebar_search_query: String,
     rename_input: Entity<TextInput>,
     peer_input: Entity<TextInput>,
     provider_name_input: Entity<TextInput>,
@@ -742,6 +783,11 @@ impl DiveApp {
         let terminal_input = cx.new(|cx| {
             TextInput::new("Run command in project directory...", cx).borderless()
         });
+        let sidebar_search_input = cx.new(|cx| {
+            TextInput::new("Search", cx)
+                .borderless()
+                .allow_empty_submit()
+        });
         let rename_input = cx.new(|cx| TextInput::new("Enter session title...", cx));
         let peer_input = cx.new(|cx| TextInput::new("Paste peer WhaleId (64-char hex)...", cx));
         let provider_name_input = cx.new(|cx| TextInput::new("e.g. DeepSeek, Local vLLM, OpenRouter", cx));
@@ -789,6 +835,52 @@ impl DiveApp {
             window,
             |this, _input, ev: &InputPasteImageEvent, _window, cx| {
                 this.handle_pasted_images(ev.images.clone(), ev.paths.clone(), cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &sidebar_search_input,
+            window,
+            |this, _input, ev: &InputChangedEvent, _window, cx| {
+                this.sidebar_search_query = ev.text.clone();
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &sidebar_search_input,
+            window,
+            |this, _input, ev: &InputSubmitEvent, window, cx| {
+                let q = ev.text.trim().to_ascii_lowercase();
+                if let Some(tid) = this
+                    .threads
+                    .iter()
+                    .find(|t| {
+                        !t.archived
+                            && (q.is_empty()
+                                || thread_matches_search_query(
+                                    t,
+                                    &this.runtime_settings.projects,
+                                    &q,
+                                ))
+                    })
+                    .or_else(|| {
+                        this.threads.iter().find(|t| {
+                            q.is_empty()
+                                || thread_matches_search_query(
+                                    t,
+                                    &this.runtime_settings.projects,
+                                    &q,
+                                )
+                        })
+                    })
+                    .map(|t| t.id)
+                {
+                    this.select_thread(tid, cx);
+                    this.focus_prompt(window, cx);
+                }
             },
         )
         .detach();
@@ -861,6 +953,8 @@ impl DiveApp {
             anim_epoch: Instant::now(),
             anim_loop_active: false,
             prompt_input,
+            sidebar_search_input,
+            sidebar_search_query: String::new(),
             rename_input,
             peer_input,
             provider_name_input,
@@ -917,6 +1011,30 @@ impl DiveApp {
     fn on_new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
         self.create_new_thread(cx);
         self.focus_prompt(window, cx);
+    }
+
+    fn focus_session_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar_open {
+            self.set_sidebar_open(true, cx);
+        }
+        window.focus(&self.sidebar_search_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn clear_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_search_query.clear();
+        self.sidebar_search_input
+            .update(cx, |input, cx| input.clear(window, cx));
+        cx.notify();
+    }
+
+    fn on_focus_session_search(
+        &mut self,
+        _: &FocusSessionSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_session_search(window, cx);
     }
 
     fn set_settings_open(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
@@ -1613,6 +1731,11 @@ impl DiveApp {
             self.settings_open = None;
             self.focus_prompt(window, cx);
             cx.notify();
+        } else if !self.sidebar_search_query.is_empty()
+            || self.sidebar_search_input.focus_handle(cx).is_focused(window)
+        {
+            self.clear_sidebar_search(window, cx);
+            self.focus_prompt(window, cx);
         } else if self.toast.is_some() {
             self.toast = None;
             cx.notify();
@@ -3423,18 +3546,31 @@ impl DiveApp {
             .filter(|(_, d)| *d == ApprovalDecision::Pending)
             .count();
 
+        let search_q = self.sidebar_search_query.trim().to_ascii_lowercase();
+        let searching = !search_q.is_empty();
+        let matches_search = |t: &&ThreadSummary| -> bool {
+            thread_matches_search_query(t, &self.runtime_settings.projects, &search_q)
+        };
+
         let pinned_threads: Vec<&ThreadSummary> = self
             .threads
             .iter()
             .filter(|t| !t.archived && t.pinned)
+            .filter(matches_search)
             .collect();
         let regular_threads: Vec<&ThreadSummary> = self
             .threads
             .iter()
             .filter(|t| !t.archived && !t.pinned)
+            .filter(matches_search)
             .collect();
-        let archived_threads: Vec<&ThreadSummary> =
-            self.threads.iter().filter(|t| t.archived).collect();
+        let archived_threads: Vec<&ThreadSummary> = self
+            .threads
+            .iter()
+            .filter(|t| t.archived)
+            .filter(matches_search)
+            .collect();
+        let total_matches = pinned_threads.len() + regular_threads.len() + archived_threads.len();
 
         let skeleton_alpha =
             0.35 + 0.35 * (self.anim_epoch.elapsed().as_secs_f32() * 3.8).sin().abs();
@@ -3478,15 +3614,22 @@ impl DiveApp {
             if self.sidebar_view_mode == SidebarViewMode::Projects {
                 // Grouped by project: show every registered project + any unregistered folder + No Project.
                 let mut seen_paths: HashSet<String> = HashSet::new();
+                let mut shown_any_group = false;
                 for proj in &self.runtime_settings.projects {
                     seen_paths.insert(proj.path.clone());
                     let key = proj.id.clone();
-                    let collapsed = self.collapsed_projects.contains(&key);
                     let group_threads: Vec<&ThreadSummary> = regular_threads
                         .iter()
                         .copied()
                         .filter(|t| t.worktree.as_deref() == Some(proj.path.as_str()))
                         .collect();
+                    let proj_name_matches =
+                        searching && proj.name.to_ascii_lowercase().contains(&search_q);
+                    if searching && group_threads.is_empty() && !proj_name_matches {
+                        continue;
+                    }
+                    shown_any_group = true;
+                    let collapsed = !searching && self.collapsed_projects.contains(&key);
                     let toggle_key = key.clone();
                     let pid_new = proj.id.clone();
 
@@ -3590,6 +3733,7 @@ impl DiveApp {
                     })
                     .collect();
                 if !orphan_threads.is_empty() {
+                    shown_any_group = true;
                     threads_col = threads_col.child(
                         div()
                             .mt_1p5()
@@ -3606,87 +3750,101 @@ impl DiveApp {
                     }
                 }
 
-                // No Project group (always accessible for project-free sessions).
+                // No Project group (always accessible when not filtering, or when matches exist).
                 let no_proj_threads: Vec<&ThreadSummary> = regular_threads
                     .iter()
                     .copied()
                     .filter(|t| t.worktree.as_deref().map(str::trim).unwrap_or("").is_empty())
                     .collect();
+                let show_no_project = !searching || !no_proj_threads.is_empty();
                 let np_key = "__no_project__".to_string();
-                let np_collapsed = self.collapsed_projects.contains(&np_key);
-                threads_col = threads_col.child(
-                    div()
-                        .id("grp-hdr-no-project")
-                        .mt_1()
-                        .px_1p5()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x151821)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.toggle_project_collapsed(np_key.clone(), cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1p5()
-                                .child(icon(
-                                    if np_collapsed {
-                                        Icon::ChevronRight
-                                    } else {
-                                        Icon::ChevronDown
-                                    },
-                                    11.0,
-                                    0x6b7280,
-                                ))
-                                .child(icon(Icon::MessageSquare, 12.0, 0x8b92a5))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0x9ca3af))
-                                        .child("No Project"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("grp-new-no-project")
-                                .flex_shrink_0()
-                                .size(px(20.0))
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(rgb(0x232736)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.select_project(None, cx);
-                                    }),
-                                )
-                                .child(icon(Icon::Plus, 12.0, 0x8b92a5)),
-                        ),
-                );
-                if !np_collapsed {
-                    for t in no_proj_threads {
-                        threads_col = threads_col
-                            .child(div().pl_3().child(self.render_thread_row(t, false, cx)));
+                let np_collapsed = !searching && self.collapsed_projects.contains(&np_key);
+                if show_no_project {
+                    shown_any_group = true;
+                    threads_col = threads_col.child(
+                        div()
+                            .id("grp-hdr-no-project")
+                            .mt_1()
+                            .px_1p5()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x151821)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_project_collapsed(np_key.clone(), cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .child(icon(
+                                        if np_collapsed {
+                                            Icon::ChevronRight
+                                        } else {
+                                            Icon::ChevronDown
+                                        },
+                                        11.0,
+                                        0x6b7280,
+                                    ))
+                                    .child(icon(Icon::MessageSquare, 12.0, 0x8b92a5))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x9ca3af))
+                                            .child("No Project"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("grp-new-no-project")
+                                    .flex_shrink_0()
+                                    .size(px(20.0))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgb(0x232736)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.select_project(None, cx);
+                                        }),
+                                    )
+                                    .child(icon(Icon::Plus, 12.0, 0x8b92a5)),
+                            ),
+                    );
+                    if !np_collapsed {
+                        for t in no_proj_threads {
+                            threads_col = threads_col
+                                .child(div().pl_3().child(self.render_thread_row(t, false, cx)));
+                        }
                     }
+                }
+                if searching && !shown_any_group && pinned_threads.is_empty() && archived_threads.is_empty() {
+                    threads_col = threads_col.child(
+                        div()
+                            .px_2p5()
+                            .py_3()
+                            .text_xs()
+                            .text_color(rgb(0x525866))
+                            .child("No matching sessions"),
+                    );
                 }
             } else if pinned_threads.is_empty() && regular_threads.is_empty() {
                 threads_col = threads_col.child(
@@ -3695,7 +3853,11 @@ impl DiveApp {
                         .py_2()
                         .text_xs()
                         .text_color(rgb(0x525866))
-                        .child("No sessions yet"),
+                        .child(if searching {
+                            "No matching sessions"
+                        } else {
+                            "No sessions yet"
+                        }),
                 );
             } else {
                 // Unified / mixed inbox: all sessions across all projects & No Project together.
@@ -3740,7 +3902,7 @@ impl DiveApp {
                         0x6b7280,
                     )),
             );
-            if self.show_archived {
+            if self.show_archived || searching {
                 for t in &archived_threads {
                     threads_col = threads_col.child(self.render_thread_row(t, true, cx));
                 }
@@ -3763,7 +3925,7 @@ impl DiveApp {
             .border_color(rgb(0x1c1e26))
             .flex()
             .flex_col()
-            // Clean macOS traffic-light bar: right-aligned borderless icon controls only
+            // Clean macOS traffic-light bar: right-aligned sidebar collapse toggle
             .child(
                 div()
                     .h(px(44.0))
@@ -3792,22 +3954,6 @@ impl DiveApp {
                                 }),
                             )
                             .child(icon(Icon::PanelLeft, 15.0, 0x8b92a5)),
-                    )
-                    .child(
-                        div()
-                            .id("header-new-thread")
-                            .size(px(26.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(rgb(0x1a1d27)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.create_new_thread(cx)),
-                            )
-                            .child(icon(Icon::SquarePen, 15.0, 0x8b92a5)),
                     ),
             )
             // Dedicated Dive brand row cleanly aligned with sidebar content column
@@ -3815,7 +3961,7 @@ impl DiveApp {
                 div()
                     .flex_shrink_0()
                     .px_3p5()
-                    .pb_2p5()
+                    .pb_2()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -3827,6 +3973,131 @@ impl DiveApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xf3f4f6))
                             .child("Dive"),
+                    ),
+            )
+            // Sleek Search + Folder (Add Project) + New Session toolbar
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .pb_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("sidebar-search-bar")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(30.0))
+                            .px_2()
+                            .rounded_lg()
+                            .bg(if searching {
+                                rgb(0x161923)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| s.bg(rgb(0x151821)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("sidebar-search-icon")
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.focus_session_search(window, cx);
+                                        }),
+                                    )
+                                    .child(icon(
+                                        Icon::Search,
+                                        14.5,
+                                        if searching { 0xd1d5db } else { 0x8b92a5 },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .child(self.sidebar_search_input.clone()),
+                            )
+                            .when(searching, |el| {
+                                el.child(
+                                    div()
+                                        .id("sidebar-search-clear")
+                                        .flex_shrink_0()
+                                        .size(px(18.0))
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x252a3a)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.clear_sidebar_search(window, cx);
+                                            }),
+                                        )
+                                        .child(icon(Icon::X, 11.5, 0x8b92a5)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .id("sidebar-add-project")
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x1a1d27)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_add_project_picker(cx);
+                                        }),
+                                    )
+                                    .child(icon(Icon::Folder, 15.0, 0x8b92a5)),
+                            )
+                            .child(
+                                div()
+                                    .id("header-new-thread")
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x1a1d27)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.create_new_thread(cx);
+                                            this.focus_prompt(window, cx);
+                                        }),
+                                    )
+                                    .child(icon(Icon::SquarePen, 15.0, 0x8b92a5)),
+                            ),
                     ),
             )
             // Calm sidebar section header (view mode is configured in Settings -> General -> Sidebar)
@@ -3844,31 +4115,15 @@ impl DiveApp {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(0x6b7280))
-                            .child(match self.sidebar_view_mode {
-                                SidebarViewMode::Projects => "Projects",
-                                SidebarViewMode::Sessions => "Sessions",
+                            .child(if searching {
+                                format!("Search Results ({total_matches})")
+                            } else {
+                                match self.sidebar_view_mode {
+                                    SidebarViewMode::Projects => "Projects".into(),
+                                    SidebarViewMode::Sessions => "Sessions".into(),
+                                }
                             }),
-                    )
-                    .when(self.sidebar_view_mode == SidebarViewMode::Projects, |el| {
-                        el.child(
-                            div()
-                                .id("sidebar-add-project")
-                                .size(px(22.0))
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(0x1a1d27)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open_add_project_picker(cx);
-                                    }),
-                                )
-                                .child(icon(Icon::Plus, 13.0, 0x8b92a5)),
-                        )
-                    }),
+                    ),
             )
             // Unified or Project-grouped sessions list (all projects always visible)
             .child(
@@ -10472,6 +10727,7 @@ impl Render for DiveApp {
                 this.attach_image_paths(paths.0.iter().cloned().collect(), cx);
             }))
             .on_action(cx.listener(Self::on_new_thread))
+            .on_action(cx.listener(Self::on_focus_session_search))
             .on_action(cx.listener(Self::on_toggle_settings))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_terminal))
@@ -10527,5 +10783,42 @@ impl Render for DiveApp {
             .when_some(self.lightbox_image.clone(), |el, (image, filename)| {
                 el.child(self.render_lightbox_overlay(image, filename, cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_search_matches_title_project_path_and_id() {
+        let now = Utc::now();
+        let thread = ThreadSummary {
+            id: ThreadId::new(),
+            title: "Fix GPUI Sidebar Search".into(),
+            worktree: Some("/Users/dev/github/CeteFall/dive".into()),
+            shared_in_ocean: false,
+            pinned: false,
+            archived: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let projects = vec![ProjectEntry {
+            id: "proj-1".into(),
+            name: "Dive Core".into(),
+            path: "/Users/dev/github/CeteFall/dive".into(),
+        }];
+
+        assert!(thread_matches_search_query(&thread, &projects, ""));
+        assert!(thread_matches_search_query(&thread, &projects, "sidebar"));
+        assert!(thread_matches_search_query(&thread, &projects, "dive core"));
+        assert!(thread_matches_search_query(&thread, &projects, "cetefall"));
+        let id_prefix = thread.id.0.to_string()[..6].to_ascii_lowercase();
+        assert!(thread_matches_search_query(&thread, &projects, &id_prefix));
+        assert!(!thread_matches_search_query(
+            &thread,
+            &projects,
+            "unrelated-xyz"
+        ));
     }
 }
