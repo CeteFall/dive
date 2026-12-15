@@ -1,9 +1,17 @@
 use dive_proto::{LocalIpcRequest, LocalIpcResponse};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+pub enum StreamCallOutcome {
+    Completed(LocalIpcResponse),
+    Cancelled,
+}
 
 /// Thin, Layer-4 IPC client communicating strictly via `dive-proto` over the local Unix socket.
 #[derive(Debug, Clone)]
@@ -51,12 +59,14 @@ impl IpcClient {
     }
 
     /// Execute a streaming IPC request (e.g. `SendPromptStream`), invoking `on_frame` for each
-    /// live `LocalIpcResponse::StreamChunk` and returning the terminal response.
+    /// live `LocalIpcResponse::StreamChunk` and returning the terminal response or `Cancelled`
+    /// if `cancel` is signalled while streaming.
     pub fn call_streaming<F>(
         &self,
         request: &LocalIpcRequest,
+        cancel: Arc<AtomicBool>,
         mut on_frame: F,
-    ) -> Result<LocalIpcResponse, String>
+    ) -> Result<StreamCallOutcome, String>
     where
         F: FnMut(LocalIpcResponse),
     {
@@ -66,7 +76,7 @@ impl IpcClient {
                 self.socket_path.display()
             )
         })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
         let mut payload =
@@ -77,23 +87,37 @@ impl IpcClient {
             .map_err(|e| format!("write error: {e}"))?;
         stream.flush().map_err(|e| format!("flush error: {e}"))?;
 
+        let deadline = Instant::now() + Duration::from_secs(180);
         let mut reader = BufReader::new(stream);
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(StreamCallOutcome::Cancelled);
+            }
             let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("stream read error: {e}"))?;
-            if n == 0 {
-                return Err("IPC stream closed before completion".into());
-            }
-            if line.trim().is_empty() {
-                continue;
-            }
-            let frame: LocalIpcResponse =
-                serde_json::from_str(&line).map_err(|e| format!("decode error: {e}"))?;
-            match frame {
-                LocalIpcResponse::StreamChunk { .. } => on_frame(frame),
-                terminal => return Ok(terminal),
+            match reader.read_line(&mut line) {
+                Ok(0) => return Err("IPC stream closed before completion".into()),
+                Ok(_) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let frame: LocalIpcResponse =
+                        serde_json::from_str(&line).map_err(|e| format!("decode error: {e}"))?;
+                    match frame {
+                        LocalIpcResponse::StreamChunk { .. } => on_frame(frame),
+                        terminal => return Ok(StreamCallOutcome::Completed(terminal)),
+                    }
+                }
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(StreamCallOutcome::Cancelled);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("IPC stream timed out waiting for response".into());
+                    }
+                }
+                Err(e) => return Err(format!("stream read error: {e}")),
             }
         }
     }

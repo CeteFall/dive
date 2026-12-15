@@ -6,7 +6,7 @@ use crate::composer_triggers::{
     parse_active_trigger,
 };
 use crate::icons::{Icon, icon, icon_rotated};
-use crate::ipc_client::IpcClient;
+use crate::ipc_client::{IpcClient, StreamCallOutcome};
 use crate::keybindings::{
     KeybindingAction, KeybindingStore, format_keystroke_display, keystroke_from_key_down,
 };
@@ -33,6 +33,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 actions!(
@@ -59,8 +60,10 @@ actions!(
 );
 
 pub fn bind_workspace_keys(cx: &mut App, kb: &KeybindingStore) {
+    let cmd_k_taken = KeybindingAction::ALL
+        .into_iter()
+        .any(|a| kb.binding(a).eq_ignore_ascii_case("cmd-k"));
     let mut bindings = vec![
-        KeyBinding::new("cmd-k", FocusComposer, None),
         KeyBinding::new("escape", EscapeAction, None),
         KeyBinding::new("ctrl-shift-tab", PrevThread, None),
         KeyBinding::new("ctrl-tab", NextThread, None),
@@ -70,6 +73,9 @@ pub fn bind_workspace_keys(cx: &mut App, kb: &KeybindingStore) {
         KeyBinding::new("cmd-4", SelectSlot4, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
     ];
+    if !cmd_k_taken {
+        bindings.push(KeyBinding::new("cmd-k", FocusComposer, None));
+    }
 
     let dynamic: [(KeybindingAction, Box<dyn gpui::Action>); 11] = [
         (KeybindingAction::NewThread, Box::new(NewThread)),
@@ -673,6 +679,7 @@ pub struct DiveApp {
     collapsed_projects: HashSet<String>,
     show_archived: bool,
     thread_menu: Option<(ThreadId, MenuAnchor)>,
+    thread_menu_y: f32,
     composer_popover: Option<ComposerPopover>,
     project_menu_open: bool,
     renaming_thread: Option<ThreadId>,
@@ -704,6 +711,7 @@ pub struct DiveApp {
 
     // Real-time streaming & 60fps micro-interaction state
     streaming: Option<ActiveStreamState>,
+    active_stream_cancel: Option<Arc<AtomicBool>>,
     title_anims: HashMap<ThreadId, TitleRewriteAnim>,
     modal_opened_at: Option<Instant>,
     popover_opened_at: Option<Instant>,
@@ -745,6 +753,8 @@ pub struct DiveApp {
     terminal_open: bool,
     terminal_cwd: PathBuf,
     terminal_entries: Vec<TerminalEntry>,
+    terminal_history: Vec<String>,
+    terminal_history_idx: Option<usize>,
     terminal_input: Entity<TextInput>,
     terminal_scroll: ScrollHandle,
     terminal_rx: Option<mpsc::Receiver<TerminalEvent>>,
@@ -801,11 +811,14 @@ impl DiveApp {
                 .allow_empty_submit()
         });
         let terminal_input = cx.new(|cx| {
-            TextInput::new("Run command in project directory...", cx).borderless()
+            TextInput::new("Run command in project directory...", cx)
+                .borderless()
+                .compact()
         });
         let sidebar_search_input = cx.new(|cx| {
             TextInput::new("Search", cx)
                 .borderless()
+                .compact()
                 .allow_empty_submit()
         });
         let rename_input = cx.new(|cx| TextInput::new("Enter session title...", cx));
@@ -923,6 +936,15 @@ impl DiveApp {
         )
         .detach();
 
+        cx.subscribe_in(
+            &terminal_input,
+            window,
+            |this, _input, ev: &InputNavEvent, window, cx| {
+                this.handle_terminal_history_nav(ev.key, window, cx);
+            },
+        )
+        .detach();
+
         let initial_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
         let mut app = Self {
@@ -937,6 +959,7 @@ impl DiveApp {
             collapsed_projects: HashSet::new(),
             show_archived: false,
             thread_menu: None,
+            thread_menu_y: 86.0,
             composer_popover: None,
             project_menu_open: false,
             renaming_thread: None,
@@ -964,6 +987,7 @@ impl DiveApp {
             fetching_provider_models: false,
             discovered_models: Vec::new(),
             streaming: None,
+            active_stream_cancel: None,
             title_anims: HashMap::new(),
             modal_opened_at: None,
             popover_opened_at: None,
@@ -995,6 +1019,8 @@ impl DiveApp {
             terminal_open: false,
             terminal_cwd: initial_cwd,
             terminal_entries: Vec::new(),
+            terminal_history: Vec::new(),
+            terminal_history_idx: None,
             terminal_input,
             terminal_scroll: ScrollHandle::new(),
             terminal_rx: None,
@@ -1324,6 +1350,46 @@ impl DiveApp {
         self.toggle_terminal(window, cx);
     }
 
+    fn handle_terminal_history_nav(
+        &mut self,
+        key: InputNavKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_history.is_empty() {
+            return;
+        }
+        match key {
+            InputNavKey::Up => {
+                let next_idx = match self.terminal_history_idx {
+                    None => self.terminal_history.len() - 1,
+                    Some(i) => i.saturating_sub(1),
+                };
+                self.terminal_history_idx = Some(next_idx);
+                let cmd = self.terminal_history[next_idx].clone();
+                self.terminal_input
+                    .update(cx, |input, cx| input.set_text(cmd, window, cx));
+            }
+            InputNavKey::Down => {
+                let Some(curr) = self.terminal_history_idx else {
+                    return;
+                };
+                if curr + 1 < self.terminal_history.len() {
+                    let next_idx = curr + 1;
+                    self.terminal_history_idx = Some(next_idx);
+                    let cmd = self.terminal_history[next_idx].clone();
+                    self.terminal_input
+                        .update(cx, |input, cx| input.set_text(cmd, window, cx));
+                } else {
+                    self.terminal_history_idx = None;
+                    self.terminal_input
+                        .update(cx, |input, cx| input.clear(window, cx));
+                }
+            }
+            InputNavKey::Tab => {}
+        }
+    }
+
     fn run_terminal_command(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
         let cmd = raw.trim().to_string();
         if cmd.is_empty() {
@@ -1331,6 +1397,14 @@ impl DiveApp {
         }
         self.terminal_input
             .update(cx, |input, cx| input.clear(window, cx));
+        if self.terminal_history.last().map(String::as_str) != Some(cmd.as_str()) {
+            self.terminal_history.push(cmd.clone());
+            if self.terminal_history.len() > 100 {
+                let drain = self.terminal_history.len() - 100;
+                self.terminal_history.drain(..drain);
+            }
+        }
+        self.terminal_history_idx = None;
 
         if cmd == "clear" {
             self.terminal_entries.clear();
@@ -1368,10 +1442,10 @@ impl DiveApp {
         self.terminal_scroll.scroll_to_bottom();
         self.ensure_anim_loop(cx);
 
-        // Wrap command to capture working directory updates (`cd`) cleanly via a unique sentinel.
+        // Wrap command with newlines so trailing `# comments` inside `cmd` never comment out `}`.
         let sentinel = "__DIVE_TERM_PWD__";
         let wrapped = format!(
-            "{{ {cmd}; }} 2>&1; __dive_ec=$?; printf '\\n{sentinel}%s\\n' \"$PWD\"; exit $__dive_ec"
+            "{{\n{cmd}\n}} 2>&1\n__dive_ec=$?\nprintf '\\n{sentinel}%s\\n' \"$PWD\"\nexit $__dive_ec"
         );
         let child_res = Command::new("/bin/zsh")
             .arg("-lc")
@@ -1421,9 +1495,9 @@ impl DiveApp {
 
     fn stop_terminal_command(&mut self, cx: &mut Context<Self>) {
         if let Some(pid) = self.terminal_running_pid.take() {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
+            let pid_s = pid.to_string();
+            let _ = Command::new("pkill").args(["-TERM", "-P", &pid_s]).status();
+            let _ = Command::new("kill").args(["-TERM", &pid_s]).status();
             if let Some(last) = self.terminal_entries.last_mut() {
                 last.output.push_str("\n^C (terminated)\n");
                 last.running = false;
@@ -2440,6 +2514,18 @@ impl DiveApp {
         self.send_prompt_text(text, window, cx);
     }
 
+    fn cancel_active_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.active_stream_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if self.sending_prompt || self.streaming.is_some() {
+            self.sending_prompt = false;
+            self.streaming = None;
+            self.generating_title = None;
+            self.show_toast("Stopped current generation.", false, cx);
+        }
+    }
+
     fn send_prompt_text(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
         if (prompt.trim().is_empty() && self.pending_images.is_empty()) || self.sending_prompt {
             return;
@@ -2447,6 +2533,10 @@ impl DiveApp {
         self.composer_trigger = None;
         self.composer_candidates.clear();
         self.composer_selected_idx = 0;
+        let proj_root = self.effective_project_dir();
+        if self.project_files_root != proj_root {
+            self.skills_cache = discover_skills(proj_root.as_deref());
+        }
         let prompt = expand_skills_in_prompt(&prompt, &self.skills_cache);
         if !self.daemon_online {
             self.toast = Some((
@@ -2502,6 +2592,8 @@ impl DiveApp {
         self.ensure_anim_loop(cx);
         cx.notify();
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.active_stream_cancel = Some(cancel_flag.clone());
         let ipc = self.ipc.clone();
         let existing_tid = self.active_thread;
         let active_project_path = self.active_project().map(|p| p.path.clone());
@@ -2514,6 +2606,7 @@ impl DiveApp {
         };
 
         cx.spawn(async move |this, cx| {
+            let cancel_for_bg = cancel_flag.clone();
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
@@ -2534,6 +2627,7 @@ impl DiveApp {
                             prompt,
                             images: attachments,
                         },
+                        cancel_for_bg,
                         |frame| {
                             if let LocalIpcResponse::StreamChunk { chunk, .. } = frame {
                                 let _ = stream_tx.send(chunk);
@@ -2552,6 +2646,14 @@ impl DiveApp {
                     let (_, t_upd, _) = stream.drain_and_advance();
                     final_title = t_upd;
                 }
+                let was_cancelled = cancel_flag.load(Ordering::Relaxed);
+                if app
+                    .active_stream_cancel
+                    .as_ref()
+                    .is_some_and(|f| Arc::ptr_eq(f, &cancel_flag))
+                {
+                    app.active_stream_cancel = None;
+                }
                 app.sending_prompt = false;
                 app.streaming = None;
                 app.generating_title = None;
@@ -2569,7 +2671,7 @@ impl DiveApp {
                             app.warm_image_cache_for_events();
                             app.scroll_handle.scroll_to_bottom();
                         }
-                        if let LocalIpcResponse::Error(err) = turn {
+                        if let StreamCallOutcome::Completed(LocalIpcResponse::Error(err)) = turn {
                             app.show_toast(err.message, true, cx);
                         }
                         if app.side_panel_open && app.side_panel_tab == SidePanelTab::Changes {
@@ -2578,7 +2680,9 @@ impl DiveApp {
                         app.refresh_from_daemon(cx);
                     }
                     Err(err) => {
-                        app.show_toast(err, true, cx);
+                        if !was_cancelled {
+                            app.show_toast(err, true, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -3148,6 +3252,7 @@ impl DiveApp {
         &mut self,
         thread_id: ThreadId,
         anchor: MenuAnchor,
+        anchor_y_px: f32,
         cx: &mut Context<Self>,
     ) {
         self.composer_popover = None;
@@ -3156,6 +3261,7 @@ impl DiveApp {
             self.menu_opened_at = None;
         } else {
             self.thread_menu = Some((thread_id, anchor));
+            self.thread_menu_y = anchor_y_px.clamp(48.0, 520.0);
             self.menu_opened_at = Some(Instant::now());
             self.ensure_anim_loop(cx);
         }
@@ -3556,9 +3662,10 @@ impl DiveApp {
                     .hover(|s| s.bg(rgb(0x252a38)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            this.open_thread_menu(tid, MenuAnchor::Sidebar, cx);
+                            let y: f32 = ev.position.y.into();
+                            this.open_thread_menu(tid, MenuAnchor::Sidebar, y - 12.0, cx);
                         }),
                     )
                     .child(icon(
@@ -4991,11 +5098,17 @@ impl DiveApp {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, window, cx| {
-                                                            let text =
-                                                                this.prompt_input.read(cx).text();
-                                                            this.handle_prompt_submit(
-                                                                text, window, cx,
-                                                            );
+                                                            if this.sending_prompt {
+                                                                this.cancel_active_turn(cx);
+                                                            } else {
+                                                                let text = this
+                                                                    .prompt_input
+                                                                    .read(cx)
+                                                                    .text();
+                                                                this.handle_prompt_submit(
+                                                                    text, window, cx,
+                                                                );
+                                                            }
                                                         }),
                                                     )
                                                     .child(if self.sending_prompt {
@@ -5281,6 +5394,9 @@ impl DiveApp {
         let mut scroll_col = div()
             .id("workspace-scroll")
             .track_scroll(&self.scroll_handle)
+            .on_scroll(cx.listener(|_this, _, _, cx| {
+                cx.notify();
+            }))
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -9136,7 +9252,7 @@ impl DiveApp {
             MenuAnchor::Sidebar => div()
                 .absolute()
                 .left(px(self.sidebar_width_px.max(20.0) - 8.0))
-                .top(px(86.0 - menu_glide))
+                .top(px((self.thread_menu_y - menu_glide).max(40.0)))
                 .opacity(menu_p)
                 .child(menu_card),
         };
@@ -9675,7 +9791,8 @@ impl DiveApp {
 
         let pop_p = anim_progress(self.popover_opened_at, 115.0);
         let term_offset = if self.terminal_open { 220.0 } else { 0.0 };
-        let pop_pb = 86.0 + term_offset + pop_p * 8.0;
+        let img_offset = if self.pending_images.is_empty() { 0.0 } else { 64.0 };
+        let pop_pb = 86.0 + term_offset + img_offset + pop_p * 8.0;
 
         div()
             .id("composer-popover-backdrop")
@@ -9730,9 +9847,16 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let term_offset = if self.terminal_open { 220.0 } else { 0.0 };
-        let pb = 98.0 + term_offset;
+        let img_offset = if self.pending_images.is_empty() { 0.0 } else { 64.0 };
+        let pb = 98.0 + term_offset + img_offset;
 
-        let mut list = div().flex().flex_col().gap_0p5();
+        let mut list = div()
+            .id("composer-ac-scroll")
+            .max_h(px(236.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5();
         if self.composer_candidates.is_empty() {
             let empty_msg = match trigger.kind {
                 TriggerKind::File => {
@@ -9820,6 +9944,7 @@ impl DiveApp {
 
         let card = div()
             .id("composer-autocomplete-card")
+            .occlude()
             .w(px(420.0))
             .max_h(px(280.0))
             .p_1p5()
@@ -9831,6 +9956,9 @@ impl DiveApp {
             .flex()
             .flex_col()
             .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .child(
                 div()
                     .px_2p5()

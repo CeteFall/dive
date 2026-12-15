@@ -143,12 +143,14 @@ pub struct TextInput {
     content: SharedString,
     placeholder: SharedString,
     borderless: bool,
+    compact: bool,
     allow_empty_submit: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    last_scroll_x: Pixels,
     is_selecting: bool,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
@@ -166,12 +168,14 @@ impl TextInput {
             content: "".into(),
             placeholder: placeholder.into(),
             borderless: false,
+            compact: false,
             allow_empty_submit: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            last_scroll_x: px(0.),
             is_selecting: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -180,6 +184,11 @@ impl TextInput {
 
     pub fn borderless(mut self) -> Self {
         self.borderless = true;
+        self
+    }
+
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
 
@@ -234,6 +243,7 @@ impl TextInput {
         self.marked_range = None;
         self.last_layout = None;
         self.last_bounds = None;
+        self.last_scroll_x = px(0.);
         self.is_selecting = false;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -579,7 +589,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.last_scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -852,7 +862,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.last_scroll_x);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -1040,6 +1050,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.last_scroll_x = scroll_x;
         });
     }
 }
@@ -1087,12 +1098,20 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .text_sm()
-            .text_color(rgb(0xf3f4f6))
-            .line_height(px(22.));
+            .text_color(rgb(0xf3f4f6));
+
+        let base = if self.compact {
+            base.text_xs().line_height(px(18.))
+        } else {
+            base.text_sm().line_height(px(22.))
+        };
 
         if self.borderless {
-            base.py_1().child(TextElement { input: cx.entity() })
+            if self.compact {
+                base.py_0p5().child(TextElement { input: cx.entity() })
+            } else {
+                base.py_1().child(TextElement { input: cx.entity() })
+            }
         } else {
             base.rounded_lg()
                 .bg(rgb(0x13151c))
