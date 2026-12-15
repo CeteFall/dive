@@ -1,0 +1,19 @@
+[package]
+name = "dive-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dive-ui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dive-proto.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+serde_json.workspace = true
+unicode-segmentation.workspace = true
+uuid.workspace = true

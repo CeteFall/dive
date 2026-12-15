@@ -1,0 +1,76 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dive-proto",
+    "crates/dive-auth",
+    "crates/dive-net",
+    "crates/dive-sandbox",
+    "crates/dive-workspace",
+    "crates/dive-llm",
+    "crates/dive-store",
+    "crates/dive-harness",
+    "crates/dive-island",
+    "crates/dive-server",
+    "crates/dive-cli",
+    "crates/dive-ui",
+]
+# Core/daemon/CLI crates build everywhere (including headless servers/CI without GPU/Metal).
+# Build the GPUI desktop app explicitly with: `cargo build -p dive-ui`
+default-members = [
+    "crates/dive-proto",
+    "crates/dive-auth",
+    "crates/dive-net",
+    "crates/dive-sandbox",
+    "crates/dive-workspace",
+    "crates/dive-llm",
+    "crates/dive-store",
+    "crates/dive-harness",
+    "crates/dive-island",
+    "crates/dive-server",
+    "crates/dive-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+futures-lite = "2.6"
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit"] }
+hex = "0.4"
+iroh = "1.7"
+iroh-gossip = "0.103"
+iroh-relay = { version = "1.7", features = ["server"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-segmentation = "1.12"
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.17", features = ["v4", "serde"] }
+
+# Internal crates
+dive-proto = { path = "crates/dive-proto" }
+dive-auth = { path = "crates/dive-auth" }
+dive-net = { path = "crates/dive-net" }
+dive-sandbox = { path = "crates/dive-sandbox" }
+dive-workspace = { path = "crates/dive-workspace" }
+dive-llm = { path = "crates/dive-llm" }
+dive-store = { path = "crates/dive-store" }
+dive-harness = { path = "crates/dive-harness" }
+dive-island = { path = "crates/dive-island" }
+dive-server = { path = "crates/dive-server" }

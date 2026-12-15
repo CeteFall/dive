@@ -1,0 +1,279 @@
+use crate::capability::{ApprovalDecision, ApprovalRequest, CapabilityGrant, RolePreset};
+use crate::identity::{IslandEndpoint, OceanId, WhaleId, WhaleProfile};
+use crate::presence::{PresenceEvent, WhaleActivity};
+use crate::runtime::{ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode};
+use crate::thread::{ModelRole, ThreadEvent, ThreadId, ThreadSummary, ToolCall, ToolResult};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Application-layer protocol identifier for Dive RPC over Iroh QUIC.
+pub const ALPN_RPC: &[u8] = b"/dive/rpc/1";
+
+/// Dedicated ALPN for isolated Inference Pool requests.
+pub const ALPN_INFERENCE: &[u8] = b"/dive/inference/1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferenceMessage {
+    pub role: ModelRole,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferenceRequest {
+    pub model: String,
+    pub messages: Vec<InferenceMessage>,
+    pub enable_reasoning: bool,
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferenceResponse {
+    pub model: String,
+    pub content: String,
+    pub reasoning_content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub prompt_cache_hit_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum RpcRequest {
+    Ping,
+    GetProfile,
+    ListThreads,
+    GetThreadEvents {
+        thread_id: ThreadId,
+    },
+    SubmitThreadPrompt {
+        thread_id: ThreadId,
+        prompt: String,
+    },
+    RunInference {
+        request: InferenceRequest,
+    },
+    PublishPresence {
+        event: PresenceEvent,
+    },
+    AddIsland {
+        ocean_id: OceanId,
+        island: IslandEndpoint,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", content = "data", rename_all = "snake_case")]
+pub enum RpcResponse {
+    Pong,
+    Profile(WhaleProfile),
+    Threads(Vec<ThreadSummary>),
+    ThreadEvents(Vec<ThreadEvent>),
+    Inference(InferenceResponse),
+    Ack,
+    Error(RpcError),
+}
+
+/// Local control-plane RPC exchanged between `dive-cli` / `dive-ui` and the local `dive-server`
+/// daemon over Unix domain socket / loopback IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LocalIpcRequest {
+    Status,
+    ListThreads,
+    GetThreadEvents {
+        thread_id: ThreadId,
+    },
+    CreateThread {
+        title: String,
+        worktree: Option<String>,
+        shared_in_ocean: bool,
+    },
+    RenameThread {
+        thread_id: ThreadId,
+        title: String,
+    },
+    GenerateThreadTitle {
+        thread_id: ThreadId,
+    },
+    SetThreadPinned {
+        thread_id: ThreadId,
+        pinned: bool,
+    },
+    SetThreadArchived {
+        thread_id: ThreadId,
+        archived: bool,
+    },
+    SetThreadShared {
+        thread_id: ThreadId,
+        shared_in_ocean: bool,
+    },
+    DuplicateThread {
+        thread_id: ThreadId,
+    },
+    DeleteThread {
+        thread_id: ThreadId,
+    },
+    SendPrompt {
+        thread_id: ThreadId,
+        prompt: String,
+    },
+    SendPromptStream {
+        thread_id: ThreadId,
+        prompt: String,
+    },
+    GrantPeer {
+        peer: WhaleId,
+        role: RolePreset,
+        allowed_repos: Vec<String>,
+        require_host_approval: bool,
+    },
+    RevokePeer {
+        peer: WhaleId,
+    },
+    ListPeers,
+    ListPresence,
+    UpdateActivity {
+        activity: WhaleActivity,
+        status_line: Option<String>,
+    },
+    ConfigureLlm {
+        base_url: String,
+        api_key: String,
+        model: String,
+    },
+    GetLlmConfig,
+    GetRuntimeSettings,
+    SelectProvider {
+        provider_id: String,
+        model: Option<String>,
+    },
+    SelectModel {
+        model: String,
+    },
+    SetReasoningEffort {
+        effort: ReasoningEffort,
+    },
+    SetSandboxMode {
+        mode: SandboxMode,
+    },
+    UpsertProvider {
+        id: String,
+        name: String,
+        base_url: String,
+        api_key: Option<String>,
+        models: Vec<String>,
+        make_active: bool,
+    },
+    DeleteProvider {
+        id: String,
+    },
+    SelectProject {
+        /// `None` switches to "No Project" mode.
+        project_id: Option<String>,
+    },
+    AddProject {
+        path: String,
+        name: Option<String>,
+        make_active: bool,
+    },
+    RemoveProject {
+        id: String,
+    },
+    ListApprovals,
+    DecideApproval {
+        approval_id: Uuid,
+        decision: ApprovalDecision,
+    },
+    DialRemote {
+        peer: WhaleId,
+        islands: Vec<IslandEndpoint>,
+        request: RpcRequest,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum TurnStreamChunk {
+    StepStarted { step: usize },
+    ReasoningDelta(String),
+    ContentDelta(String),
+    ToolInvoked(ToolCall),
+    ToolCompleted(ToolResult),
+    TitleGenerating,
+    TitleUpdated(ThreadSummary),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "data", rename_all = "snake_case")]
+pub enum LocalIpcResponse {
+    Status {
+        profile: WhaleProfile,
+        islands: Vec<IslandEndpoint>,
+        direct_addrs: Vec<String>,
+    },
+    Threads(Vec<ThreadSummary>),
+    ThreadCreated(ThreadSummary),
+    ThreadUpdated(ThreadSummary),
+    ThreadEvents(Vec<ThreadEvent>),
+    StreamChunk {
+        thread_id: ThreadId,
+        chunk: TurnStreamChunk,
+    },
+    TurnCompleted {
+        thread_id: ThreadId,
+        answer: String,
+    },
+    Peers(Vec<CapabilityGrant>),
+    Presence(Vec<PresenceEvent>),
+    LlmConfig {
+        base_url: String,
+        model: String,
+        has_api_key: bool,
+    },
+    RuntimeSettings(RuntimeSettingsSnapshot),
+    Approvals(Vec<(ApprovalRequest, ApprovalDecision)>),
+    RemoteResponse(RpcResponse),
+    Ok,
+    Error(RpcError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::WhaleId;
+
+    #[test]
+    fn rpc_roundtrip_serialization() {
+        let req = RpcRequest::RunInference {
+            request: InferenceRequest {
+                model: "deepseek-reasoner".into(),
+                messages: vec![InferenceMessage {
+                    role: ModelRole::User,
+                    content: "Explain Ocean mesh".into(),
+                    reasoning_content: None,
+                    tool_call_id: None,
+                    tool_calls: vec![],
+                }],
+                enable_reasoning: true,
+                max_tokens: Some(1024),
+            },
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: RpcRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(req, decoded);
+
+        let whale = WhaleId::from_public_key_bytes(&[7u8; 32]);
+        assert_eq!(whale.as_bytes_32().unwrap(), [7u8; 32]);
+    }
+}

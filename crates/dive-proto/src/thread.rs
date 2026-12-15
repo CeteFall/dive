@@ -1,0 +1,112 @@
+use crate::identity::WhaleId;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ThreadId(pub Uuid);
+
+impl ThreadId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for ThreadId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TurnId(pub Uuid);
+
+impl TurnId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for TurnId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub tool_call_id: String,
+    pub name: String,
+    pub output: String,
+    pub is_error: bool,
+}
+
+/// Structured append-only event stream for a Thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ThreadEvent {
+    UserMessage {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        author: WhaleId,
+        content: String,
+        timestamp: DateTime<Utc>,
+    },
+    ReasoningDelta {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        delta: String,
+        timestamp: DateTime<Utc>,
+    },
+    AssistantMessage {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        content: String,
+        reasoning_summary: Option<String>,
+        timestamp: DateTime<Utc>,
+    },
+    ToolInvoked {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        call: ToolCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
+        timestamp: DateTime<Utc>,
+    },
+    ToolCompleted {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        result: ToolResult,
+        timestamp: DateTime<Utc>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub id: ThreadId,
+    pub title: String,
+    pub worktree: Option<String>,
+    pub shared_in_ocean: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}

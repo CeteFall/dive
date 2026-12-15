@@ -1,0 +1,26 @@
+[package]
+name = "dive-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+dive-auth.workspace = true
+dive-harness.workspace = true
+dive-llm.workspace = true
+dive-net.workspace = true
+dive-proto.workspace = true
+dive-sandbox.workspace = true
+dive-store.workspace = true
+dive-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+dive-island.workspace = true

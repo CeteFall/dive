@@ -1,0 +1,20 @@
+pub mod capability;
+pub mod identity;
+pub mod presence;
+pub mod rpc;
+pub mod runtime;
+pub mod thread;
+
+pub use capability::{ApprovalDecision, ApprovalRequest, Capability, CapabilityGrant, RolePreset};
+pub use identity::{IslandEndpoint, OceanId, OceanInvite, WhaleId, WhaleProfile};
+pub use presence::{OceanSplashEvent, PresenceEvent, WhaleActivity};
+pub use rpc::{
+    ALPN_INFERENCE, ALPN_RPC, InferenceMessage, InferenceRequest, InferenceResponse,
+    LocalIpcRequest, LocalIpcResponse, RpcError, RpcRequest, RpcResponse, TurnStreamChunk,
+};
+pub use runtime::{
+    ProjectEntry, ProviderProfile, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode,
+};
+pub use thread::{
+    ModelRole, ThreadEvent, ThreadId, ThreadSummary, ToolCall, ToolResult, TurnId,
+};

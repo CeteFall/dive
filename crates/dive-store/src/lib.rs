@@ -1,0 +1,466 @@
+use chrono::{DateTime, Utc};
+use dive_proto::{ThreadEvent, ThreadId, ThreadSummary, WhaleId};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+use std::sync::Mutex;
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("invalid uuid in database: {0}")]
+    Uuid(#[from] uuid::Error),
+    #[error("invalid timestamp in database: {0}")]
+    Chrono(#[from] chrono::ParseError),
+    #[error("thread {0:?} not found")]
+    ThreadNotFound(ThreadId),
+}
+
+pub trait EventStore: Send + Sync {
+    fn upsert_thread(&self, summary: &ThreadSummary) -> Result<(), StoreError>;
+    fn get_thread(&self, thread_id: ThreadId) -> Result<Option<ThreadSummary>, StoreError>;
+    fn list_threads(&self) -> Result<Vec<ThreadSummary>, StoreError>;
+    fn rename_thread(&self, thread_id: ThreadId, title: &str) -> Result<ThreadSummary, StoreError>;
+    fn set_thread_pinned(
+        &self,
+        thread_id: ThreadId,
+        pinned: bool,
+    ) -> Result<ThreadSummary, StoreError>;
+    fn set_thread_archived(
+        &self,
+        thread_id: ThreadId,
+        archived: bool,
+    ) -> Result<ThreadSummary, StoreError>;
+    fn set_thread_shared(
+        &self,
+        thread_id: ThreadId,
+        shared_in_ocean: bool,
+    ) -> Result<ThreadSummary, StoreError>;
+    fn duplicate_thread(&self, thread_id: ThreadId) -> Result<ThreadSummary, StoreError>;
+    fn delete_thread(&self, thread_id: ThreadId) -> Result<(), StoreError>;
+    fn append_event(&self, thread_id: ThreadId, event: &ThreadEvent) -> Result<i64, StoreError>;
+    fn load_events(&self, thread_id: ThreadId) -> Result<Vec<ThreadEvent>, StoreError>;
+    fn record_audit(&self, actor: &WhaleId, action: &str, detail: &str) -> Result<(), StoreError>;
+}
+
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StoreError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS threads (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                worktree TEXT,
+                shared_in_ocean INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS thread_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_thread_events_thread
+                ON thread_events (thread_id, seq);
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )?;
+
+        // Idempotent migration for existing SQLite databases created before pinned/archived existed.
+        let _ = conn.execute(
+            "ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn parse_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSummaryRow> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+        ))
+    }
+
+    fn build_summary(raw: RawSummaryRow) -> Result<ThreadSummary, StoreError> {
+        let (id_s, title, worktree, shared, pinned, archived, created_s, updated_s) = raw;
+        Ok(ThreadSummary {
+            id: ThreadId(Uuid::parse_str(&id_s)?),
+            title,
+            worktree,
+            shared_in_ocean: shared != 0,
+            pinned: pinned != 0,
+            archived: archived != 0,
+            created_at: DateTime::parse_from_rfc3339(&created_s)?.with_timezone(&Utc),
+            updated_at: DateTime::parse_from_rfc3339(&updated_s)?.with_timezone(&Utc),
+        })
+    }
+
+    fn fetch_thread_locked(
+        conn: &Connection,
+        thread_id: ThreadId,
+    ) -> Result<Option<ThreadSummary>, StoreError> {
+        let raw = conn
+            .query_row(
+                "SELECT id, title, worktree, shared_in_ocean, pinned, archived, created_at, updated_at
+                 FROM threads WHERE id = ?1",
+                params![thread_id.0.to_string()],
+                Self::parse_summary_row,
+            )
+            .optional()?;
+        match raw {
+            Some(r) => Ok(Some(Self::build_summary(r)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+type RawSummaryRow = (
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+    String,
+    String,
+);
+
+impl EventStore for SqliteStore {
+    fn upsert_thread(&self, summary: &ThreadSummary) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO threads (id, title, worktree, shared_in_ocean, pinned, archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                worktree = excluded.worktree,
+                shared_in_ocean = excluded.shared_in_ocean,
+                pinned = excluded.pinned,
+                archived = excluded.archived,
+                updated_at = excluded.updated_at",
+            params![
+                summary.id.0.to_string(),
+                summary.title,
+                summary.worktree,
+                if summary.shared_in_ocean { 1i64 } else { 0i64 },
+                if summary.pinned { 1i64 } else { 0i64 },
+                if summary.archived { 1i64 } else { 0i64 },
+                summary.created_at.to_rfc3339(),
+                summary.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_thread(&self, thread_id: ThreadId) -> Result<Option<ThreadSummary>, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        Self::fetch_thread_locked(&conn, thread_id)
+    }
+
+    fn list_threads(&self) -> Result<Vec<ThreadSummary>, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, title, worktree, shared_in_ocean, pinned, archived, created_at, updated_at
+             FROM threads ORDER BY pinned DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], Self::parse_summary_row)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(Self::build_summary(row?)?);
+        }
+        Ok(out)
+    }
+
+    fn rename_thread(&self, thread_id: ThreadId, title: &str) -> Result<ThreadSummary, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let updated = conn.execute(
+            "UPDATE threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![title, Utc::now().to_rfc3339(), thread_id.0.to_string()],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::ThreadNotFound(thread_id));
+        }
+        Self::fetch_thread_locked(&conn, thread_id)?.ok_or(StoreError::ThreadNotFound(thread_id))
+    }
+
+    fn set_thread_pinned(
+        &self,
+        thread_id: ThreadId,
+        pinned: bool,
+    ) -> Result<ThreadSummary, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let updated = conn.execute(
+            "UPDATE threads SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
+            params![
+                if pinned { 1i64 } else { 0i64 },
+                Utc::now().to_rfc3339(),
+                thread_id.0.to_string()
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::ThreadNotFound(thread_id));
+        }
+        Self::fetch_thread_locked(&conn, thread_id)?.ok_or(StoreError::ThreadNotFound(thread_id))
+    }
+
+    fn set_thread_archived(
+        &self,
+        thread_id: ThreadId,
+        archived: bool,
+    ) -> Result<ThreadSummary, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let updated = conn.execute(
+            "UPDATE threads SET archived = ?1, pinned = CASE WHEN ?1 = 1 THEN 0 ELSE pinned END, updated_at = ?2 WHERE id = ?3",
+            params![
+                if archived { 1i64 } else { 0i64 },
+                Utc::now().to_rfc3339(),
+                thread_id.0.to_string()
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::ThreadNotFound(thread_id));
+        }
+        Self::fetch_thread_locked(&conn, thread_id)?.ok_or(StoreError::ThreadNotFound(thread_id))
+    }
+
+    fn set_thread_shared(
+        &self,
+        thread_id: ThreadId,
+        shared_in_ocean: bool,
+    ) -> Result<ThreadSummary, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let updated = conn.execute(
+            "UPDATE threads SET shared_in_ocean = ?1, updated_at = ?2 WHERE id = ?3",
+            params![
+                if shared_in_ocean { 1i64 } else { 0i64 },
+                Utc::now().to_rfc3339(),
+                thread_id.0.to_string()
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::ThreadNotFound(thread_id));
+        }
+        Self::fetch_thread_locked(&conn, thread_id)?.ok_or(StoreError::ThreadNotFound(thread_id))
+    }
+
+    fn duplicate_thread(&self, thread_id: ThreadId) -> Result<ThreadSummary, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let orig = Self::fetch_thread_locked(&conn, thread_id)?
+            .ok_or(StoreError::ThreadNotFound(thread_id))?;
+
+        let new_id = ThreadId::new();
+        let now = Utc::now();
+        let new_summary = ThreadSummary {
+            id: new_id,
+            title: format!("{} (Copy)", orig.title),
+            worktree: orig.worktree.clone(),
+            shared_in_ocean: false,
+            pinned: false,
+            archived: false,
+            created_at: now,
+            updated_at: now,
+        };
+
+        conn.execute(
+            "INSERT INTO threads (id, title, worktree, shared_in_ocean, pinned, archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 0, 0, 0, ?4, ?5)",
+            params![
+                new_id.0.to_string(),
+                new_summary.title,
+                new_summary.worktree,
+                now.to_rfc3339(),
+                now.to_rfc3339(),
+            ],
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM thread_events WHERE thread_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id.0.to_string()], |r| r.get::<_, String>(0))?;
+        let mut payloads = Vec::new();
+        for row in rows {
+            payloads.push(row?);
+        }
+        drop(stmt);
+
+        for raw in payloads {
+            let mut ev: ThreadEvent = serde_json::from_str(&raw)?;
+            match &mut ev {
+                ThreadEvent::UserMessage { thread_id, .. }
+                | ThreadEvent::ReasoningDelta { thread_id, .. }
+                | ThreadEvent::AssistantMessage { thread_id, .. }
+                | ThreadEvent::ToolInvoked { thread_id, .. }
+                | ThreadEvent::ToolCompleted { thread_id, .. } => {
+                    *thread_id = new_id;
+                }
+            }
+            let updated_json = serde_json::to_string(&ev)?;
+            conn.execute(
+                "INSERT INTO thread_events (thread_id, payload_json, created_at) VALUES (?1, ?2, ?3)",
+                params![new_id.0.to_string(), updated_json, now.to_rfc3339()],
+            )?;
+        }
+
+        Ok(new_summary)
+    }
+
+    fn delete_thread(&self, thread_id: ThreadId) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "DELETE FROM thread_events WHERE thread_id = ?1",
+            params![thread_id.0.to_string()],
+        )?;
+        conn.execute(
+            "DELETE FROM threads WHERE id = ?1",
+            params![thread_id.0.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn append_event(&self, thread_id: ThreadId, event: &ThreadEvent) -> Result<i64, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let payload_json = serde_json::to_string(event)?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO thread_events (thread_id, payload_json, created_at) VALUES (?1, ?2, ?3)",
+            params![thread_id.0.to_string(), payload_json, &now],
+        )?;
+        let _ = conn.execute(
+            "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+            params![&now, thread_id.0.to_string()],
+        );
+        Ok(conn.last_insert_rowid())
+    }
+
+    fn load_events(&self, thread_id: ThreadId) -> Result<Vec<ThreadEvent>, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM thread_events WHERE thread_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id.0.to_string()], |row| {
+            let json: String = row.get(0)?;
+            Ok(json)
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row?;
+            out.push(serde_json::from_str(&json)?);
+        }
+        Ok(out)
+    }
+
+    fn record_audit(&self, actor: &WhaleId, action: &str, detail: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO audit_log (actor, action, detail, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![actor.to_string(), action, detail, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dive_proto::TurnId;
+
+    #[test]
+    fn appends_replays_and_manages_thread_lifecycle() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let tid = ThreadId::new();
+        let now = Utc::now();
+        store
+            .upsert_thread(&ThreadSummary {
+                id: tid,
+                title: "Refactor Ocean mesh".into(),
+                worktree: Some("wt-ocean".into()),
+                shared_in_ocean: true,
+                pinned: false,
+                archived: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let whale = WhaleId("aa".repeat(32));
+        let turn = TurnId::new();
+        let ev1 = ThreadEvent::UserMessage {
+            thread_id: tid,
+            turn_id: turn,
+            author: whale.clone(),
+            content: "Run checks".into(),
+            timestamp: now,
+        };
+        let ev2 = ThreadEvent::AssistantMessage {
+            thread_id: tid,
+            turn_id: turn,
+            content: "All green!".into(),
+            reasoning_summary: Some("Checked crates".into()),
+            timestamp: now,
+        };
+
+        store.append_event(tid, &ev1).unwrap();
+        store.append_event(tid, &ev2).unwrap();
+        store
+            .record_audit(&whale, "thread.prompt", "submitted prompt")
+            .unwrap();
+
+        let renamed = store.rename_thread(tid, "Ocean Mesh Checks").unwrap();
+        assert_eq!(renamed.title, "Ocean Mesh Checks");
+
+        let pinned = store.set_thread_pinned(tid, true).unwrap();
+        assert!(pinned.pinned);
+
+        let dup = store.duplicate_thread(tid).unwrap();
+        assert_eq!(dup.title, "Ocean Mesh Checks (Copy)");
+        assert_eq!(store.load_events(dup.id).unwrap().len(), 2);
+
+        let archived = store.set_thread_archived(tid, true).unwrap();
+        assert!(archived.archived);
+        assert!(!archived.pinned);
+
+        store.delete_thread(dup.id).unwrap();
+        assert!(store.get_thread(dup.id).unwrap().is_none());
+    }
+}

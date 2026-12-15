@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+.dive/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
