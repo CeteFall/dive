@@ -3,6 +3,7 @@ mod composer_triggers;
 mod icons;
 mod ipc_client;
 mod keybindings;
+mod markdown;
 mod text_input;
 
 use app::DiveApp;

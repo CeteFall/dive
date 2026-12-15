@@ -236,8 +236,6 @@ pub struct PendingImage {
 pub struct LiveToolEntry {
     pub call: ToolCall,
     pub result: Option<ToolResult>,
-    pub started_at: Instant,
-    pub completed_at: Option<Instant>,
 }
 
 pub struct ActiveStreamState {
@@ -249,7 +247,6 @@ pub struct ActiveStreamState {
     pub content_shown_chars: usize,
     pub step_briefs: Vec<String>,
     pub live_tools: Vec<LiveToolEntry>,
-    pub tools_expanded: bool,
     pub reasoning_expanded: bool,
     pub rx: mpsc::Receiver<TurnStreamChunk>,
 }
@@ -284,8 +281,6 @@ impl ActiveStreamState {
                     self.live_tools.push(LiveToolEntry {
                         call,
                         result: None,
-                        started_at: Instant::now(),
-                        completed_at: None,
                     });
                 }
                 TurnStreamChunk::ToolCompleted(res) => {
@@ -296,7 +291,6 @@ impl ActiveStreamState {
                         .find(|t| t.call.id == res.tool_call_id && t.result.is_none())
                     {
                         entry.result = Some(res);
-                        entry.completed_at = Some(Instant::now());
                     }
                 }
                 TurnStreamChunk::TitleGenerating => title_generating = true,

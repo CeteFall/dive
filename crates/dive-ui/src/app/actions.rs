@@ -1006,7 +1006,6 @@ impl DiveApp {
             content_shown_chars: 0,
             step_briefs: Vec::new(),
             live_tools: Vec::new(),
-            tools_expanded: false,
             reasoning_expanded: self.expand_reasoning_by_default,
             rx: stream_rx,
         });
