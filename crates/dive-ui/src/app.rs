@@ -1,7 +1,10 @@
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use crate::icons::{Icon, icon, icon_rotated};
 use crate::ipc_client::IpcClient;
+use crate::keybindings::{
+    KeybindingAction, KeybindingStore, format_keystroke_display, keystroke_from_key_down,
+};
 use crate::text_input::{InputPasteImageEvent, InputSubmitEvent, TextInput};
 use dive_proto::{
     ApprovalDecision, ApprovalRequest, Capability, CapabilityGrant, ImageAttachment,
@@ -13,13 +16,14 @@ use dive_proto::{
 };
 use gpui::{
     App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Image,
-    ImageFormat, KeyBinding, MouseButton, ObjectFit, PathPromptOptions, ScrollHandle, SharedString,
-    Window, actions, div, img, prelude::*, px, rgb, rgba,
+    ImageFormat, KeyBinding, KeyDownEvent, MouseButton, ObjectFit, PathPromptOptions,
+    ScrollHandle, SharedString, Window, actions, div, img, prelude::*, px, rgb, rgba,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -29,6 +33,8 @@ actions!(
         NewThread,
         ToggleSettings,
         ToggleSidebar,
+        ToggleTerminal,
+        ToggleSidePanel,
         FocusComposer,
         ToggleMessageStyle,
         EscapeAction,
@@ -43,26 +49,54 @@ actions!(
     ]
 );
 
-pub fn bind_workspace_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-n", NewThread, None),
-        KeyBinding::new("cmd-,", ToggleSettings, None),
-        KeyBinding::new("cmd-b", ToggleSidebar, None),
-        KeyBinding::new("cmd-l", FocusComposer, None),
+pub fn bind_workspace_keys(cx: &mut App, kb: &KeybindingStore) {
+    let mut bindings = vec![
         KeyBinding::new("cmd-k", FocusComposer, None),
-        KeyBinding::new("cmd-shift-m", ToggleMessageStyle, None),
         KeyBinding::new("escape", EscapeAction, None),
-        KeyBinding::new("cmd-[", PrevThread, None),
-        KeyBinding::new("cmd-]", NextThread, None),
         KeyBinding::new("ctrl-shift-tab", PrevThread, None),
         KeyBinding::new("ctrl-tab", NextThread, None),
         KeyBinding::new("cmd-1", SelectSlot1, None),
         KeyBinding::new("cmd-2", SelectSlot2, None),
         KeyBinding::new("cmd-3", SelectSlot3, None),
         KeyBinding::new("cmd-4", SelectSlot4, None),
-        KeyBinding::new("cmd-r", RefreshDaemon, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
-    ]);
+    ];
+
+    let dynamic: [(KeybindingAction, Box<dyn gpui::Action>); 10] = [
+        (KeybindingAction::NewThread, Box::new(NewThread)),
+        (KeybindingAction::ToggleSettings, Box::new(ToggleSettings)),
+        (KeybindingAction::ToggleSidebar, Box::new(ToggleSidebar)),
+        (KeybindingAction::ToggleTerminal, Box::new(ToggleTerminal)),
+        (KeybindingAction::ToggleSidePanel, Box::new(ToggleSidePanel)),
+        (KeybindingAction::FocusComposer, Box::new(FocusComposer)),
+        (
+            KeybindingAction::ToggleMessageStyle,
+            Box::new(ToggleMessageStyle),
+        ),
+        (KeybindingAction::PrevThread, Box::new(PrevThread)),
+        (KeybindingAction::NextThread, Box::new(NextThread)),
+        (KeybindingAction::RefreshDaemon, Box::new(RefreshDaemon)),
+    ];
+
+    for (action_id, action_box) in dynamic {
+        let spec = kb.binding(action_id);
+        let loaded = KeyBinding::load(spec, action_box.boxed_clone(), None, false, None, cx)
+            .or_else(|_| {
+                KeyBinding::load(
+                    action_id.default_binding(),
+                    action_box,
+                    None,
+                    false,
+                    None,
+                    cx,
+                )
+            });
+        if let Ok(binding) = loaded {
+            bindings.push(binding);
+        }
+    }
+
+    cx.bind_keys(bindings);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +140,45 @@ enum SidebarViewMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuAnchor {
     Sidebar,
-    Header,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidePanelTab {
+    Changes,
+    Activity,
+}
+
+#[derive(Debug, Clone)]
+struct GitChangedFile {
+    status: String,
+    path: String,
+    added: usize,
+    removed: usize,
+}
+
+#[derive(Debug, Clone)]
+struct TerminalEntry {
+    command: String,
+    cwd_display: String,
+    output: String,
+    exit_code: Option<i32>,
+    running: bool,
+}
+
+enum TerminalEvent {
+    Output(String),
+    Cwd(PathBuf),
+    Finished(Option<i32>),
+}
+
+fn format_message_timestamp(ts: DateTime<Utc>) -> String {
+    let local = ts.with_timezone(&Local);
+    let now = Local::now();
+    if local.date_naive() == now.date_naive() {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%m/%d %H:%M").to_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -569,6 +641,35 @@ pub struct DiveApp {
     lightbox_image: Option<(Arc<Image>, Option<String>)>,
     next_image_id: u64,
 
+    // Message hover actions (Copy + Timestamp) & right-edge turn minimap
+    hovered_message: Option<usize>,
+    copied_message: Option<(usize, Instant)>,
+    hovered_nav_turn: Option<usize>,
+    last_jumped_turn: Option<usize>,
+
+    // Customizable keybindings
+    keybindings: KeybindingStore,
+    recording_keybinding: Option<KeybindingAction>,
+
+    // Bottom Terminal Panel (⌘J)
+    terminal_open: bool,
+    terminal_cwd: PathBuf,
+    terminal_entries: Vec<TerminalEntry>,
+    terminal_input: Entity<TextInput>,
+    terminal_scroll: ScrollHandle,
+    terminal_rx: Option<mpsc::Receiver<TerminalEvent>>,
+    terminal_running_pid: Option<u32>,
+
+    // Right Side Panel (Git Changes & Session Activity)
+    side_panel_open: bool,
+    side_panel_tab: SidePanelTab,
+    git_branch: Option<String>,
+    git_changes: Vec<GitChangedFile>,
+    selected_diff_file: Option<String>,
+    selected_diff_text: String,
+    loading_git_changes: bool,
+    loading_git_diff: bool,
+
     auto_start_attempted: bool,
     llm_synced_once: bool,
     sending_prompt: bool,
@@ -590,11 +691,19 @@ impl Focusable for DiveApp {
 }
 
 impl DiveApp {
-    pub fn new(ipc: IpcClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        ipc: IpcClient,
+        keybindings: KeybindingStore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let prompt_input = cx.new(|cx| {
             TextInput::new("Ask Dive anything... (paste or drop images)", cx)
                 .borderless()
                 .allow_empty_submit()
+        });
+        let terminal_input = cx.new(|cx| {
+            TextInput::new("Run command in project directory...", cx).borderless()
         });
         let rename_input = cx.new(|cx| TextInput::new("Enter session title...", cx));
         let peer_input = cx.new(|cx| TextInput::new("Paste peer WhaleId (64-char hex)...", cx));
@@ -637,6 +746,17 @@ impl DiveApp {
             },
         )
         .detach();
+
+        cx.subscribe_in(
+            &terminal_input,
+            window,
+            |this, _input, ev: &InputSubmitEvent, window, cx| {
+                this.run_terminal_command(ev.text.clone(), window, cx);
+            },
+        )
+        .detach();
+
+        let initial_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
         let mut app = Self {
             focus_handle: cx.focus_handle(),
@@ -696,6 +816,27 @@ impl DiveApp {
             image_preview_cache: HashMap::new(),
             lightbox_image: None,
             next_image_id: 1,
+            hovered_message: None,
+            copied_message: None,
+            hovered_nav_turn: None,
+            last_jumped_turn: None,
+            keybindings,
+            recording_keybinding: None,
+            terminal_open: false,
+            terminal_cwd: initial_cwd,
+            terminal_entries: Vec::new(),
+            terminal_input,
+            terminal_scroll: ScrollHandle::new(),
+            terminal_rx: None,
+            terminal_running_pid: None,
+            side_panel_open: false,
+            side_panel_tab: SidePanelTab::Changes,
+            git_branch: None,
+            git_changes: Vec::new(),
+            selected_diff_file: None,
+            selected_diff_text: String::new(),
+            loading_git_changes: false,
+            loading_git_diff: false,
             auto_start_attempted: false,
             llm_synced_once: false,
             sending_prompt: false,
@@ -720,6 +861,9 @@ impl DiveApp {
     fn set_settings_open(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
         let was_open = self.settings_open.is_some();
         self.settings_open = tab;
+        if tab != Some(SettingsTab::Keybindings) {
+            self.recording_keybinding = None;
+        }
         if tab.is_some() && !was_open {
             self.modal_opened_at = Some(Instant::now());
             self.ensure_anim_loop(cx);
@@ -770,6 +914,10 @@ impl DiveApp {
             || self.sidebar_anim.is_some()
             || self.loading_thread.is_some()
             || self.fetching_provider_models
+            || self.terminal_rx.is_some()
+            || self.loading_git_changes
+            || self.loading_git_diff
+            || self.copied_message.is_some()
             || !self.initial_sync_done
         {
             return true;
@@ -874,6 +1022,473 @@ impl DiveApp {
                 self.toast_shown_at = None;
             }
         }
+
+        // 5. Expire inline "Copied" message feedback after 1.6s.
+        if let Some((_, copied_at)) = self.copied_message {
+            if copied_at.elapsed() >= Duration::from_millis(1600) {
+                self.copied_message = None;
+            }
+        }
+
+        // 6. Drain live output events from the embedded bottom terminal.
+        let mut term_done = false;
+        let mut term_grew = false;
+        if let Some(rx) = &self.terminal_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    TerminalEvent::Output(chunk) => {
+                        if let Some(last) = self.terminal_entries.last_mut() {
+                            last.output.push_str(&chunk);
+                            if last.output.len() > 64_000 {
+                                let trim_at = last.output.len() - 48_000;
+                                if let Some(nl) = last.output[trim_at..].find('\n') {
+                                    last.output.drain(..trim_at + nl + 1);
+                                }
+                            }
+                            term_grew = true;
+                        }
+                    }
+                    TerminalEvent::Cwd(new_dir) => {
+                        if new_dir.is_dir() {
+                            self.terminal_cwd = new_dir;
+                        }
+                    }
+                    TerminalEvent::Finished(code) => {
+                        if let Some(last) = self.terminal_entries.last_mut() {
+                            last.running = false;
+                            last.exit_code = code;
+                        }
+                        self.terminal_running_pid = None;
+                        term_done = true;
+                        term_grew = true;
+                    }
+                }
+            }
+        }
+        if term_done {
+            self.terminal_rx = None;
+            if self.side_panel_open && self.side_panel_tab == SidePanelTab::Changes {
+                self.refresh_git_changes(cx);
+            }
+        }
+        if term_grew {
+            self.terminal_scroll.scroll_to_bottom();
+        }
+    }
+
+    fn effective_project_dir(&self) -> Option<PathBuf> {
+        if let Some(tid) = self.active_thread {
+            if let Some(wt) = self
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .and_then(|t| t.worktree.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let p = PathBuf::from(wt);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+        self.active_project()
+            .map(|p| PathBuf::from(&p.path))
+            .filter(|p| p.is_dir())
+    }
+
+    fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_open = !self.terminal_open;
+        if self.terminal_open {
+            if let Some(proj_dir) = self.effective_project_dir() {
+                if self.terminal_entries.is_empty() {
+                    self.terminal_cwd = proj_dir;
+                }
+            }
+            window.focus(&self.terminal_input.focus_handle(cx), cx);
+        } else {
+            self.focus_prompt(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_toggle_terminal(
+        &mut self,
+        _: &ToggleTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording_keybinding.is_some() {
+            return;
+        }
+        self.toggle_terminal(window, cx);
+    }
+
+    fn run_terminal_command(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd = raw.trim().to_string();
+        if cmd.is_empty() {
+            return;
+        }
+        self.terminal_input
+            .update(cx, |input, cx| input.clear(window, cx));
+
+        if cmd == "clear" {
+            self.terminal_entries.clear();
+            cx.notify();
+            return;
+        }
+
+        if self.terminal_rx.is_some() {
+            self.show_toast("A terminal command is already running. Stop it first.", true, cx);
+            return;
+        }
+
+        let cwd = if self.terminal_cwd.is_dir() {
+            self.terminal_cwd.clone()
+        } else {
+            self.effective_project_dir()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        };
+        let cwd_display = shorten_home_path(&cwd.to_string_lossy());
+
+        self.terminal_entries.push(TerminalEntry {
+            command: cmd.clone(),
+            cwd_display,
+            output: String::new(),
+            exit_code: None,
+            running: true,
+        });
+        if self.terminal_entries.len() > 80 {
+            let drain = self.terminal_entries.len() - 80;
+            self.terminal_entries.drain(..drain);
+        }
+
+        let (tx, rx) = mpsc::channel::<TerminalEvent>();
+        self.terminal_rx = Some(rx);
+        self.terminal_scroll.scroll_to_bottom();
+        self.ensure_anim_loop(cx);
+
+        // Wrap command to capture working directory updates (`cd`) cleanly via a unique sentinel.
+        let sentinel = "__DIVE_TERM_PWD__";
+        let wrapped = format!(
+            "{{ {cmd}; }} 2>&1; __dive_ec=$?; printf '\\n{sentinel}%s\\n' \"$PWD\"; exit $__dive_ec"
+        );
+        let child_res = Command::new("/bin/zsh")
+            .arg("-lc")
+            .arg(&wrapped)
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+
+        match child_res {
+            Ok(mut child) => {
+                self.terminal_running_pid = Some(child.id());
+                let stdout = child.stdout.take();
+                std::thread::spawn(move || {
+                    if let Some(out) = stdout {
+                        let reader = BufReader::new(out);
+                        for line in reader.lines() {
+                            let Ok(line) = line else {
+                                break;
+                            };
+                            if let Some(rest) = line.strip_prefix(sentinel) {
+                                let _ = tx.send(TerminalEvent::Cwd(PathBuf::from(rest.trim())));
+                            } else {
+                                let mut chunk = line;
+                                chunk.push('\n');
+                                let _ = tx.send(TerminalEvent::Output(chunk));
+                            }
+                        }
+                    }
+                    let code = child.wait().ok().and_then(|s| s.code());
+                    let _ = tx.send(TerminalEvent::Finished(code));
+                });
+            }
+            Err(err) => {
+                if let Some(last) = self.terminal_entries.last_mut() {
+                    last.output = format!("Failed to spawn shell: {err}\n");
+                    last.running = false;
+                    last.exit_code = Some(1);
+                }
+                self.terminal_rx = None;
+                self.terminal_running_pid = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_terminal_command(&mut self, cx: &mut Context<Self>) {
+        if let Some(pid) = self.terminal_running_pid.take() {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            if let Some(last) = self.terminal_entries.last_mut() {
+                last.output.push_str("\n^C (terminated)\n");
+                last.running = false;
+                last.exit_code = Some(130);
+            }
+            self.terminal_rx = None;
+            cx.notify();
+        }
+    }
+
+    fn toggle_side_panel(&mut self, cx: &mut Context<Self>) {
+        self.side_panel_open = !self.side_panel_open;
+        if self.side_panel_open && self.side_panel_tab == SidePanelTab::Changes {
+            self.refresh_git_changes(cx);
+        }
+        cx.notify();
+    }
+
+    fn on_toggle_side_panel(
+        &mut self,
+        _: &ToggleSidePanel,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording_keybinding.is_some() {
+            return;
+        }
+        self.toggle_side_panel(cx);
+    }
+
+    fn refresh_git_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.effective_project_dir() else {
+            self.git_branch = None;
+            self.git_changes.clear();
+            self.selected_diff_file = None;
+            self.selected_diff_text.clear();
+            self.loading_git_changes = false;
+            cx.notify();
+            return;
+        };
+
+        self.loading_git_changes = true;
+        self.ensure_anim_loop(cx);
+        cx.notify();
+
+        let prev_selected = self.selected_diff_file.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let branch = Command::new("git")
+                        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                        .current_dir(&root)
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    let status_out = Command::new("git")
+                        .args(["status", "--porcelain=v1", "-uall"])
+                        .current_dir(&root)
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+
+                    let mut numstat_map: HashMap<String, (usize, usize)> = HashMap::new();
+                    for args in [&["diff", "--numstat"][..], &["diff", "--cached", "--numstat"][..]] {
+                        if let Ok(out) = Command::new("git").args(args).current_dir(&root).output() {
+                            if out.status.success() {
+                                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                                    let parts: Vec<&str> = line.split('\t').collect();
+                                    if parts.len() >= 3 {
+                                        let add = parts[0].parse::<usize>().unwrap_or(0);
+                                        let del = parts[1].parse::<usize>().unwrap_or(0);
+                                        let entry =
+                                            numstat_map.entry(parts[2].to_string()).or_default();
+                                        entry.0 += add;
+                                        entry.1 += del;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut files = Vec::new();
+                    for line in status_out.lines() {
+                        if line.len() < 4 {
+                            continue;
+                        }
+                        let code = line[..2].trim().to_string();
+                        let raw_path = line[3..].trim();
+                        let path = raw_path
+                            .rsplit(" -> ")
+                            .next()
+                            .unwrap_or(raw_path)
+                            .trim_matches('"')
+                            .to_string();
+                        let (added, removed) = numstat_map.get(&path).copied().unwrap_or((0, 0));
+                        files.push(GitChangedFile {
+                            status: if code.is_empty() { "M".into() } else { code },
+                            path,
+                            added,
+                            removed,
+                        });
+                    }
+                    (branch, files)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.loading_git_changes = false;
+                app.git_branch = result.0;
+                app.git_changes = result.1;
+                let next_sel = prev_selected
+                    .filter(|p| app.git_changes.iter().any(|f| &f.path == p))
+                    .or_else(|| app.git_changes.first().map(|f| f.path.clone()));
+                if let Some(file) = next_sel {
+                    app.load_git_file_diff(file, cx);
+                } else {
+                    app.selected_diff_file = None;
+                    app.selected_diff_text.clear();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_git_file_diff(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(root) = self.effective_project_dir() else {
+            return;
+        };
+        let is_untracked = self
+            .git_changes
+            .iter()
+            .find(|f| f.path == path)
+            .is_some_and(|f| f.status == "??");
+        self.selected_diff_file = Some(path.clone());
+        self.loading_git_diff = true;
+        self.ensure_anim_loop(cx);
+        cx.notify();
+
+        let target_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let diff_text = cx
+                .background_executor()
+                .spawn(async move {
+                    if is_untracked {
+                        let full = root.join(&target_path);
+                        match std::fs::read_to_string(&full) {
+                            Ok(content) => {
+                                let mut out = format!("--- /dev/null\n+++ b/{target_path}\n");
+                                for line in content.lines().take(240) {
+                                    out.push('+');
+                                    out.push_str(line);
+                                    out.push('\n');
+                                }
+                                if content.lines().count() > 240 {
+                                    out.push_str("... (truncated)\n");
+                                }
+                                out
+                            }
+                            Err(e) => format!("(binary or unreadable file: {e})"),
+                        }
+                    } else {
+                        let unstaged = Command::new("git")
+                            .args(["diff", "--no-color", "--", &target_path])
+                            .current_dir(&root)
+                            .output()
+                            .ok()
+                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                            .unwrap_or_default();
+                        if !unstaged.trim().is_empty() {
+                            unstaged
+                        } else {
+                            Command::new("git")
+                                .args(["diff", "--cached", "--no-color", "--", &target_path])
+                                .current_dir(&root)
+                                .output()
+                                .ok()
+                                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| "(no textual diff)".into())
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.selected_diff_file.as_deref() == Some(path.as_str()) {
+                    app.selected_diff_text = diff_text;
+                    app.loading_git_diff = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn copy_message_content(&mut self, idx: usize, content: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(content));
+        self.copied_message = Some((idx, Instant::now()));
+        self.ensure_anim_loop(cx);
+        cx.notify();
+    }
+
+    fn jump_to_event_index(&mut self, event_idx: usize, turn_idx: usize, cx: &mut Context<Self>) {
+        self.last_jumped_turn = Some(turn_idx);
+        self.scroll_handle.scroll_to_top_of_item(event_idx);
+        cx.notify();
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.recording_keybinding else {
+            return;
+        };
+        if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.recording_keybinding = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if let Some(spec) = keystroke_from_key_down(ev) {
+            self.keybindings.set_binding(action, spec.clone());
+            self.recording_keybinding = None;
+            cx.stop_propagation();
+            self.apply_keybindings_live(cx);
+            self.show_toast(
+                format!(
+                    "Shortcut for \"{}\" set to {}.",
+                    action.label(),
+                    format_keystroke_display(&spec)
+                ),
+                false,
+                cx,
+            );
+        }
+    }
+
+    fn apply_keybindings_live(&self, cx: &mut Context<Self>) {
+        let kb = self.keybindings.clone();
+        cx.defer(move |cx| {
+            kb.apply_all(cx);
+        });
+    }
+
+    fn reset_keybinding(&mut self, action: KeybindingAction, cx: &mut Context<Self>) {
+        self.keybindings.reset_binding(action);
+        self.recording_keybinding = None;
+        self.apply_keybindings_live(cx);
+        self.show_toast(
+            format!("Reset \"{}\" to default.", action.label()),
+            false,
+            cx,
+        );
+    }
+
+    fn reset_all_keybindings(&mut self, cx: &mut Context<Self>) {
+        self.keybindings.reset_all();
+        self.recording_keybinding = None;
+        self.apply_keybindings_live(cx);
+        self.show_toast("All shortcuts reset to defaults.", false, cx);
     }
 
     fn on_toggle_settings(&mut self, _: &ToggleSettings, _window: &mut Window, cx: &mut Context<Self>) {
@@ -908,7 +1523,10 @@ impl DiveApp {
     }
 
     fn on_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
-        if self.lightbox_image.is_some() {
+        if self.recording_keybinding.is_some() {
+            self.recording_keybinding = None;
+            cx.notify();
+        } else if self.lightbox_image.is_some() {
             self.lightbox_image = None;
             cx.notify();
         } else if self.project_menu_open {
@@ -1550,6 +2168,9 @@ impl DiveApp {
                         }
                         if let LocalIpcResponse::Error(err) = turn {
                             app.show_toast(err.message, true, cx);
+                        }
+                        if app.side_panel_open && app.side_panel_tab == SidePanelTab::Changes {
+                            app.refresh_git_changes(cx);
                         }
                         app.refresh_from_daemon(cx);
                     }
@@ -3272,37 +3893,64 @@ impl DiveApp {
                             .items_center()
                             .flex_shrink_0()
                             .gap_1()
-                            .when_some(self.active_thread, |el, tid| {
-                                let menu_here = self.thread_menu
-                                    == Some((tid, MenuAnchor::Header));
-                                el.child(
-                                    div()
-                                        .id("topbar-thread-more")
-                                        .size(px(28.0))
-                                        .rounded_md()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(if menu_here {
-                                            rgb(0x232736)
+                            .child(
+                                div()
+                                    .id("topbar-toggle-terminal")
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if self.terminal_open {
+                                        rgb(0x232736)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x1c1f2b)))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.toggle_terminal(window, cx);
+                                        }),
+                                    )
+                                    .child(icon(
+                                        Icon::Terminal,
+                                        15.0,
+                                        if self.terminal_open { 0xf3f4f6 } else { 0x8b92a5 },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("topbar-toggle-side-panel")
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if self.side_panel_open {
+                                        rgb(0x232736)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x1c1f2b)))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_side_panel(cx);
+                                        }),
+                                    )
+                                    .child(icon(
+                                        Icon::PanelRight,
+                                        15.0,
+                                        if self.side_panel_open {
+                                            0xf3f4f6
                                         } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .hover(|s| s.bg(rgb(0x1c1f2b)))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.open_thread_menu(
-                                                    tid,
-                                                    MenuAnchor::Header,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child(icon(Icon::MoreHorizontal, 16.0, 0x9ca3af)),
-                                )
-                            }),
+                                            0x8b92a5
+                                        },
+                                    )),
+                            ),
                     ),
             )
             // Inline Rename bar when renaming a session
@@ -3828,32 +4476,302 @@ impl DiveApp {
                             ),
                     ),
             )
+            // Embedded Bottom Terminal Panel (⌘J)
+            .when(self.terminal_open, |el| {
+                el.child(self.render_bottom_terminal_panel(cx))
+            })
     }
 
-    fn render_conversation_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut inner = div()
-            .mx_auto()
+    fn render_bottom_terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cwd_label = shorten_home_path(&self.terminal_cwd.to_string_lossy());
+        let is_running = self.terminal_rx.is_some();
+        let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
+        let term_shortcut =
+            format_keystroke_display(self.keybindings.binding(KeybindingAction::ToggleTerminal));
+
+        let mut output_rows = div()
             .w_full()
-            .max_w(px(780.0))
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(if self.message_style == MessageStyle::Subtle {
-                px(12.0)
-            } else {
-                px(18.0)
-            })
-            .py_6();
+            .gap_2()
+            .font_family("Menlo");
+
+        if self.terminal_entries.is_empty() {
+            output_rows = output_rows.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(0x525866))
+                    .child(format!(
+                        "Integrated shell in {cwd_label} — type a command below and press Enter."
+                    )),
+            );
+        } else {
+            for (idx, entry) in self.terminal_entries.iter().enumerate() {
+                let mut block = div()
+                    .id(SharedString::from(format!("term-entry-{idx}")))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(11.5))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(0x525866))
+                                    .child(entry.cwd_display.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(0x34d399))
+                                    .child("$"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xf3f4f6))
+                                    .child(entry.command.clone()),
+                            )
+                            .when(entry.running, |el| {
+                                el.child(icon_rotated(Icon::Loader, 11.5, 0x60a5fa, spin_rad))
+                            })
+                            .when_some(entry.exit_code.filter(|&c| c != 0), |el, code| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x3a1b20))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(0xfca5a5))
+                                        .child(format!("exit {code}")),
+                                )
+                            }),
+                    );
+                if !entry.output.is_empty() {
+                    block = block.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .pl_3()
+                            .text_size(px(11.5))
+                            .text_color(rgb(0xb8beca))
+                            .child(entry.output.trim_end_matches('\n').to_string()),
+                    );
+                }
+                output_rows = output_rows.child(block);
+            }
+        }
+
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(220.0))
+            .bg(rgb(0x0b0d12))
+            .border_t_1()
+            .border_color(rgb(0x1f222d))
+            .flex()
+            .flex_col()
+            // Terminal header bar
+            .child(
+                div()
+                    .h(px(30.0))
+                    .flex_shrink_0()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(rgb(0x181b24))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .min_w_0()
+                            .gap_2()
+                            .child(icon(Icon::Terminal, 13.0, 0x38bdf8))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xe5e7eb))
+                                    .child("Terminal"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x6b7280))
+                                    .child(cwd_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .when(is_running, |el| {
+                                el.child(
+                                    div()
+                                        .id("term-stop-btn")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x3a1b20))
+                                        .hover(|s| s.bg(rgb(0x4c2128)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(0xfca5a5))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.stop_terminal_command(cx);
+                                            }),
+                                        )
+                                        .child(icon(Icon::Square, 9.0, 0xf87171))
+                                        .child("Stop"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("term-clear-btn")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .hover(|s| s.bg(rgb(0x1b1e28)))
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(0x6b7280))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.terminal_entries.clear();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Clear"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(0x141720))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0x525866))
+                                    .child(term_shortcut),
+                            )
+                            .child(
+                                div()
+                                    .id("term-close-btn")
+                                    .size(px(22.0))
+                                    .rounded_sm()
+                                    .hover(|s| s.bg(rgb(0x1b1e28)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.toggle_terminal(window, cx);
+                                        }),
+                                    )
+                                    .child(icon(Icon::X, 12.5, 0x8b92a5)),
+                            ),
+                    ),
+            )
+            // Scrollable output viewport
+            .child(
+                div()
+                    .id("terminal-output-scroll")
+                    .track_scroll(&self.terminal_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .px_3p5()
+                    .py_2()
+                    .child(output_rows),
+            )
+            // Command input prompt row
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_3p5()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(rgb(0x171a23))
+                    .bg(rgb(0x0d1016))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .font_family("Menlo")
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x34d399))
+                            .child("$"),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.terminal_input.clone())),
+            )
+    }
+
+    fn render_conversation_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let row_gap = if self.message_style == MessageStyle::Subtle {
+            px(12.0)
+        } else {
+            px(18.0)
+        };
+        let mut scroll_col = div()
+            .id("workspace-scroll")
+            .track_scroll(&self.scroll_handle)
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .px_6()
+            .py_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(row_gap);
 
         let is_loading_session =
             self.active_thread.is_some() && self.loading_thread == self.active_thread;
 
+        let mut nav_turns: Vec<(usize, usize, String)> = Vec::new();
+
         if is_loading_session {
             let spin = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
             let pulse = 0.35 + 0.35 * (self.anim_epoch.elapsed().as_secs_f32() * 3.8).sin().abs();
-            inner = inner.child(
+            scroll_col = scroll_col.child(
                 div()
                     .w_full()
+                    .max_w(px(780.0))
                     .min_w_0()
                     .pt_4()
                     .flex()
@@ -3870,7 +4788,6 @@ impl DiveApp {
                             .child(icon_rotated(Icon::Loader, 13.5, 0x60a5fa, spin))
                             .child("Loading session..."),
                     )
-                    // Skeleton message blocks so loading is unmistakably distinct from an empty session
                     .child(
                         div()
                             .w_full()
@@ -3901,10 +4818,11 @@ impl DiveApp {
             if self.active_thread.is_none() {
                 let proj_label = self.active_project().map(|p| p.name.clone());
                 let is_no_proj = proj_label.is_none();
-                inner = inner.child(
+                scroll_col = scroll_col.child(
                     div()
                         .mt_24()
                         .w_full()
+                        .max_w(px(780.0))
                         .min_w_0()
                         .flex()
                         .flex_col()
@@ -3954,10 +4872,11 @@ impl DiveApp {
                         ),
                 );
             } else {
-                inner = inner.child(
+                scroll_col = scroll_col.child(
                     div()
                         .mt_20()
                         .w_full()
+                        .max_w(px(780.0))
                         .flex()
                         .flex_col()
                         .items_center()
@@ -3972,21 +4891,63 @@ impl DiveApp {
             }
         } else {
             for (idx, ev) in self.events.iter().enumerate() {
-                inner = match self.message_style {
+                if let ThreadEvent::UserMessage {
+                    content, images, ..
+                } = ev
+                {
+                    let turn_num = nav_turns.len();
+                    let label = if !content.trim().is_empty() {
+                        let first_line = content.lines().next().unwrap_or("").trim();
+                        let mut clipped: String = first_line.chars().take(46).collect();
+                        if first_line.chars().count() > 46 {
+                            clipped.push('…');
+                        }
+                        clipped
+                    } else if !images.is_empty() {
+                        format!(
+                            "[{} image{}]",
+                            images.len(),
+                            if images.len() == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        "Message".into()
+                    };
+                    nav_turns.push((idx, turn_num, label));
+                }
+                let item_el = match self.message_style {
                     MessageStyle::Standard => {
-                        inner.child(self.render_event_standard(idx, ev, cx).into_any_element())
+                        self.render_event_standard(idx, ev, cx).into_any_element()
                     }
                     MessageStyle::Subtle => {
-                        inner.child(self.render_event_subtle(idx, ev, cx).into_any_element())
+                        self.render_event_subtle(idx, ev, cx).into_any_element()
                     }
                 };
+                scroll_col = scroll_col.child(
+                    div()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .child(item_el),
+                );
             }
             if let Some(stream) = &self.streaming {
-                inner = inner.child(self.render_streaming_block(stream, cx));
+                scroll_col = scroll_col.child(
+                    div()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .child(self.render_streaming_block(stream, cx)),
+                );
             } else if self.sending_prompt {
                 let spin = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
-                inner = inner.child(
+                scroll_col = scroll_col.child(
                     div()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .min_w_0()
+                        .flex_shrink_0()
                         .px_1()
                         .py_1()
                         .flex()
@@ -4004,16 +4965,150 @@ impl DiveApp {
             }
         }
 
+        // Right-edge horizontal-dash turn minimap rail (matches vertical dash navigation)
+        let minimap_rail = if !nav_turns.is_empty() {
+            let vp = self.scroll_handle.bounds();
+            let offset = self.scroll_handle.offset();
+            let mut active_set: HashSet<usize> = HashSet::new();
+
+            if vp.size.height > px(1.0) {
+                for (i, (ev_idx, turn_idx, _)) in nav_turns.iter().enumerate() {
+                    let next_ev_idx = nav_turns
+                        .get(i + 1)
+                        .map(|(n, _, _)| *n)
+                        .unwrap_or(self.events.len());
+                    if let Some(start_b) = self.scroll_handle.bounds_for_item(*ev_idx) {
+                        let end_y = self
+                            .scroll_handle
+                            .bounds_for_item(next_ev_idx.saturating_sub(1))
+                            .map(|b| b.bottom())
+                            .unwrap_or_else(|| start_b.bottom());
+                        let vis_top = start_b.top() + offset.y;
+                        let vis_bottom = end_y + offset.y;
+                        if vis_bottom >= vp.top() && vis_top <= vp.bottom() {
+                            active_set.insert(*turn_idx);
+                        }
+                    }
+                }
+            }
+            if active_set.is_empty() {
+                let fallback = self
+                    .last_jumped_turn
+                    .filter(|&t| t < nav_turns.len())
+                    .unwrap_or(nav_turns.len() - 1);
+                active_set.insert(fallback);
+            }
+
+            let hovered_preview = self.hovered_nav_turn.and_then(|ht| {
+                nav_turns
+                    .iter()
+                    .find(|(_, t, _)| *t == ht)
+                    .map(|(_, t, label)| (*t, label.clone()))
+            });
+
+            let mut ticks = div().flex().flex_col().items_end().gap(px(4.0));
+            for (ev_idx, turn_idx, _label) in &nav_turns {
+                let ev_idx = *ev_idx;
+                let turn_idx = *turn_idx;
+                let is_hovered = self.hovered_nav_turn == Some(turn_idx);
+                let is_active = active_set.contains(&turn_idx);
+                let bar_color = if is_hovered {
+                    rgb(0xf3f4f6)
+                } else if is_active {
+                    rgb(0xb4b8c2)
+                } else {
+                    rgb(0x454852)
+                };
+                ticks = ticks.child(
+                    div()
+                        .id(SharedString::from(format!("turn-nav-tick-{turn_idx}")))
+                        .px_1p5()
+                        .py(px(3.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                            if *hovering {
+                                this.hovered_nav_turn = Some(turn_idx);
+                            } else if this.hovered_nav_turn == Some(turn_idx) {
+                                this.hovered_nav_turn = None;
+                            }
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.jump_to_event_index(ev_idx, turn_idx, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(if is_hovered { px(18.0) } else { px(14.0) })
+                                .h(px(3.0))
+                                .rounded(px(1.5))
+                                .bg(bar_color),
+                        ),
+                );
+            }
+
+            Some(
+                div()
+                    .absolute()
+                    .right(px(10.0))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .when_some(hovered_preview, |el, (turn_idx, label)| {
+                        el.child(
+                            div()
+                                .max_w(px(210.0))
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_lg()
+                                .bg(rgb(0x161820))
+                                .border_1()
+                                .border_color(rgba(0xffffff1a))
+                                .shadow_lg()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x60a5fa))
+                                        .child(format!("#{}", turn_idx + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(0xd1d5db))
+                                        .child(label),
+                                ),
+                        )
+                    })
+                    .child(ticks),
+            )
+        } else {
+            None
+        };
+
         div()
-            .id("workspace-scroll")
-            .track_scroll(&self.scroll_handle)
+            .relative()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .w_full()
-            .overflow_y_scroll()
-            .px_6()
-            .child(inner)
+            .child(scroll_col)
+            .when_some(minimap_rail, |el, rail| el.child(rail))
     }
 
     fn render_streaming_block(
@@ -4281,6 +5376,78 @@ impl DiveApp {
     }
 
     /// Multiplayer-aware human message bubble:
+    fn render_message_meta_row(
+        &self,
+        idx: usize,
+        content: &str,
+        timestamp: DateTime<Utc>,
+        align_right: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_hovered = self.hovered_message == Some(idx);
+        let just_copied = self
+            .copied_message
+            .is_some_and(|(copied_idx, _)| copied_idx == idx);
+        let visible = is_hovered || just_copied;
+        let copy_text = content.to_string();
+        let ts_label = format_message_timestamp(timestamp);
+
+        div()
+            .w_full()
+            .pt_1()
+            .px_1()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .when(align_right, |el| el.justify_end())
+            .when(!align_right, |el| el.justify_start())
+            .gap_2()
+            .opacity(if visible { 1.0 } else { 0.0 })
+            .child(
+                div()
+                    .id(SharedString::from(format!("msg-copy-{idx}")))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .hover(|s| s.bg(rgb(0x1f222e)))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(10.5))
+                    .text_color(if just_copied {
+                        rgb(0x34d399)
+                    } else {
+                        rgb(0x8b92a5)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.copy_message_content(idx, copy_text.clone(), cx);
+                        }),
+                    )
+                    .child(icon(
+                        if just_copied {
+                            Icon::Check
+                        } else {
+                            Icon::Copy
+                        },
+                        11.0,
+                        if just_copied { 0x34d399 } else { 0x8b92a5 },
+                    ))
+                    .child(if just_copied { "Copied" } else { "Copy" }),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(0x5b6272))
+                    .child(ts_label),
+            )
+    }
+
     /// - Own messages align right with a calm blue-slate bubble.
     /// - Remote Ocean participants align left with a neutral bubble and accent name tag.
     fn render_user_bubble(
@@ -4289,6 +5456,7 @@ impl DiveApp {
         author: &WhaleId,
         content: &str,
         images: &[ImageAttachment],
+        timestamp: DateTime<Utc>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let mut inner = div().flex().flex_col().gap_2();
@@ -4355,7 +5523,8 @@ impl DiveApp {
             inner = inner.child(content.to_string());
         }
 
-        if self.is_local_author(author) {
+        let is_local = self.is_local_author(author);
+        let bubble = if is_local {
             div()
                 .w_full()
                 .min_w_0()
@@ -4421,7 +5590,25 @@ impl DiveApp {
                         .child(inner),
                 )
                 .into_any_element()
-        }
+        };
+
+        div()
+            .id(SharedString::from(format!("msg-hover-user-{idx}")))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                if *hovering {
+                    this.hovered_message = Some(idx);
+                } else if this.hovered_message == Some(idx) {
+                    this.hovered_message = None;
+                }
+                cx.notify();
+            }))
+            .child(bubble)
+            .child(self.render_message_meta_row(idx, content, timestamp, is_local, cx))
+            .into_any_element()
     }
 
     /// Standard chat mode: multiplayer speech bubbles and full structured tool/reasoning cards.
@@ -4436,12 +5623,14 @@ impl DiveApp {
                 author,
                 content,
                 images,
+                timestamp,
                 ..
-            } => self.render_user_bubble(idx, author, content, images, cx),
+            } => self.render_user_bubble(idx, author, content, images, *timestamp, cx),
 
             ThreadEvent::AssistantMessage {
                 content,
                 reasoning_summary,
+                timestamp,
                 ..
             } => {
                 let expanded = self.is_item_expanded(idx);
@@ -4510,15 +5699,30 @@ impl DiveApp {
                             }),
                     );
                 }
-                block
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(rgb(0xe5e7eb))
-                            .child(content.clone()),
-                    )
+                let card = block.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(rgb(0xe5e7eb))
+                        .child(content.clone()),
+                );
+                div()
+                    .id(SharedString::from(format!("msg-hover-std-asst-{idx}")))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                        if *hovering {
+                            this.hovered_message = Some(idx);
+                        } else if this.hovered_message == Some(idx) {
+                            this.hovered_message = None;
+                        }
+                        cx.notify();
+                    }))
+                    .child(card)
+                    .child(self.render_message_meta_row(idx, content, *timestamp, false, cx))
                     .into_any_element()
             }
 
@@ -4616,12 +5820,14 @@ impl DiveApp {
                 author,
                 content,
                 images,
+                timestamp,
                 ..
-            } => self.render_user_bubble(idx, author, content, images, cx),
+            } => self.render_user_bubble(idx, author, content, images, *timestamp, cx),
 
             ThreadEvent::AssistantMessage {
                 content,
                 reasoning_summary,
+                timestamp,
                 ..
             } => {
                 let expanded = self.is_item_expanded(idx);
@@ -4677,15 +5883,31 @@ impl DiveApp {
                             }),
                     );
                 }
-                col.child(
+                let body = col.child(
                     div()
                         .w_full()
                         .min_w_0()
                         .text_sm()
                         .text_color(rgb(0xe5e7eb))
                         .child(content.clone()),
-                )
-                .into_any_element()
+                );
+                div()
+                    .id(SharedString::from(format!("msg-hover-subtle-asst-{idx}")))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                        if *hovering {
+                            this.hovered_message = Some(idx);
+                        } else if this.hovered_message == Some(idx) {
+                            this.hovered_message = None;
+                        }
+                        cx.notify();
+                    }))
+                    .child(body)
+                    .child(self.render_message_meta_row(idx, content, *timestamp, false, cx))
+                    .into_any_element()
             }
 
             ThreadEvent::ToolInvoked { call, .. } => {
@@ -4876,7 +6098,7 @@ impl DiveApp {
 
         let body = match active_tab {
             SettingsTab::General => self.render_settings_general(cx).into_any_element(),
-            SettingsTab::Keybindings => self.render_shortcuts_card().into_any_element(),
+            SettingsTab::Keybindings => self.render_shortcuts_card(cx).into_any_element(),
             SettingsTab::Models => self.render_settings_models(cx).into_any_element(),
             SettingsTab::Ocean => self.render_settings_ocean(cx).into_any_element(),
         };
@@ -4887,6 +6109,7 @@ impl DiveApp {
         // Full-window dim scrim backdrop (clicking outside closes Settings)
         div()
             .id("settings-modal-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x05060ab8))
@@ -4898,6 +6121,7 @@ impl DiveApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
                     this.set_settings_open(None, cx);
                     this.focus_prompt(window, cx);
                 }),
@@ -5406,25 +6630,132 @@ impl DiveApp {
             )
     }
 
-    fn render_shortcuts_card(&self) -> impl IntoElement {
-        let rows: [(&str, &str); 12] = [
-            ("New thread", "⌘ N"),
-            ("Toggle sidebar", "⌘ B"),
-            ("Open / close settings", "⌘ ,"),
+    fn render_shortcuts_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let recording = self.recording_keybinding;
+        let has_any_custom = self.keybindings.has_any_custom();
+
+        let mut custom_rows = div().flex().flex_col().gap_1p5();
+        for action in KeybindingAction::ALL {
+            let is_rec = recording == Some(action);
+            let is_custom = self.keybindings.is_customized(action);
+            let display_key = format_keystroke_display(self.keybindings.binding(action));
+
+            custom_rows = custom_rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(rgb(0x1d202b))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(0xd1d5db)).child(action.label()))
+                            .when(is_custom, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x172554))
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(0x93c5fd))
+                                        .child("Custom"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .when(is_custom && !is_rec, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("kb-reset-{}", action.id())))
+                                        .size(px(22.0))
+                                        .rounded_md()
+                                        .hover(|s| s.bg(rgb(0x232736)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.reset_keybinding(action, cx);
+                                            }),
+                                        )
+                                        .child(icon(Icon::RotateCcw, 11.5, 0x8b92a5)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("kb-edit-{}", action.id())))
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if is_rec {
+                                        rgb(0x1e3a5f)
+                                    } else {
+                                        rgb(0x11131a)
+                                    })
+                                    .border_1()
+                                    .border_color(if is_rec {
+                                        rgb(0x3b82f6)
+                                    } else {
+                                        rgb(0x252836)
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if is_rec { rgb(0x1e3a5f) } else { rgb(0x1b1f2c) })
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(if is_rec {
+                                        rgb(0xbfdbfe)
+                                    } else {
+                                        rgb(0xd1d5db)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            if this.recording_keybinding == Some(action) {
+                                                this.recording_keybinding = None;
+                                            } else {
+                                                this.recording_keybinding = Some(action);
+                                                window.focus(&this.focus_handle, cx);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_rec {
+                                        "Press shortcut... (Esc to cancel)".to_string()
+                                    } else {
+                                        display_key
+                                    }),
+                            ),
+                    ),
+            );
+        }
+
+        let builtin_rows: [(&str, &str); 5] = [
             ("Back to workspace / dismiss", "Esc"),
-            ("Focus composer", "⌘ L / ⌘ K"),
-            ("Send message", "Enter / ⌘ Enter"),
-            ("Toggle Subtle / Standard view", "⌘ ⇧ M"),
-            ("Previous / Next thread", "⌘ [  /  ⌘ ]"),
-            ("Switch thread or settings tab 1–3", "⌘ 1 · ⌘ 2 · ⌘ 3"),
-            ("Sync daemon state", "⌘ R"),
+            ("Send message / run command", "Enter / ⌘ Enter"),
+            ("Switch session or settings tab 1–4", "⌘ 1 · ⌘ 2 · ⌘ 3 · ⌘ 4"),
             ("Word / line edit in input", "⌥ ⌫ · ⌘ ⌫ · ⌥ ←/→ · ⌘ ←/→"),
             ("Undo / Redo in input", "⌘ Z  /  ⌘ ⇧ Z"),
         ];
-
-        let mut list = div().flex().flex_col().gap_1p5();
-        for (action, keys) in rows {
-            list = list.child(
+        let mut builtin_list = div().flex().flex_col().gap_1();
+        for (action, keys) in builtin_rows {
+            builtin_list = builtin_list.child(
                 div()
                     .flex()
                     .flex_row()
@@ -5433,7 +6764,7 @@ impl DiveApp {
                     .py_1()
                     .border_b_1()
                     .border_color(rgb(0x1d202b))
-                    .child(div().text_xs().text_color(rgb(0xd1d5db)).child(action))
+                    .child(div().text_xs().text_color(rgb(0x9ca3af)).child(action))
                     .child(
                         div()
                             .px_2()
@@ -5441,31 +6772,105 @@ impl DiveApp {
                             .rounded_md()
                             .bg(rgb(0x11131a))
                             .border_1()
-                            .border_color(rgb(0x252836))
-                            .text_size(px(11.0))
-                            .text_color(rgb(0x9ca3af))
+                            .border_color(rgb(0x222532))
+                            .text_size(px(10.5))
+                            .text_color(rgb(0x6b7280))
                             .child(keys),
                     ),
             );
         }
 
         div()
-            .p_4()
-            .rounded_xl()
-            .bg(rgb(0x161820))
-            .border_1()
-            .border_color(rgb(0x232634))
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_4()
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xf3f4f6))
-                    .child("Keyboard Shortcuts"),
+                    .p_4()
+                    .rounded_xl()
+                    .bg(rgb(0x161820))
+                    .border_1()
+                    .border_color(rgb(0x232634))
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf3f4f6))
+                                            .child("Custom Shortcuts"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x6b7280))
+                                            .child("Click any keycap to record a new shortcut (requires ⌘, ⌃, ⌥, or F-key)."),
+                                    ),
+                            )
+                            .when(has_any_custom, |el| {
+                                el.child(
+                                    div()
+                                        .id("kb-reset-all")
+                                        .flex_shrink_0()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(0x1b1e2a))
+                                        .border_1()
+                                        .border_color(rgb(0x292d3e))
+                                        .hover(|s| s.bg(rgb(0x232738)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(rgb(0xd1d5db))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.reset_all_keybindings(cx);
+                                            }),
+                                        )
+                                        .child(icon(Icon::RotateCcw, 11.5, 0x9ca3af))
+                                        .child("Reset All"),
+                                )
+                            }),
+                    )
+                    .child(custom_rows),
             )
-            .child(list)
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(rgb(0x13151c))
+                    .border_1()
+                    .border_color(rgb(0x1f222e))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x9ca3af))
+                            .child("Built-in Editing Shortcuts"),
+                    )
+                    .child(builtin_list),
+            )
     }
 
     fn render_settings_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7202,22 +8607,19 @@ impl DiveApp {
                 .top(px(86.0 - menu_glide))
                 .opacity(menu_p)
                 .child(menu_card),
-            MenuAnchor::Header => div()
-                .absolute()
-                .right(px(20.0))
-                .top(px(48.0 - menu_glide))
-                .opacity(menu_p)
-                .child(menu_card),
         };
 
         div()
             .id("thread-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.thread_menu = None;
+                    this.menu_opened_at = None;
                     cx.notify();
                 }),
             )
@@ -7664,10 +9066,12 @@ impl DiveApp {
         };
 
         let pop_p = anim_progress(self.popover_opened_at, 115.0);
-        let pop_pb = 86.0 + pop_p * 8.0;
+        let term_offset = if self.terminal_open { 220.0 } else { 0.0 };
+        let pop_pb = 86.0 + term_offset + pop_p * 8.0;
 
         div()
             .id("composer-popover-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
@@ -7675,6 +9079,7 @@ impl DiveApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.composer_popover = None;
                     this.popover_opened_at = None;
                     cx.notify();
@@ -7703,6 +9108,9 @@ impl DiveApp {
                             .child(card),
                     ),
             )
+            .when(self.side_panel_open, |el| {
+                el.child(div().w(px(340.0)).flex_shrink_0())
+            })
     }
 
     fn render_project_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7970,11 +9378,13 @@ impl DiveApp {
 
         div()
             .id("project-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.project_menu_open = false;
                     this.project_menu_opened_at = None;
                     cx.notify();
@@ -7990,6 +9400,511 @@ impl DiveApp {
             )
     }
 
+    fn render_right_side_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = self.side_panel_tab;
+        let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
+        let panel_shortcut =
+            format_keystroke_display(self.keybindings.binding(KeybindingAction::ToggleSidePanel));
+
+        let tab_btn = |tab: SidePanelTab, label: &'static str, cx: &mut Context<Self>| {
+            let selected = active_tab == tab;
+            div()
+                .id(SharedString::from(format!("side-panel-tab-{label}")))
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if selected {
+                    rgb(0x222634)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(if selected { rgb(0x222634) } else { rgb(0x181b25) }))
+                .text_xs()
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected {
+                    rgb(0xf3f4f6)
+                } else {
+                    rgb(0x8b92a5)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.side_panel_tab = tab;
+                        if tab == SidePanelTab::Changes {
+                            this.refresh_git_changes(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(label)
+        };
+
+        let body = match active_tab {
+            SidePanelTab::Changes => {
+                let has_project = self.effective_project_dir().is_some();
+                if !has_project {
+                    div()
+                        .flex_1()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(icon(Icon::FileDiff, 20.0, 0x525866))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x6b7280))
+                                .child("Attach a project to inspect Git changes."),
+                        )
+                        .into_any_element()
+                } else {
+                    let mut file_rows = div().flex().flex_col().gap_0p5();
+                    if self.git_changes.is_empty() && !self.loading_git_changes {
+                        file_rows = file_rows.child(
+                            div()
+                                .px_2()
+                                .py_3()
+                                .text_xs()
+                                .text_color(rgb(0x6b7280))
+                                .child("Working tree clean — no uncommitted changes."),
+                        );
+                    } else {
+                        for f in &self.git_changes {
+                            let selected =
+                                self.selected_diff_file.as_deref() == Some(f.path.as_str());
+                            let path_click = f.path.clone();
+                            let status_color = match f.status.as_str() {
+                                "??" | "A" => 0x34d399,
+                                "D" => 0xf87171,
+                                _ => 0xfbbf24,
+                            };
+                            file_rows = file_rows.child(
+                                div()
+                                    .id(SharedString::from(format!("diff-file-{}", f.path)))
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if selected {
+                                        rgb(0x1e2433)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x1a1e2b)))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.load_git_file_diff(path_click.clone(), cx);
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .w(px(18.0))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(status_color))
+                                                    .child(f.status.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(if selected {
+                                                        rgb(0xf3f4f6)
+                                                    } else {
+                                                        rgb(0xd1d5db)
+                                                    })
+                                                    .child(f.path.clone()),
+                                            ),
+                                    )
+                                    .when(f.added > 0 || f.removed > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_row()
+                                                .gap_1()
+                                                .text_size(px(10.0))
+                                                .when(f.added > 0, |e| {
+                                                    e.child(
+                                                        div()
+                                                            .text_color(rgb(0x34d399))
+                                                            .child(format!("+{}", f.added)),
+                                                    )
+                                                })
+                                                .when(f.removed > 0, |e| {
+                                                    e.child(
+                                                        div()
+                                                            .text_color(rgb(0xf87171))
+                                                            .child(format!("-{}", f.removed)),
+                                                    )
+                                                }),
+                                        )
+                                    }),
+                            );
+                        }
+                    }
+
+                    let mut diff_lines_col = div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .font_family("Menlo");
+                    if self.loading_git_diff {
+                        diff_lines_col = diff_lines_col.child(
+                            div()
+                                .p_2()
+                                .text_xs()
+                                .text_color(rgb(0x6b7280))
+                                .child("Loading diff..."),
+                        );
+                    } else if self.selected_diff_file.is_some() {
+                        for line in self.selected_diff_text.lines().take(320) {
+                            let (bg, fg) = if line.starts_with("+++") || line.starts_with("---") {
+                                (rgba(0x00000000), rgb(0x8b92a5))
+                            } else if line.starts_with('+') {
+                                (rgba(0x10b9811e), rgb(0x6ee7b7))
+                            } else if line.starts_with('-') {
+                                (rgba(0xef44441e), rgb(0xfca5a5))
+                            } else if line.starts_with("@@") {
+                                (rgba(0x3b82f618), rgb(0x93c5fd))
+                            } else {
+                                (rgba(0x00000000), rgb(0x9ca3af))
+                            };
+                            diff_lines_col = diff_lines_col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py(px(0.5))
+                                    .bg(bg)
+                                    .text_size(px(10.5))
+                                    .text_color(fg)
+                                    .child(if line.is_empty() {
+                                        " ".to_string()
+                                    } else {
+                                        line.to_string()
+                                    }),
+                            );
+                        }
+                    }
+
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        // Branch + refresh bar
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_3()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(rgb(0x1a1d27))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .child(icon(Icon::GitBranch, 12.5, 0x60a5fa))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xd1d5db))
+                                                .child(
+                                                    self.git_branch
+                                                        .clone()
+                                                        .unwrap_or_else(|| "git".into()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(0x6b7280))
+                                                .child(format!("({})", self.git_changes.len())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("side-panel-refresh-git")
+                                        .size(px(22.0))
+                                        .rounded_sm()
+                                        .hover(|s| s.bg(rgb(0x1c202c)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.refresh_git_changes(cx);
+                                            }),
+                                        )
+                                        .child(if self.loading_git_changes {
+                                            icon_rotated(Icon::Loader, 12.0, 0x60a5fa, spin_rad)
+                                        } else {
+                                            icon(Icon::RefreshCw, 12.0, 0x8b92a5)
+                                        }),
+                                ),
+                        )
+                        // Changed files list
+                        .child(
+                            div()
+                                .id("side-panel-files-scroll")
+                                .max_h(px(210.0))
+                                .flex_shrink_0()
+                                .overflow_y_scroll()
+                                .p_2()
+                                .border_b_1()
+                                .border_color(rgb(0x1a1d27))
+                                .child(file_rows),
+                        )
+                        // Unified diff viewer
+                        .child(
+                            div()
+                                .id("side-panel-diff-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .bg(rgb(0x0a0c11))
+                                .py_2()
+                                .child(diff_lines_col),
+                        )
+                        .into_any_element()
+                }
+            }
+            SidePanelTab::Activity => {
+                let mut rows = div().flex().flex_col().gap_1p5().p_3();
+                let mut count = 0usize;
+                for ev in &self.events {
+                    match ev {
+                        ThreadEvent::ToolInvoked {
+                            call, timestamp, ..
+                        } => {
+                            count += 1;
+                            rows = rows.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded_lg()
+                                    .bg(rgb(0x131620))
+                                    .border_1()
+                                    .border_color(rgb(0x202433))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(0x93c5fd))
+                                                    .child(call.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(0x525866))
+                                                    .child(format_message_timestamp(*timestamp)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(0x8b92a5))
+                                            .child(call.arguments_json.clone()),
+                                    ),
+                            );
+                        }
+                        ThreadEvent::ToolCompleted { result, .. } => {
+                            count += 1;
+                            let preview: String = result.output.chars().take(160).collect();
+                            rows = rows.child(
+                                div()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(if result.is_error {
+                                        rgb(0x241418)
+                                    } else {
+                                        rgb(0x0f1219)
+                                    })
+                                    .border_1()
+                                    .border_color(if result.is_error {
+                                        rgb(0x4b1d24)
+                                    } else {
+                                        rgb(0x1c202d)
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(10.5))
+                                            .text_color(if result.is_error {
+                                                rgb(0xf87171)
+                                            } else {
+                                                rgb(0x34d399)
+                                            })
+                                            .child(icon(
+                                                if result.is_error {
+                                                    Icon::AlertTriangle
+                                                } else {
+                                                    Icon::Check
+                                                },
+                                                11.0,
+                                                if result.is_error { 0xf87171 } else { 0x34d399 },
+                                            ))
+                                            .child(if result.is_error {
+                                                format!("{} error", result.name)
+                                            } else {
+                                                format!("{} result", result.name)
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(0x6b7280))
+                                            .child(preview),
+                                    ),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if count == 0 {
+                    rows = rows.child(
+                        div()
+                            .py_6()
+                            .text_xs()
+                            .text_color(rgb(0x6b7280))
+                            .child("No tool activity in this session yet."),
+                    );
+                }
+                div()
+                    .id("side-panel-activity-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(rows)
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .w(px(340.0))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(rgb(0x0c0e13))
+            .border_l_1()
+            .border_color(rgb(0x1c1e26))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(44.0))
+                    .flex_shrink_0()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(rgb(0x1c1e26))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(tab_btn(SidePanelTab::Changes, "Changes", cx))
+                            .child(tab_btn(SidePanelTab::Activity, "Activity", cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(0x141720))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0x525866))
+                                    .child(panel_shortcut),
+                            )
+                            .child(
+                                div()
+                                    .id("side-panel-close")
+                                    .size(px(22.0))
+                                    .rounded_sm()
+                                    .hover(|s| s.bg(rgb(0x1c202c)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_side_panel(cx);
+                                        }),
+                                    )
+                                    .child(icon(Icon::X, 12.5, 0x8b92a5)),
+                            ),
+                    ),
+            )
+            .child(body)
+    }
+
     fn render_lightbox_overlay(
         &self,
         image: Arc<Image>,
@@ -7998,6 +9913,7 @@ impl DiveApp {
     ) -> impl IntoElement {
         div()
             .id("image-lightbox-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x040509d8))
@@ -8010,6 +9926,7 @@ impl DiveApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.lightbox_image = None;
                     cx.notify();
                 }),
@@ -8093,12 +10010,15 @@ impl Render for DiveApp {
             .bg(rgb(0x111217))
             .text_color(rgb(0xf3f4f6))
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.attach_image_paths(paths.0.iter().cloned().collect(), cx);
             }))
             .on_action(cx.listener(Self::on_new_thread))
             .on_action(cx.listener(Self::on_toggle_settings))
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_terminal))
+            .on_action(cx.listener(Self::on_toggle_side_panel))
             .on_action(cx.listener(Self::on_focus_composer))
             .on_action(cx.listener(Self::on_toggle_message_style))
             .on_action(cx.listener(Self::on_escape))
@@ -8121,7 +10041,10 @@ impl Render for DiveApp {
                     .when(self.sidebar_width_px > 0.5, |el| {
                         el.child(self.render_sidebar(cx))
                     })
-                    .child(self.render_workspace_view(cx)),
+                    .child(self.render_workspace_view(cx))
+                    .when(self.side_panel_open, |el| {
+                        el.child(self.render_right_side_panel(cx))
+                    }),
             )
             // Floating project / No Project switcher popover
             .when(self.project_menu_open, |el| {

@@ -1,15 +1,17 @@
 mod app;
 mod icons;
 mod ipc_client;
+mod keybindings;
 mod text_input;
 
 use app::DiveApp;
 use gpui::{
-    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, point,
-    prelude::*, px, size,
+    App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px,
+    size,
 };
 use gpui_platform::application;
 use ipc_client::IpcClient;
+use keybindings::KeybindingStore;
 use std::path::PathBuf;
 
 actions!(dive_app, [Quit, HideApp]);
@@ -33,20 +35,17 @@ fn resolve_data_dir() -> PathBuf {
 
 fn main() {
     let data_dir = resolve_data_dir();
+    let keybindings = KeybindingStore::load(&data_dir);
     let ipc = IpcClient::new(data_dir);
 
     application().run(move |cx: &mut App| {
-        text_input::bind_input_keys(cx);
-        app::bind_workspace_keys(cx);
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-h", HideApp, None),
-        ]);
+        keybindings.apply_all(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &HideApp, cx| cx.hide());
 
-        let bounds = Bounds::centered(None, size(px(1220.0), px(790.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1260.0), px(810.0)), cx);
         let ipc_clone = ipc.clone();
+        let kb_clone = keybindings.clone();
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -57,7 +56,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| DiveApp::new(ipc_clone, window, cx)),
+            move |window, cx| cx.new(|cx| DiveApp::new(ipc_clone, kb_clone, window, cx)),
         );
 
         cx.spawn(async move |cx| {

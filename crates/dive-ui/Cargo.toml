@@ -15,6 +15,7 @@ chrono.workspace = true
 dive-proto.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 unicode-segmentation.workspace = true
 uuid.workspace = true
