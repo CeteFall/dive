@@ -1608,7 +1608,7 @@ impl DiveApp {
                         app.events.clear();
                     }
                     app.show_toast(
-                        if archived { "Thread archived." } else { "Thread restored from archive." },
+                        if archived { "Session settled." } else { "Session reopened." },
                         false,
                         cx,
                     );

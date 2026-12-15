@@ -319,21 +319,21 @@ impl DiveApp {
                 div()
                     .child(settings_row(
                         "Sidebar view",
-                        "Projects groups sessions under project folders; Sessions shows a flat unified list.",
+                        "Settled shows flat Working cards & collapsible Settled history; Projects groups by folder.",
                         0x6b7280,
                         true,
                         seg_strip()
                             .child(
-                                seg_btn("sidebar-view-Projects", "Projects", self.sidebar_view_mode == SidebarViewMode::Projects, false)
+                                seg_btn("sidebar-view-Settled", "Settled", self.sidebar_view_mode == SidebarViewMode::Settled, false)
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                        this.sidebar_view_mode = SidebarViewMode::Projects;
+                                        this.sidebar_view_mode = SidebarViewMode::Settled;
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                seg_btn("sidebar-view-Sessions", "Sessions", self.sidebar_view_mode == SidebarViewMode::Sessions, false)
+                                seg_btn("sidebar-view-Projects", "Projects", self.sidebar_view_mode == SidebarViewMode::Projects, false)
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                        this.sidebar_view_mode = SidebarViewMode::Sessions;
+                                        this.sidebar_view_mode = SidebarViewMode::Projects;
                                         cx.notify();
                                     })),
                             ),

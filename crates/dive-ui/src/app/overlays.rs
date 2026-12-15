@@ -39,7 +39,7 @@ impl DiveApp {
                 cx.write_to_clipboard(ClipboardItem::new_string(thread_id.0.to_string()));
                 this.show_toast("Copied thread ID to clipboard.", false, cx);
             })))
-            .child(menu_row("menu-archive", Icon::Archive, if archived { "Restore" } else { "Archive" }, false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.toggle_archive_thread(thread_id, !archived, cx))))
+            .child(menu_row("menu-archive", Icon::Archive, if archived { "Reopen" } else { "Settle" }, false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.toggle_archive_thread(thread_id, !archived, cx))))
             .child(divider())
             .child(menu_row("menu-delete", Icon::Trash, "Delete", true).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.delete_thread(thread_id, cx))));
 

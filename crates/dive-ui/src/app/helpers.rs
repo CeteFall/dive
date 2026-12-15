@@ -43,7 +43,7 @@ pub enum MessageStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarViewMode {
     Projects,
-    Sessions,
+    Settled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -592,6 +592,45 @@ pub fn peer_accent_from_id(id: &WhaleId) -> u32 {
     const PALETTE: [u32; 6] = [0x34d399, 0x38bdf8, 0xa78bfa, 0xfbbf24, 0xf472b6, 0x2dd4bf];
     let h = id
         .0
+        .bytes()
+        .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+    PALETTE[h % PALETTE.len()]
+}
+
+pub fn project_monogram(label: Option<&str>) -> String {
+    let Some(raw) = label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "NP".into();
+    };
+    let parts: Vec<&str> = raw
+        .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() >= 2 {
+        let a = parts[0].chars().next().unwrap_or('?');
+        let b = parts[1].chars().next().unwrap_or('?');
+        return format!("{a}{b}").to_ascii_uppercase();
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    match chars.as_slice() {
+        [] => "NP".into(),
+        [a] => a.to_ascii_uppercase().to_string(),
+        [a, .., b] => format!("{a}{b}").to_ascii_uppercase(),
+    }
+}
+
+pub fn project_badge_palette(label: Option<&str>) -> (u32, u32) {
+    let Some(name) = label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (0x20232d, 0x8b92a5);
+    };
+    const PALETTE: [(u32, u32); 6] = [
+        (0x3a3216, 0xfacc15), // warm gold (e.g. dive)
+        (0x2d1f42, 0xc084fc), // violet (e.g. search_gold)
+        (0x1a2a42, 0x60a5fa), // sky blue (e.g. homelab)
+        (0x15342b, 0x34d399), // emerald
+        (0x3b1d2b, 0xf472b6), // rose
+        (0x173238, 0x22d3ee), // cyan
+    ];
+    let h = name
         .bytes()
         .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
     PALETTE[h % PALETTE.len()]
