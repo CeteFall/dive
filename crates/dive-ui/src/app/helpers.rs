@@ -103,6 +103,116 @@ pub struct GitChangedFile {
 }
 
 #[derive(Debug, Clone)]
+pub struct WorkspacePrInfo {
+    pub number: u64,
+    pub title: String,
+    pub badge: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceInfo {
+    pub host_name: String,
+    pub loaded_root: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub pr: Option<WorkspacePrInfo>,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub changed_files: usize,
+    pub editors: Vec<(&'static str, &'static str)>,
+    pub selected_editor: usize,
+    pub scripts: Vec<(String, String)>,
+}
+
+impl WorkspaceInfo {
+    pub fn initial() -> Self {
+        let host = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::process::Command::new("hostname")
+                    .arg("-s")
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "Local Machine".into());
+        let candidates = [
+            ("VS Code", "Visual Studio Code"),
+            ("Cursor", "Cursor"),
+            ("Zed", "Zed"),
+            ("Antigravity", "Antigravity"),
+            ("Windsurf", "Windsurf"),
+        ];
+        let mut editors: Vec<(&'static str, &'static str)> = candidates
+            .into_iter()
+            .filter(|(_, app)| Path::new(&format!("/Applications/{app}.app")).exists())
+            .collect();
+        if editors.is_empty() {
+            editors.push(("Finder", "Finder"));
+        }
+        Self {
+            host_name: host,
+            loaded_root: None,
+            branch: None,
+            pr: None,
+            added_lines: 0,
+            removed_lines: 0,
+            changed_files: 0,
+            editors,
+            selected_editor: 0,
+            scripts: Vec::new(),
+        }
+    }
+
+    pub fn current_editor(&self) -> (&'static str, &'static str) {
+        self.editors
+            .get(self.selected_editor)
+            .copied()
+            .unwrap_or(("Finder", "Finder"))
+    }
+}
+
+pub fn detect_project_scripts(root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(root.join("package.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(obj) = val.get("scripts").and_then(|s| s.as_object()) {
+                for (name, _) in obj.iter().take(6) {
+                    out.push((name.clone(), format!("npm run {name}")));
+                }
+            }
+        }
+    }
+    if root.join("Cargo.toml").exists() {
+        out.push(("cargo build".into(), "cargo build --workspace".into()));
+        out.push(("cargo test".into(), "cargo test --workspace".into()));
+    }
+    if let Ok(raw) = std::fs::read_to_string(root.join("Makefile")) {
+        for line in raw.lines() {
+            if let Some((target, _)) = line.split_once(':') {
+                let t = target.trim();
+                if !t.is_empty()
+                    && !t.starts_with('.')
+                    && !t.contains(char::is_whitespace)
+                    && !t.contains('=')
+                    && out.len() < 8
+                {
+                    out.push((format!("make {t}"), format!("make {t}")));
+                }
+            }
+        }
+    }
+    out.truncate(8);
+    out
+}
+
+#[derive(Debug, Clone)]
 pub struct TerminalEntry {
     pub command: String,
     pub cwd_display: String,

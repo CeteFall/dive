@@ -1,5 +1,5 @@
 use super::helpers::*;
-use super::ui_kit::icon_btn;
+use super::ui_kit::{divider, icon_btn};
 use super::*;
 use crate::icons::{Icon, icon, icon_rotated};
 use crate::keybindings::{KeybindingAction, format_keystroke_display};
@@ -46,6 +46,7 @@ impl DiveApp {
         }
         if done {
             self.terminal_rx = None;
+            self.refresh_workspace_info(cx);
             if self.side_panel_open && self.side_panel_tab == SidePanelTab::Changes {
                 self.refresh_git_changes(cx);
             }
@@ -870,5 +871,496 @@ impl DiveApp {
             .min_h_0()
             .overflow_y_scroll()
             .child(rows)
+    }
+
+    pub(super) fn workspace_card_can_dock(&self) -> bool {
+        let right_w = if self.side_panel_open { 340.0 } else { 0.0 };
+        let avail = self.window_width_px - self.sidebar_width_px - right_w;
+        avail >= 1140.0
+    }
+
+    pub(super) fn refresh_workspace_info(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.effective_project_dir() else {
+            self.workspace_info.loaded_root = None;
+            self.workspace_info.branch = None;
+            self.workspace_info.pr = None;
+            self.workspace_info.added_lines = 0;
+            self.workspace_info.removed_lines = 0;
+            self.workspace_info.changed_files = 0;
+            self.workspace_info.scripts.clear();
+            cx.notify();
+            return;
+        };
+        let target_root = root.clone();
+        self.workspace_info.loaded_root = Some(root.clone());
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    let git = |args: &[&str]| {
+                        Command::new("git")
+                            .args(args)
+                            .current_dir(&root)
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    };
+                    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let changed_files = git(&["status", "--porcelain=v1"])
+                        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                        .unwrap_or(0);
+                    let (mut added, mut removed) = (0usize, 0usize);
+                    for args in [&["diff", "--numstat"][..], &["diff", "--cached", "--numstat"][..]] {
+                        if let Some(out) = git(args) {
+                            for line in out.lines() {
+                                let parts: Vec<&str> = line.split('\t').collect();
+                                if parts.len() >= 3 {
+                                    added += parts[0].parse::<usize>().unwrap_or(0);
+                                    removed += parts[1].parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    let pr = Command::new("gh")
+                        .args(["pr", "view", "--json", "number,title,isDraft,state,url"])
+                        .current_dir(&root)
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                        .and_then(|v| {
+                            let number = v.get("number")?.as_u64()?;
+                            let title = v.get("title")?.as_str()?.to_string();
+                            let url = v.get("url")?.as_str()?.to_string();
+                            let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("OPEN");
+                            let is_draft = v.get("isDraft").and_then(|b| b.as_bool()).unwrap_or(false);
+                            let badge = if state.eq_ignore_ascii_case("MERGED") {
+                                "Merged"
+                            } else if state.eq_ignore_ascii_case("CLOSED") {
+                                "Closed"
+                            } else if is_draft {
+                                "Draft"
+                            } else {
+                                "Ready"
+                            }
+                            .to_string();
+                            Some(WorkspacePrInfo {
+                                number,
+                                title,
+                                badge,
+                                url,
+                            })
+                        });
+                    let scripts = detect_project_scripts(&root);
+                    (branch, pr, added, removed, changed_files, scripts)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.workspace_info.loaded_root.as_ref() == Some(&target_root) {
+                    app.workspace_info.branch = fetched.0;
+                    app.workspace_info.pr = fetched.1;
+                    app.workspace_info.added_lines = fetched.2;
+                    app.workspace_info.removed_lines = fetched.3;
+                    app.workspace_info.changed_files = fetched.4;
+                    app.workspace_info.scripts = fetched.5;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_project_in_finder(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.effective_project_dir() else {
+            self.show_toast("Attach a project folder first.", false, cx);
+            return;
+        };
+        let _ = Command::new("open").arg(dir).spawn();
+        self.workspace_card_popover_open = false;
+        cx.notify();
+    }
+
+    pub(super) fn open_project_in_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.effective_project_dir() else {
+            self.show_toast("Attach a project folder first.", false, cx);
+            return;
+        };
+        let (label, app_name) = self.workspace_info.current_editor();
+        let res = if app_name == "Finder" {
+            Command::new("open").arg(&dir).spawn()
+        } else {
+            Command::new("open").args(["-a", app_name]).arg(&dir).spawn()
+        };
+        self.workspace_card_popover_open = false;
+        if let Err(e) = res {
+            self.show_toast(format!("Failed to open in {label}: {e}"), true, cx);
+        } else {
+            self.show_toast(format!("Opened project in {label}."), false, cx);
+        }
+    }
+
+    pub(super) fn cycle_workspace_editor(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_info.editors.len() > 1 {
+            self.workspace_info.selected_editor =
+                (self.workspace_info.selected_editor + 1) % self.workspace_info.editors.len();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn run_project_script(&mut self, cmd: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_card_popover_open = false;
+        self.workspace_scripts_expanded = false;
+        if !self.terminal_open {
+            self.toggle_terminal(w, cx);
+        }
+        self.run_terminal_command(cmd, w, cx);
+    }
+
+    pub(super) fn trigger_commit_and_push(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_card_popover_open = false;
+        if !self.terminal_open {
+            self.toggle_terminal(w, cx);
+        }
+        if self.workspace_info.changed_files == 0 {
+            self.run_terminal_command("git push".into(), w, cx);
+        } else {
+            self.terminal_input.update(cx, |i, cx| {
+                i.set_text("git add -A && git commit -s -S -m \"\" && git push", w, cx);
+            });
+            w.focus(&self.terminal_input.focus_handle(cx), cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_workspace_info_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let info = &self.workspace_info;
+        let has_proj = self.effective_project_dir().is_some();
+        let (editor_label, _) = info.current_editor();
+        let multi_editors = info.editors.len() > 1;
+        let branch_label = info
+            .branch
+            .clone()
+            .or_else(|| self.git_branch.clone())
+            .unwrap_or_else(|| if has_proj { "no git repo".into() } else { "No Project".into() });
+
+        let mut card = div()
+            .id("workspace-context-card")
+            .occlude()
+            .w(px(254.0))
+            .p_2()
+            .rounded_xl()
+            .bg(rgb(0x13151b))
+            .border_1()
+            .border_color(rgba(0xffffff18))
+            .shadow_xl()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Row 1: Hostname + Open Folder
+            .child(
+                div()
+                    .px_2()
+                    .py_1p5()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .min_w_0()
+                            .gap_2()
+                            .child(icon(Icon::Laptop, 13.5, 0x8b92a5))
+                            .child(div().truncate().text_xs().text_color(rgb(0x9ca3af)).child(info.host_name.clone())),
+                    )
+                    .child(
+                        icon_btn("ws-card-open-folder", 22.0)
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.open_project_in_finder(cx)))
+                            .child(icon(Icon::Folder, 13.0, 0x8b92a5)),
+                    ),
+            )
+            // Row 2: Open in Editor + cycle chevron
+            .child(
+                div()
+                    .id("ws-card-open-editor")
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x1c1f2a)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.open_project_in_editor(cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .min_w_0()
+                            .gap_2()
+                            .child(icon(Icon::Code, 13.5, 0x38bdf8))
+                            .child(div().truncate().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xe5e7eb)).child(format!("Open in {editor_label}"))),
+                    )
+                    .when(multi_editors, |el| {
+                        el.child(
+                            icon_btn("ws-card-cycle-editor", 20.0)
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cycle_workspace_editor(cx);
+                                }))
+                                .child(icon(Icon::ChevronDown, 12.0, 0x6b7280)),
+                        )
+                    }),
+            )
+            // Row 3: Run / Add project script
+            .child(
+                div()
+                    .id("ws-card-scripts-toggle")
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x1c1f2a)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
+                        if this.workspace_info.scripts.is_empty() {
+                            this.workspace_card_popover_open = false;
+                            if !this.terminal_open {
+                                this.toggle_terminal(w, cx);
+                            }
+                        } else {
+                            this.workspace_scripts_expanded = !this.workspace_scripts_expanded;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(Icon::Plus, 13.0, 0x8b92a5))
+                            .child(div().text_xs().text_color(rgb(0xd1d5db)).child(if info.scripts.is_empty() {
+                                "Run project script"
+                            } else {
+                                "Project scripts"
+                            })),
+                    )
+                    .when(!info.scripts.is_empty(), |el| {
+                        el.child(icon(
+                            if self.workspace_scripts_expanded { Icon::ChevronDown } else { Icon::ChevronRight },
+                            11.5,
+                            0x6b7280,
+                        ))
+                    }),
+            );
+
+        if self.workspace_scripts_expanded && !info.scripts.is_empty() {
+            let mut s_list = div().pl_4().pr_1().py_0p5().flex().flex_col().gap_0p5();
+            for (idx, (name, cmd)) in info.scripts.iter().enumerate() {
+                let run_cmd = cmd.clone();
+                s_list = s_list.child(
+                    div()
+                        .id(SharedString::from(format!("ws-script-{idx}")))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x1e2330)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| {
+                            this.run_project_script(run_cmd.clone(), w, cx);
+                        }))
+                        .child(div().truncate().text_size(px(11.0)).text_color(rgb(0xd1d5db)).child(name.clone()))
+                        .child(icon(Icon::Terminal, 11.0, 0x6b7280)),
+                );
+            }
+            card = card.child(s_list);
+        }
+
+        if has_proj {
+            card = card
+                .child(divider())
+                // Row 4: Git branch + refresh
+                .child(
+                    div()
+                        .id("ws-card-branch")
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x1c1f2a)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.refresh_workspace_info(cx)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .min_w_0()
+                                .gap_2()
+                                .child(icon(Icon::GitBranch, 13.0, 0x8b92a5))
+                                .child(div().truncate().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xe5e7eb)).child(branch_label)),
+                        )
+                        .child(icon(Icon::RefreshCw, 11.0, 0x6b7280)),
+                );
+
+            // Row 5: Pull Request (when open PR exists for current branch)
+            if let Some(pr) = &info.pr {
+                let pr_url = pr.url.clone();
+                let (badge_bg, badge_fg) = match pr.badge.as_str() {
+                    "Draft" => (0x252834, 0x9ca3af),
+                    "Merged" => (0x2a1f3d, 0xc4b5fd),
+                    "Closed" => (0x3a1b20, 0xfca5a5),
+                    _ => (0x1e2534, 0xd1d5db),
+                };
+                card = card.child(
+                    div()
+                        .id("ws-card-pr")
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x1c1f2a)))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            let _ = Command::new("open").arg(&pr_url).spawn();
+                            this.workspace_card_popover_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap_2()
+                                .child(div().pt_0p5().child(icon(Icon::GitPullRequest, 13.0, 0x9ca3af)))
+                                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(rgb(0xe5e7eb)).child(pr.title.clone())),
+                        )
+                        .child(
+                            div()
+                                .pl_5()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(11.0)).text_color(rgb(0x6b7280)).child(format!("#{}", pr.number)))
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(rgb(badge_bg))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(badge_fg))
+                                        .child(pr.badge.clone()),
+                                ),
+                        ),
+                );
+            }
+
+            // Row 6: Commit & push
+            card = card
+                .child(
+                    div()
+                        .id("ws-card-commit-push")
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x1c1f2a)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.trigger_commit_and_push(w, cx)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(Icon::GitCommit, 13.5, 0x8b92a5))
+                                .child(div().text_xs().text_color(rgb(0xe5e7eb)).child("Commit & push")),
+                        )
+                        .child(icon(Icon::ChevronRight, 11.5, 0x6b7280)),
+                )
+                // Row 7: Changes (+N -M) -> opens Right Side Panel Changes tab
+                .child(
+                    div()
+                        .id("ws-card-changes")
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x1c1f2a)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.workspace_card_popover_open = false;
+                            this.side_panel_tab = SidePanelTab::Changes;
+                            if !this.side_panel_open {
+                                this.toggle_side_panel(cx);
+                            } else {
+                                this.refresh_git_changes(cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(Icon::FileDiff, 13.0, 0x8b92a5))
+                                .child(div().text_xs().text_color(rgb(0xe5e7eb)).child("Changes")),
+                        )
+                        .child(if info.added_lines > 0 || info.removed_lines > 0 {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(div().text_color(rgb(0x34d399)).child(format!("+{}", info.added_lines)))
+                                .child(div().text_color(rgb(0xf87171)).child(format!("-{}", info.removed_lines)))
+                                .into_any_element()
+                        } else {
+                            div().text_size(px(11.0)).text_color(rgb(0x6b7280)).child("Clean").into_any_element()
+                        }),
+                );
+        }
+
+        card
     }
 }

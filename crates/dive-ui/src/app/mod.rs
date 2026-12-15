@@ -188,7 +188,7 @@ pub struct DiveApp {
     terminal_rx: Option<mpsc::Receiver<TerminalEvent>>,
     terminal_running_pid: Option<u32>,
 
-    // Right Side Panel (Changes & Activity)
+    // Right Side Panel (Changes & Activity) & Responsive Workspace Context Card
     side_panel_open: bool,
     side_panel_tab: SidePanelTab,
     git_branch: Option<String>,
@@ -197,6 +197,11 @@ pub struct DiveApp {
     selected_diff_text: String,
     loading_git_changes: bool,
     loading_git_diff: bool,
+    window_width_px: f32,
+    workspace_card_pinned: bool,
+    workspace_card_popover_open: bool,
+    workspace_scripts_expanded: bool,
+    workspace_info: WorkspaceInfo,
 
     // Composer autocomplete (@ files, $ skills, / commands)
     composer_trigger: Option<ActiveTrigger>,
@@ -400,6 +405,11 @@ impl DiveApp {
             selected_diff_text: String::new(),
             loading_git_changes: false,
             loading_git_diff: false,
+            window_width_px: 1200.0,
+            workspace_card_pinned: true,
+            workspace_card_popover_open: false,
+            workspace_scripts_expanded: false,
+            workspace_info: WorkspaceInfo::initial(),
             composer_trigger: None,
             composer_candidates: Vec::new(),
             composer_selected_idx: 0,
@@ -414,12 +424,20 @@ impl DiveApp {
         app.ensure_anim_loop(cx);
         app.start_sync_loop(cx);
         app.refresh_from_daemon(cx);
+        app.refresh_workspace_info(cx);
         app
     }
 }
 
 impl Render for DiveApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp_w: f32 = window.viewport_size().width.into();
+        if (vp_w - self.window_width_px).abs() > 0.5 {
+            self.window_width_px = vp_w;
+            if self.workspace_card_can_dock() && self.workspace_card_popover_open {
+                self.workspace_card_popover_open = false;
+            }
+        }
         let bg_opacity = if self.settings_open.is_some() {
             1.0 - 0.55 * anim_progress(self.modal_opened_at, 150.0)
         } else {
@@ -466,6 +484,9 @@ impl Render for DiveApp {
                     .when(self.side_panel_open, |el| el.child(self.render_right_side_panel(cx))),
             )
             .when(self.project_menu_open, |el| el.child(self.render_project_menu_overlay(cx)))
+            .when(self.workspace_card_popover_open && !self.workspace_card_can_dock(), |el| {
+                el.child(self.render_workspace_card_popover_overlay(cx))
+            })
             .when_some(self.thread_menu, |el, (tid, anchor)| el.child(self.render_thread_menu_overlay(tid, anchor, cx)))
             .when_some(self.composer_trigger.clone(), |el, trigger| el.child(self.render_composer_autocomplete_overlay(&trigger, cx)))
             .when_some(self.composer_popover, |el, pop| el.child(self.render_composer_popover_overlay(pop, cx)))

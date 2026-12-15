@@ -359,6 +359,8 @@ impl DiveApp {
         } else if self.project_menu_open {
             self.project_menu_open = false;
             self.project_menu_opened_at = None;
+        } else if self.workspace_card_popover_open {
+            self.workspace_card_popover_open = false;
         } else if self.renaming_thread.take().is_some() || self.settings_open.take().is_some() {
             self.focus_prompt(w, cx);
         } else if !self.sidebar_search_query.is_empty()
@@ -487,6 +489,7 @@ impl DiveApp {
                                 if let Some(active) = app.active_provider().cloned() {
                                     app.load_provider_into_form_silent(&active, cx);
                                 }
+                                app.refresh_workspace_info(cx);
                             }
                         }
                         if let LocalIpcResponse::Status { profile, islands, .. } = status {
@@ -588,6 +591,7 @@ impl DiveApp {
         self.ensure_anim_loop(cx);
         cx.notify();
         self.refresh_from_daemon(cx);
+        self.refresh_workspace_info(cx);
     }
 
     pub(super) fn active_project(&self) -> Option<&ProjectEntry> {
@@ -1091,6 +1095,7 @@ impl DiveApp {
                         if app.side_panel_open && app.side_panel_tab == SidePanelTab::Changes {
                             app.refresh_git_changes(cx);
                         }
+                        app.refresh_workspace_info(cx);
                         app.refresh_from_daemon(cx);
                     }
                     Err(err) if !cancelled => app.show_toast(err, true, cx),
@@ -1315,7 +1320,11 @@ impl DiveApp {
         }
         match res {
             Ok(LocalIpcResponse::RuntimeSettings(snap)) => {
+                let prev_proj = self.runtime_settings.active_project_id.clone();
                 self.runtime_settings = snap;
+                if self.runtime_settings.active_project_id != prev_proj {
+                    self.refresh_workspace_info(cx);
+                }
                 if let Some(msg) = toast_msg {
                     self.show_toast(msg, false, cx);
                 } else {

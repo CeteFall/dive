@@ -631,6 +631,27 @@ impl DiveApp {
             .child(div().absolute().left(px(left_px)).top(px(48.0 - (1.0 - p) * 6.0)).opacity(p).child(card))
     }
 
+    pub(super) fn render_workspace_card_popover_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let right_px = if self.side_panel_open { 356.0 } else { 16.0 };
+        div()
+            .id("workspace-card-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.workspace_card_popover_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(48.0))
+                    .right(px(right_px))
+                    .child(self.render_workspace_info_card(cx)),
+            )
+    }
+
     pub(super) fn render_lightbox_overlay(
         &self,
         image: Arc<Image>,

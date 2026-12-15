@@ -135,11 +135,37 @@ impl DiveApp {
                     .items_center()
                     .flex_shrink_0()
                     .gap_1()
+                    .child({
+                        let can_dock = self.workspace_card_can_dock();
+                        let card_active = if can_dock {
+                            self.workspace_card_pinned
+                        } else {
+                            self.workspace_card_popover_open
+                        };
+                        icon_btn("topbar-toggle-workspace-card", 28.0)
+                            .bg(if card_active { rgb(0x232736) } else { rgba(0x00000000) })
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.thread_menu = None;
+                                this.composer_popover = None;
+                                this.project_menu_open = false;
+                                if this.workspace_card_can_dock() {
+                                    this.workspace_card_pinned = !this.workspace_card_pinned;
+                                    this.workspace_card_popover_open = false;
+                                } else {
+                                    this.workspace_card_popover_open = !this.workspace_card_popover_open;
+                                }
+                                if this.workspace_card_pinned || this.workspace_card_popover_open {
+                                    this.refresh_workspace_info(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::WorkspaceCard, 15.0, if card_active { 0xf3f4f6 } else { 0x8b92a5 }))
+                    })
                     .child(
                         icon_btn("topbar-toggle-terminal", 28.0)
                             .bg(if self.terminal_open { rgb(0x232736) } else { rgba(0x00000000) })
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx)))
-                            .child(icon(Icon::Terminal, 15.0, if self.terminal_open { 0xf3f4f6 } else { 0x8b92a5 })),
+                            .child(icon(Icon::PanelBottom, 15.0, if self.terminal_open { 0xf3f4f6 } else { 0x8b92a5 })),
                     )
                     .child(
                         icon_btn("topbar-toggle-side-panel", 28.0)
@@ -645,6 +671,7 @@ impl DiveApp {
         }
 
         let minimap = self.render_turn_minimap(&nav_turns, cx);
+        let dock_card = self.workspace_card_can_dock() && self.workspace_card_pinned;
         div()
             .relative()
             .flex_1()
@@ -652,6 +679,15 @@ impl DiveApp {
             .min_w_0()
             .w_full()
             .child(scroll_col)
+            .when(dock_card, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(14.0))
+                        .right(px(30.0))
+                        .child(self.render_workspace_info_card(cx)),
+                )
+            })
             .when_some(minimap, |el, rail| el.child(rail))
     }
 
@@ -659,7 +695,7 @@ impl DiveApp {
         &self,
         nav_turns: &[(usize, usize, String)],
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<impl IntoElement + use<>> {
         if nav_turns.is_empty() {
             return None;
         }
