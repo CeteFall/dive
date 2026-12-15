@@ -221,9 +221,29 @@ impl DeepSeekProvider {
                 ModelRole::Assistant => "assistant",
                 ModelRole::Tool => "tool",
             };
+            let content_val = if msg.images.is_empty() {
+                Value::String(msg.content.clone())
+            } else {
+                let mut parts = Vec::with_capacity(msg.images.len() + 1);
+                if !msg.content.is_empty() {
+                    parts.push(serde_json::json!({
+                        "type": "text",
+                        "text": msg.content,
+                    }));
+                }
+                for img in &msg.images {
+                    parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": img.as_data_url(),
+                        }
+                    }));
+                }
+                Value::Array(parts)
+            };
             let mut obj = serde_json::json!({
                 "role": role,
-                "content": msg.content,
+                "content": content_val,
             });
             if let Some(rc) = &msg.reasoning_content {
                 if !rc.is_empty() || is_deepseek {
@@ -308,10 +328,34 @@ impl DeepSeekProvider {
                     }
                 }
                 ModelRole::User => {
-                    messages.push(serde_json::json!({
-                        "role": "user",
-                        "content": msg.content,
-                    }));
+                    if msg.images.is_empty() {
+                        messages.push(serde_json::json!({
+                            "role": "user",
+                            "content": msg.content,
+                        }));
+                    } else {
+                        let mut blocks = Vec::with_capacity(msg.images.len() + 1);
+                        for img in &msg.images {
+                            blocks.push(serde_json::json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": img.media_type,
+                                    "data": img.data_base64,
+                                }
+                            }));
+                        }
+                        if !msg.content.is_empty() {
+                            blocks.push(serde_json::json!({
+                                "type": "text",
+                                "text": msg.content,
+                            }));
+                        }
+                        messages.push(serde_json::json!({
+                            "role": "user",
+                            "content": blocks,
+                        }));
+                    }
                 }
                 ModelRole::Assistant => {
                     if msg.tool_calls.is_empty() {
@@ -1241,6 +1285,7 @@ mod tests {
                     InferenceMessage {
                         role: ModelRole::User,
                         content: "Inspect files".into(),
+                        images: vec![],
                         reasoning_content: None,
                         tool_call_id: None,
                         tool_calls: vec![],
@@ -1248,6 +1293,7 @@ mod tests {
                     InferenceMessage {
                         role: ModelRole::Assistant,
                         content: String::new(),
+                        images: vec![],
                         reasoning_content: None,
                         tool_call_id: None,
                         tool_calls: vec![
@@ -1266,6 +1312,7 @@ mod tests {
                     InferenceMessage {
                         role: ModelRole::Tool,
                         content: "cargo contents".into(),
+                        images: vec![],
                         reasoning_content: None,
                         tool_call_id: Some("toolu_1".into()),
                         tool_calls: vec![],
@@ -1273,6 +1320,7 @@ mod tests {
                     InferenceMessage {
                         role: ModelRole::Tool,
                         content: "readme contents".into(),
+                        images: vec![],
                         reasoning_content: None,
                         tool_call_id: Some("toolu_2".into()),
                         tool_calls: vec![],
@@ -1404,6 +1452,7 @@ mod tests {
                 messages: vec![InferenceMessage {
                     role: ModelRole::User,
                     content: "Hi".into(),
+                    images: vec![],
                     reasoning_content: None,
                     tool_call_id: None,
                     tool_calls: vec![],
@@ -1418,5 +1467,60 @@ mod tests {
         assert_eq!(resp.content, "Hello from Claude!");
         assert_eq!(resp.reasoning_content.as_deref(), Some("Checked prompt."));
         assert_eq!(resp.prompt_cache_hit_tokens, Some(256));
+    }
+
+    #[test]
+    fn serializes_multimodal_images_for_openai_and_anthropic_protocols() {
+        use dive_proto::ImageAttachment;
+
+        let img = ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+            filename: Some("shot.png".into()),
+        };
+        let req = CompletionRequest {
+            model: "vision-model".into(),
+            system_prompt: String::new(),
+            messages: vec![InferenceMessage {
+                role: ModelRole::User,
+                content: "Describe this screenshot".into(),
+                images: vec![img],
+                reasoning_content: None,
+                tool_call_id: None,
+                tool_calls: vec![],
+            }],
+            tools: BTreeMap::new(),
+            enable_reasoning: false,
+            reasoning_effort: ReasoningEffort::Off,
+            max_tokens: None,
+        };
+
+        let openai = DeepSeekProvider::new(DeepSeekConfig::deepseek_api("k"));
+        let oa_payload = openai.build_payload(&req, false);
+        let oa_content = oa_payload["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(oa_content.len(), 2);
+        assert_eq!(oa_content[0]["type"], "text");
+        assert_eq!(oa_content[0]["text"], "Describe this screenshot");
+        assert_eq!(oa_content[1]["type"], "image_url");
+        assert_eq!(
+            oa_content[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        let anthropic = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
+            ProviderProtocol::Anthropic,
+            "https://api.anthropic.com/v1",
+            "k",
+            "claude-sonnet-4-5",
+        ));
+        let an_payload = anthropic.build_anthropic_payload(&req, false);
+        let an_content = an_payload["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(an_content.len(), 2);
+        assert_eq!(an_content[0]["type"], "image");
+        assert_eq!(an_content[0]["source"]["type"], "base64");
+        assert_eq!(an_content[0]["source"]["media_type"], "image/png");
+        assert_eq!(an_content[0]["source"]["data"], "iVBORw0KGgo=");
+        assert_eq!(an_content[1]["type"], "text");
+        assert_eq!(an_content[1]["text"], "Describe this screenshot");
     }
 }

@@ -4,7 +4,9 @@ use crate::presence::{PresenceEvent, WhaleActivity};
 use crate::runtime::{
     ProviderProtocol, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode,
 };
-use crate::thread::{ModelRole, ThreadEvent, ThreadId, ThreadSummary, ToolCall, ToolResult};
+use crate::thread::{
+    ImageAttachment, ModelRole, ThreadEvent, ThreadId, ThreadSummary, ToolCall, ToolResult,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -18,6 +20,8 @@ pub const ALPN_INFERENCE: &[u8] = b"/dive/inference/1";
 pub struct InferenceMessage {
     pub role: ModelRole,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +59,8 @@ pub enum RpcRequest {
     SubmitThreadPrompt {
         thread_id: ThreadId,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     RunInference {
         request: InferenceRequest,
@@ -129,10 +135,14 @@ pub enum LocalIpcRequest {
     SendPrompt {
         thread_id: ThreadId,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     SendPromptStream {
         thread_id: ThreadId,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     GrantPeer {
         peer: WhaleId,
@@ -277,6 +287,7 @@ mod tests {
                 messages: vec![InferenceMessage {
                     role: ModelRole::User,
                     content: "Explain Ocean mesh".into(),
+                    images: vec![],
                     reasoning_content: None,
                     tool_call_id: None,
                     tool_calls: vec![],

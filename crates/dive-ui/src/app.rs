@@ -1,23 +1,26 @@
+use base64::Engine as _;
 use chrono::Utc;
 use crate::icons::{Icon, icon, icon_rotated};
 use crate::ipc_client::IpcClient;
-use crate::text_input::{InputSubmitEvent, TextInput};
+use crate::text_input::{InputPasteImageEvent, InputSubmitEvent, TextInput};
 use dive_proto::{
-    ApprovalDecision, ApprovalRequest, Capability, CapabilityGrant, IslandEndpoint,
-    LocalIpcRequest, LocalIpcResponse, PresenceEvent, ProjectEntry, ProviderCategory,
-    ProviderPreset, ProviderProfile, ProviderProtocol, ReasoningEffort, RolePreset,
-    RuntimeSettingsSnapshot, SandboxMode, ThreadEvent, ThreadId, ThreadSummary, ToolCall,
-    ToolResult, TurnId, TurnStreamChunk, WhaleActivity, WhaleId, WhaleProfile,
+    ApprovalDecision, ApprovalRequest, Capability, CapabilityGrant, ImageAttachment,
+    IslandEndpoint, LocalIpcRequest, LocalIpcResponse, PresenceEvent, ProjectEntry,
+    ProviderCategory, ProviderPreset, ProviderProfile, ProviderProtocol, ReasoningEffort,
+    RolePreset, RuntimeSettingsSnapshot, SandboxMode, ThreadEvent, ThreadId, ThreadSummary,
+    ToolCall, ToolResult, TurnId, TurnStreamChunk, WhaleActivity, WhaleId, WhaleProfile,
     builtin_provider_presets, find_provider_preset,
 };
 use gpui::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    MouseButton, PathPromptOptions, ScrollHandle, SharedString, Window, actions, div, prelude::*,
-    px, rgb, rgba,
+    App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Image,
+    ImageFormat, KeyBinding, MouseButton, ObjectFit, PathPromptOptions, ScrollHandle, SharedString,
+    Window, actions, div, img, prelude::*, px, rgb, rgba,
 };
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 actions!(
@@ -186,6 +189,141 @@ fn shorten_home_path(path: &str) -> String {
 }
 
 const SIDEBAR_FULL_WIDTH: f32 = 252.0;
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_PENDING_IMAGES: usize = 8;
+
+struct PendingImage {
+    id: u64,
+    attachment: ImageAttachment,
+    preview: Arc<Image>,
+}
+
+fn attachment_cache_key(att: &ImageAttachment) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    att.media_type.hash(&mut hasher);
+    att.data_base64.len().hash(&mut hasher);
+    let prefix_len = att.data_base64.len().min(256);
+    att.data_base64[..prefix_len].hash(&mut hasher);
+    let suffix_start = att.data_base64.len().saturating_sub(256);
+    att.data_base64[suffix_start..].hash(&mut hasher);
+    hasher.finish()
+}
+
+fn detect_image_format(path: Option<&Path>, bytes: &[u8]) -> Option<(ImageFormat, &'static str)> {
+    // Magic-byte sniffing first for accuracy even when extensions are missing or mismatched.
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some((ImageFormat::Png, "image/png"));
+    }
+    if bytes.len() >= 3 && &bytes[..3] == b"\xff\xd8\xff" {
+        return Some((ImageFormat::Jpeg, "image/jpeg"));
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some((ImageFormat::Gif, "image/gif"));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some((ImageFormat::Webp, "image/webp"));
+    }
+    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+        return Some((ImageFormat::Bmp, "image/bmp"));
+    }
+
+    let ext = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "png" => Some((ImageFormat::Png, "image/png")),
+        "jpg" | "jpeg" => Some((ImageFormat::Jpeg, "image/jpeg")),
+        "webp" => Some((ImageFormat::Webp, "image/webp")),
+        "gif" => Some((ImageFormat::Gif, "image/gif")),
+        "bmp" => Some((ImageFormat::Bmp, "image/bmp")),
+        "tif" | "tiff" => Some((ImageFormat::Tiff, "image/tiff")),
+        _ => None,
+    }
+}
+
+fn load_image_from_path(path: &Path, id: u64) -> Result<PendingImage, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Failed to read `{}`: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("Image `{}` is empty.", path.display()));
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Image `{}` exceeds the 20 MB limit ({:.1} MB).",
+            path.display(),
+            bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let Some((format, media_type)) = detect_image_format(Some(path), &bytes) else {
+        return Err(format!(
+            "Unsupported image format: `{}` (PNG, JPEG, WebP, GIF supported).",
+            path.display()
+        ));
+    };
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty());
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let attachment = ImageAttachment {
+        media_type: media_type.to_string(),
+        data_base64,
+        filename,
+    };
+    let preview = Arc::new(Image {
+        format,
+        bytes,
+        id,
+    });
+    Ok(PendingImage {
+        id,
+        attachment,
+        preview,
+    })
+}
+
+fn pending_from_gpui_image(image: Image, id: u64, index: usize) -> Result<PendingImage, String> {
+    if image.bytes.is_empty() {
+        return Err("Clipboard image is empty.".into());
+    }
+    if image.bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Clipboard image exceeds the 20 MB limit ({:.1} MB).",
+            image.bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let (format, media_type) = detect_image_format(None, &image.bytes)
+        .unwrap_or((image.format, image.format.mime_type()));
+    let ext = format.extension();
+    let filename = Some(format!("pasted-{}.{ext}", index + 1));
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+    let attachment = ImageAttachment {
+        media_type: media_type.to_string(),
+        data_base64,
+        filename,
+    };
+    let preview = Arc::new(Image {
+        format,
+        bytes: image.bytes,
+        id,
+    });
+    Ok(PendingImage {
+        id,
+        attachment,
+        preview,
+    })
+}
+
+fn decode_attachment_preview(att: &ImageAttachment) -> Option<Arc<Image>> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(att.data_base64.trim())
+        .ok()?;
+    let format = ImageFormat::from_mime_type(&att.media_type)
+        .or_else(|| detect_image_format(None, &bytes).map(|(f, _)| f))?;
+    let id = attachment_cache_key(att);
+    Some(Arc::new(Image { format, bytes, id }))
+}
 
 fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -425,6 +563,12 @@ pub struct DiveApp {
     base_url_input: Entity<TextInput>,
     model_input: Entity<TextInput>,
 
+    // Multimodal image attachments & preview cache
+    pending_images: Vec<PendingImage>,
+    image_preview_cache: HashMap<u64, Arc<Image>>,
+    lightbox_image: Option<(Arc<Image>, Option<String>)>,
+    next_image_id: u64,
+
     auto_start_attempted: bool,
     llm_synced_once: bool,
     sending_prompt: bool,
@@ -448,7 +592,9 @@ impl Focusable for DiveApp {
 impl DiveApp {
     pub fn new(ipc: IpcClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prompt_input = cx.new(|cx| {
-            TextInput::new("Ask Dive anything...", cx).borderless()
+            TextInput::new("Ask Dive anything... (paste or drop images)", cx)
+                .borderless()
+                .allow_empty_submit()
         });
         let rename_input = cx.new(|cx| TextInput::new("Enter session title...", cx));
         let peer_input = cx.new(|cx| TextInput::new("Paste peer WhaleId (64-char hex)...", cx));
@@ -470,6 +616,15 @@ impl DiveApp {
             window,
             |this, _input, ev: &InputSubmitEvent, window, cx| {
                 this.send_prompt_text(ev.text.clone(), window, cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &prompt_input,
+            window,
+            |this, _input, ev: &InputPasteImageEvent, _window, cx| {
+                this.handle_pasted_images(ev.images.clone(), ev.paths.clone(), cx);
             },
         )
         .detach();
@@ -537,6 +692,10 @@ impl DiveApp {
             api_key_input,
             base_url_input,
             model_input,
+            pending_images: Vec::new(),
+            image_preview_cache: HashMap::new(),
+            lightbox_image: None,
+            next_image_id: 1,
             auto_start_attempted: false,
             llm_synced_once: false,
             sending_prompt: false,
@@ -749,7 +908,10 @@ impl DiveApp {
     }
 
     fn on_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project_menu_open {
+        if self.lightbox_image.is_some() {
+            self.lightbox_image = None;
+            cx.notify();
+        } else if self.project_menu_open {
             self.project_menu_open = false;
             self.project_menu_opened_at = None;
             cx.notify();
@@ -949,6 +1111,7 @@ impl DiveApp {
                         if let Some(LocalIpcResponse::ThreadEvents(ev)) = events {
                             if app.active_thread == active_tid {
                                 app.events = ev;
+                                app.warm_image_cache_for_events();
                                 if app.loading_thread == active_tid {
                                     app.loading_thread = None;
                                 }
@@ -1165,8 +1328,103 @@ impl DiveApp {
         .detach();
     }
 
+    fn alloc_image_id(&mut self) -> u64 {
+        let id = self.next_image_id;
+        self.next_image_id = self.next_image_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn warm_image_cache_for_events(&mut self) {
+        for ev in &self.events {
+            if let ThreadEvent::UserMessage { images, .. } = ev {
+                for att in images {
+                    let key = attachment_cache_key(att);
+                    if !self.image_preview_cache.contains_key(&key) {
+                        if let Some(decoded) = decode_attachment_preview(att) {
+                            self.image_preview_cache.insert(key, decoded);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_pasted_images(
+        &mut self,
+        images: Vec<Image>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut added = 0usize;
+        let mut last_err: Option<String> = None;
+
+        for img_data in images {
+            if self.pending_images.len() >= MAX_PENDING_IMAGES {
+                last_err = Some(format!("Maximum {MAX_PENDING_IMAGES} images per message."));
+                break;
+            }
+            let id = self.alloc_image_id();
+            match pending_from_gpui_image(img_data, id, self.pending_images.len()) {
+                Ok(pending) => {
+                    self.pending_images.push(pending);
+                    added += 1;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        for path in paths {
+            if self.pending_images.len() >= MAX_PENDING_IMAGES {
+                last_err = Some(format!("Maximum {MAX_PENDING_IMAGES} images per message."));
+                break;
+            }
+            let id = self.alloc_image_id();
+            match load_image_from_path(&path, id) {
+                Ok(pending) => {
+                    self.pending_images.push(pending);
+                    added += 1;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        if let Some(err) = last_err {
+            self.show_toast(err, true, cx);
+        } else if added > 0 {
+            cx.notify();
+        }
+    }
+
+    fn attach_image_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.handle_pasted_images(Vec::new(), paths, cx);
+    }
+
+    fn open_image_picker(&mut self, cx: &mut Context<Self>) {
+        self.composer_popover = None;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach Images".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.attach_image_paths(paths, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn remove_pending_image(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.pending_images.retain(|img| img.id != id);
+        cx.notify();
+    }
+
     fn send_prompt_text(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
-        if prompt.trim().is_empty() || self.sending_prompt {
+        if (prompt.trim().is_empty() && self.pending_images.is_empty()) || self.sending_prompt {
             return;
         }
         if !self.daemon_online {
@@ -1180,10 +1438,18 @@ impl DiveApp {
 
         self.prompt_input
             .update(cx, |input, cx| input.clear(window, cx));
+        let drained = std::mem::take(&mut self.pending_images);
+        let mut attachments = Vec::with_capacity(drained.len());
+        for item in drained {
+            let key = attachment_cache_key(&item.attachment);
+            self.image_preview_cache.insert(key, item.preview);
+            attachments.push(item.attachment);
+        }
+
         self.sending_prompt = true;
         self.toast = None;
 
-        // Optimistically display the user's message immediately and scroll to bottom.
+        // Optimistically display the user's message + attached images immediately and scroll to bottom.
         let optimistic_tid = self.active_thread.unwrap_or_default();
         let author = self
             .profile
@@ -1195,6 +1461,7 @@ impl DiveApp {
             turn_id: TurnId::new(),
             author,
             content: prompt.clone(),
+            images: attachments.clone(),
             timestamp: Utc::now(),
         });
 
@@ -1217,6 +1484,13 @@ impl DiveApp {
         let ipc = self.ipc.clone();
         let existing_tid = self.active_thread;
         let active_project_path = self.active_project().map(|p| p.path.clone());
+        let initial_title = if !prompt.trim().is_empty() {
+            prompt.chars().take(42).collect()
+        } else if let Some(name) = attachments.first().and_then(|a| a.filename.clone()) {
+            format!("Image: {name}")
+        } else {
+            "Image Session".into()
+        };
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -1225,7 +1499,7 @@ impl DiveApp {
                     let (tid, created_summary) = match existing_tid {
                         Some(id) => (id, None),
                         None => match ipc.call(&LocalIpcRequest::CreateThread {
-                            title: prompt.chars().take(42).collect(),
+                            title: initial_title,
                             worktree: active_project_path,
                             shared_in_ocean: false,
                         })? {
@@ -1237,6 +1511,7 @@ impl DiveApp {
                         &LocalIpcRequest::SendPromptStream {
                             thread_id: tid,
                             prompt,
+                            images: attachments,
                         },
                         |frame| {
                             if let LocalIpcResponse::StreamChunk { chunk, .. } = frame {
@@ -1270,6 +1545,7 @@ impl DiveApp {
                         }
                         if let LocalIpcResponse::ThreadEvents(ev) = events {
                             app.events = ev;
+                            app.warm_image_cache_for_events();
                             app.scroll_handle.scroll_to_bottom();
                         }
                         if let LocalIpcResponse::Error(err) = turn {
@@ -3186,6 +3462,93 @@ impl DiveApp {
                             .flex()
                             .flex_col()
                             .gap_2p5()
+                            .when(!self.pending_images.is_empty(), |el| {
+                                let mut tray = div().flex().flex_row().flex_wrap().gap_2();
+                                for p in &self.pending_images {
+                                    let pid = p.id;
+                                    let preview = p.preview.clone();
+                                    let preview_zoom = p.preview.clone();
+                                    let label = p
+                                        .attachment
+                                        .filename
+                                        .clone()
+                                        .unwrap_or_else(|| "image".into());
+                                    let label_zoom = p.attachment.filename.clone();
+                                    tray = tray.child(
+                                        div()
+                                            .relative()
+                                            .size(px(62.0))
+                                            .rounded_lg()
+                                            .overflow_hidden()
+                                            .bg(rgb(0x101218))
+                                            .border_1()
+                                            .border_color(rgb(0x2a2f42))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "pending-img-zoom-{pid}"
+                                                    )))
+                                                    .size_full()
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.lightbox_image = Some((
+                                                                preview_zoom.clone(),
+                                                                label_zoom.clone(),
+                                                            ));
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        img(preview)
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Cover),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "pending-img-rm-{pid}"
+                                                    )))
+                                                    .absolute()
+                                                    .top(px(3.0))
+                                                    .right(px(3.0))
+                                                    .size(px(18.0))
+                                                    .rounded_full()
+                                                    .bg(rgba(0x0b0d12d8))
+                                                    .hover(|s| s.bg(rgb(0xef4444)))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.remove_pending_image(pid, cx);
+                                                        }),
+                                                    )
+                                                    .child(icon(Icon::X, 10.5, 0xf3f4f6)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .px_1()
+                                                    .py_0p5()
+                                                    .bg(rgba(0x090b10c8))
+                                                    .truncate()
+                                                    .text_size(px(9.0))
+                                                    .text_color(rgb(0xd1d5db))
+                                                    .child(label),
+                                            ),
+                                    );
+                                }
+                                el.child(tray)
+                            })
                             .child(self.prompt_input.clone())
                             .child(
                                 div()
@@ -3368,38 +3731,99 @@ impl DiveApp {
                                     )
                                     .child(
                                         div()
-                                            .id("composer-send-btn")
-                                            .flex_shrink_0()
-                                            .size(px(28.0))
-                                            .rounded_lg()
-                                            .bg(if self.sending_prompt {
-                                                rgb(0x272b38)
-                                            } else {
-                                                rgb(0x2563eb)
-                                            })
-                                            .hover(|s| {
-                                                s.bg(if self.sending_prompt {
-                                                    rgb(0x272b38)
-                                                } else {
-                                                    rgb(0x3b82f6)
-                                                })
-                                            })
-                                            .cursor_pointer()
                                             .flex()
+                                            .flex_row()
                                             .items_center()
-                                            .justify_center()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    let text = this.prompt_input.read(cx).text();
-                                                    this.send_prompt_text(text, window, cx);
-                                                }),
+                                            .flex_shrink_0()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .id("composer-attach-image-btn")
+                                                    .flex_shrink_0()
+                                                    .h(px(28.0))
+                                                    .px_2()
+                                                    .rounded_lg()
+                                                    .bg(if !self.pending_images.is_empty() {
+                                                        rgb(0x1f2638)
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .hover(|s| s.bg(rgb(0x222634)))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_1()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.open_image_picker(cx);
+                                                        }),
+                                                    )
+                                                    .child(icon(
+                                                        Icon::Image,
+                                                        14.5,
+                                                        if !self.pending_images.is_empty() {
+                                                            0x60a5fa
+                                                        } else {
+                                                            0x8b92a5
+                                                        },
+                                                    ))
+                                                    .when(!self.pending_images.is_empty(), |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(0x93c5fd))
+                                                                .child(format!(
+                                                                    "{}",
+                                                                    self.pending_images.len()
+                                                                )),
+                                                        )
+                                                    }),
                                             )
-                                            .child(if self.sending_prompt {
-                                                icon_rotated(Icon::Loader, 15.0, 0xffffff, spin_rad)
-                                            } else {
-                                                icon(Icon::ArrowUp, 15.0, 0xffffff)
-                                            }),
+                                            .child(
+                                                div()
+                                                    .id("composer-send-btn")
+                                                    .flex_shrink_0()
+                                                    .size(px(28.0))
+                                                    .rounded_lg()
+                                                    .bg(if self.sending_prompt {
+                                                        rgb(0x272b38)
+                                                    } else {
+                                                        rgb(0x2563eb)
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(if self.sending_prompt {
+                                                            rgb(0x272b38)
+                                                        } else {
+                                                            rgb(0x3b82f6)
+                                                        })
+                                                    })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, window, cx| {
+                                                            let text =
+                                                                this.prompt_input.read(cx).text();
+                                                            this.send_prompt_text(text, window, cx);
+                                                        }),
+                                                    )
+                                                    .child(if self.sending_prompt {
+                                                        icon_rotated(
+                                                            Icon::Loader,
+                                                            15.0,
+                                                            0xffffff,
+                                                            spin_rad,
+                                                        )
+                                                    } else {
+                                                        icon(Icon::ArrowUp, 15.0, 0xffffff)
+                                                    }),
+                                            ),
                                     ),
                             ),
                     ),
@@ -3859,7 +4283,78 @@ impl DiveApp {
     /// Multiplayer-aware human message bubble:
     /// - Own messages align right with a calm blue-slate bubble.
     /// - Remote Ocean participants align left with a neutral bubble and accent name tag.
-    fn render_user_bubble(&self, author: &WhaleId, content: &str) -> gpui::AnyElement {
+    fn render_user_bubble(
+        &self,
+        idx: usize,
+        author: &WhaleId,
+        content: &str,
+        images: &[ImageAttachment],
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mut inner = div().flex().flex_col().gap_2();
+        if !images.is_empty() {
+            let mut img_row = div().flex().flex_row().flex_wrap().gap_2();
+            for (img_idx, att) in images.iter().enumerate() {
+                let key = attachment_cache_key(att);
+                let cached = self
+                    .image_preview_cache
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| decode_attachment_preview(att));
+                if let Some(preview) = cached {
+                    let preview_zoom = preview.clone();
+                    let label_zoom = att.filename.clone();
+                    img_row = img_row.child(
+                        div()
+                            .id(SharedString::from(format!("msg-img-{idx}-{img_idx}")))
+                            .w(px(176.0))
+                            .h(px(124.0))
+                            .rounded_lg()
+                            .overflow_hidden()
+                            .bg(rgb(0x0f1219))
+                            .border_1()
+                            .border_color(rgba(0xffffff1a))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.lightbox_image =
+                                        Some((preview_zoom.clone(), label_zoom.clone()));
+                                    cx.notify();
+                                }),
+                            )
+                            .child(img(preview).size_full().object_fit(ObjectFit::Cover)),
+                    );
+                } else {
+                    img_row = img_row.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0x161b28))
+                            .border_1()
+                            .border_color(rgb(0x2d3a55))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(rgb(0x9ca3af))
+                            .child(icon(Icon::Image, 12.5, 0x93c5fd))
+                            .child(
+                                att.filename
+                                    .clone()
+                                    .unwrap_or_else(|| att.media_type.clone()),
+                            ),
+                    );
+                }
+            }
+            inner = inner.child(img_row);
+        }
+        if !content.is_empty() {
+            inner = inner.child(content.to_string());
+        }
+
         if self.is_local_author(author) {
             div()
                 .w_full()
@@ -3881,7 +4376,7 @@ impl DiveApp {
                         .border_color(rgb(0x2d3a55))
                         .text_sm()
                         .text_color(rgb(0xf3f4f6))
-                        .child(content.to_string()),
+                        .child(inner),
                 )
                 .into_any_element()
         } else {
@@ -3923,7 +4418,7 @@ impl DiveApp {
                         .border_color(rgb(0x272c3a))
                         .text_sm()
                         .text_color(rgb(0xe5e7eb))
-                        .child(content.to_string()),
+                        .child(inner),
                 )
                 .into_any_element()
         }
@@ -3938,8 +4433,11 @@ impl DiveApp {
     ) -> impl IntoElement {
         match ev {
             ThreadEvent::UserMessage {
-                author, content, ..
-            } => self.render_user_bubble(author, content),
+                author,
+                content,
+                images,
+                ..
+            } => self.render_user_bubble(idx, author, content, images, cx),
 
             ThreadEvent::AssistantMessage {
                 content,
@@ -4115,8 +4613,11 @@ impl DiveApp {
     ) -> impl IntoElement {
         match ev {
             ThreadEvent::UserMessage {
-                author, content, ..
-            } => self.render_user_bubble(author, content),
+                author,
+                content,
+                images,
+                ..
+            } => self.render_user_bubble(idx, author, content, images, cx),
 
             ThreadEvent::AssistantMessage {
                 content,
@@ -7488,6 +7989,91 @@ impl DiveApp {
                     .child(card),
             )
     }
+
+    fn render_lightbox_overlay(
+        &self,
+        image: Arc<Image>,
+        filename: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("image-lightbox-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x040509d8))
+            .p_10()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.lightbox_image = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("image-lightbox-card")
+                    .max_w(px(960.0))
+                    .max_h(px(640.0))
+                    .p_2()
+                    .rounded_xl()
+                    .bg(rgb(0x12141c))
+                    .border_1()
+                    .border_color(rgba(0xffffff22))
+                    .shadow_2xl()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x9ca3af))
+                                    .child(filename.unwrap_or_else(|| "Image Preview".into())),
+                            )
+                            .child(
+                                div()
+                                    .id("image-lightbox-close")
+                                    .size(px(24.0))
+                                    .rounded_md()
+                                    .hover(|s| s.bg(rgb(0x232736)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.lightbox_image = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(icon(Icon::X, 14.0, 0x9ca3af)),
+                            ),
+                    )
+                    .child(
+                        img(image)
+                            .max_w(px(920.0))
+                            .max_h(px(580.0))
+                            .rounded_lg()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
+    }
 }
 
 impl Render for DiveApp {
@@ -7507,6 +8093,9 @@ impl Render for DiveApp {
             .bg(rgb(0x111217))
             .text_color(rgb(0xf3f4f6))
             .track_focus(&self.focus_handle)
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.attach_image_paths(paths.0.iter().cloned().collect(), cx);
+            }))
             .on_action(cx.listener(Self::on_new_thread))
             .on_action(cx.listener(Self::on_toggle_settings))
             .on_action(cx.listener(Self::on_toggle_sidebar))
@@ -7549,6 +8138,10 @@ impl Render for DiveApp {
             // Floating centered Settings modal overlay
             .when_some(self.settings_open, |el, tab| {
                 el.child(self.render_settings_modal(tab, cx))
+            })
+            // Full-size image preview lightbox
+            .when_some(self.lightbox_image.clone(), |el, (image, filename)| {
+                el.child(self.render_lightbox_overlay(image, filename, cx))
             })
     }
 }

@@ -430,6 +430,7 @@ mod tests {
             turn_id: turn,
             author: whale.clone(),
             content: "Run checks".into(),
+            images: vec![],
             timestamp: now,
         };
         let ev2 = ThreadEvent::AssistantMessage {

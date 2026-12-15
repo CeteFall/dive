@@ -7,10 +7,11 @@ pub use dive_llm::DeepSeekConfig;
 use dive_llm::{CompletionRequest, DeepSeekProvider, ModelProvider};
 use dive_net::{NetError, NetworkConfig, RemoteRpcHandler, WhaleNetwork};
 use dive_proto::{
-    Capability, InferenceMessage, IslandEndpoint, LocalIpcRequest, LocalIpcResponse, ModelRole,
-    OceanId, PresenceEvent, ProjectEntry, ProviderProfile, ProviderProtocol, ReasoningEffort,
-    RpcError, RpcRequest, RpcResponse, RuntimeSettingsSnapshot, SandboxMode, ThreadEvent, ThreadId,
-    ThreadSummary, TurnStreamChunk, WhaleActivity, WhaleId, WhaleProfile, find_provider_preset,
+    Capability, ImageAttachment, InferenceMessage, IslandEndpoint, LocalIpcRequest,
+    LocalIpcResponse, ModelRole, OceanId, PresenceEvent, ProjectEntry, ProviderProfile,
+    ProviderProtocol, ReasoningEffort, RpcError, RpcRequest, RpcResponse, RuntimeSettingsSnapshot,
+    SandboxMode, ThreadEvent, ThreadId, ThreadSummary, TurnStreamChunk, WhaleActivity, WhaleId,
+    WhaleProfile, find_provider_preset,
 };
 use dive_sandbox::{LocalProcessSandbox, SandboxPolicy};
 use dive_store::{EventStore, SqliteStore, StoreError};
@@ -1024,11 +1025,28 @@ impl WhaleDaemon {
         let mut first_user_prompt: Option<String> = None;
         for ev in &events {
             match ev {
-                ThreadEvent::UserMessage { content, .. } => {
+                ThreadEvent::UserMessage {
+                    content, images, ..
+                } => {
+                    let effective = if content.trim().is_empty() && !images.is_empty() {
+                        format!(
+                            "[attached {} image{}]",
+                            images.len(),
+                            if images.len() == 1 { "" } else { "s" }
+                        )
+                    } else if !images.is_empty() {
+                        format!(
+                            "{content} [{} image{}]",
+                            images.len(),
+                            if images.len() == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        content.clone()
+                    };
                     if first_user_prompt.is_none() {
-                        first_user_prompt = Some(content.clone());
+                        first_user_prompt = Some(effective.clone());
                     }
-                    let clipped: String = content.chars().take(320).collect();
+                    let clipped: String = effective.chars().take(320).collect();
                     snippets.push(format!("User: {clipped}"));
                 }
                 ThreadEvent::AssistantMessage { content, .. } => {
@@ -1066,6 +1084,7 @@ impl WhaleDaemon {
                 messages: vec![InferenceMessage {
                     role: ModelRole::User,
                     content: format!("Conversation:\n{prompt_body}\n\nTitle:"),
+                    images: vec![],
                     reasoning_content: None,
                     tool_call_id: None,
                     tool_calls: vec![],
@@ -1099,15 +1118,18 @@ impl WhaleDaemon {
         &self,
         thread_id: ThreadId,
         prompt: String,
+        images: Vec<ImageAttachment>,
     ) -> Result<String, String> {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        self.run_local_prompt_streaming(thread_id, prompt, tx).await
+        self.run_local_prompt_streaming(thread_id, prompt, images, tx)
+            .await
     }
 
     pub async fn run_local_prompt_streaming(
         &self,
         thread_id: ThreadId,
         prompt: String,
+        images: Vec<ImageAttachment>,
         tx: tokio::sync::mpsc::UnboundedSender<LocalIpcResponse>,
     ) -> Result<String, String> {
         let prior_user_msgs = self
@@ -1175,9 +1197,16 @@ impl WhaleDaemon {
         };
         let tx_chunks = tx.clone();
         let res = harness
-            .run_turn_streaming(thread_id, self.whale_id(), prompt, &policy, &move |chunk| {
-                let _ = tx_chunks.send(LocalIpcResponse::StreamChunk { thread_id, chunk });
-            })
+            .run_turn_streaming_with_images(
+                thread_id,
+                self.whale_id(),
+                prompt,
+                images,
+                &policy,
+                &move |chunk| {
+                    let _ = tx_chunks.send(LocalIpcResponse::StreamChunk { thread_id, chunk });
+                },
+            )
             .await
             .map_err(|e| e.to_string());
         self.set_local_activity(WhaleActivity::Idle, Some("Ready".into()));
@@ -1314,16 +1343,22 @@ impl WhaleDaemon {
                     }),
                 }
             }
-            LocalIpcRequest::SendPrompt { thread_id, prompt }
-            | LocalIpcRequest::SendPromptStream { thread_id, prompt } => {
-                match self.run_local_prompt(thread_id, prompt).await {
-                    Ok(answer) => LocalIpcResponse::TurnCompleted { thread_id, answer },
-                    Err(message) => LocalIpcResponse::Error(RpcError {
-                        code: "HARNESS_ERROR".into(),
-                        message,
-                    }),
-                }
+            LocalIpcRequest::SendPrompt {
+                thread_id,
+                prompt,
+                images,
             }
+            | LocalIpcRequest::SendPromptStream {
+                thread_id,
+                prompt,
+                images,
+            } => match self.run_local_prompt(thread_id, prompt, images).await {
+                Ok(answer) => LocalIpcResponse::TurnCompleted { thread_id, answer },
+                Err(message) => LocalIpcResponse::Error(RpcError {
+                    code: "HARNESS_ERROR".into(),
+                    message,
+                }),
+            },
             LocalIpcRequest::GrantPeer {
                 peer,
                 role,
@@ -1570,10 +1605,17 @@ impl WhaleDaemon {
                     message: e.to_string(),
                 }),
             },
-            RpcRequest::SubmitThreadPrompt { thread_id, prompt } => {
+            RpcRequest::SubmitThreadPrompt {
+                thread_id,
+                prompt,
+                images,
+            } => {
                 let policy = SandboxPolicy::strict(self.worktree_root.clone());
                 let harness = self.harness.read().expect("harness lock poisoned").clone();
-                match harness.run_turn(thread_id, peer, prompt, &policy).await {
+                match harness
+                    .run_turn_with_images(thread_id, peer, prompt, images, &policy)
+                    .await
+                {
                     Ok(_) => RpcResponse::Ack,
                     Err(e) => RpcResponse::Error(RpcError {
                         code: "HARNESS_ERROR".into(),

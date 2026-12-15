@@ -18,5 +18,5 @@ pub use runtime::{
     find_provider_preset,
 };
 pub use thread::{
-    ModelRole, ThreadEvent, ThreadId, ThreadSummary, ToolCall, ToolResult, TurnId,
+    ImageAttachment, ModelRole, ThreadEvent, ThreadId, ThreadSummary, ToolCall, ToolResult, TurnId,
 };

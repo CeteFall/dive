@@ -208,6 +208,7 @@ async fn island_relayed_zero_trust_inference_acl_and_local_ipc() {
                     messages: vec![InferenceMessage {
                         role: ModelRole::User,
                         content: "Ping lab GPU".into(),
+                        images: vec![],
                         reasoning_content: None,
                         tool_call_id: None,
                         tool_calls: vec![],
@@ -422,6 +423,7 @@ async fn live_deepseek_tool_loop_over_local_ipc() {
             thread_id: tid,
             prompt: "Use the list_dir tool on '.' and tell me in one short sentence whether Cargo.toml exists."
                 .into(),
+            images: vec![],
         },
         |frame| {
             if let LocalIpcResponse::StreamChunk { chunk, .. } = frame {

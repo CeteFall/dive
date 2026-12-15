@@ -57,6 +57,25 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
+/// An image attached to a user message (standard base64 payload + MIME media type).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    /// MIME type such as `image/png`, `image/jpeg`, `image/webp`, `image/gif`.
+    pub media_type: String,
+    /// Standard base64-encoded image bytes (without a `data:...;base64,` prefix).
+    pub data_base64: String,
+    /// Optional display filename (e.g. `screenshot.png`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
+impl ImageAttachment {
+    /// Format as an RFC 2397 `data:<media_type>;base64,<data>` URL for OpenAI-compatible vision APIs.
+    pub fn as_data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data_base64)
+    }
+}
+
 /// Structured append-only event stream for a Thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -66,6 +85,8 @@ pub enum ThreadEvent {
         turn_id: TurnId,
         author: WhaleId,
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
         timestamp: DateTime<Utc>,
     },
     ReasoningDelta {

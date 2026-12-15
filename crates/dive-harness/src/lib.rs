@@ -5,8 +5,8 @@ use chrono::Utc;
 use dive_llm::{CompletionRequest, LlmError, ModelProvider, StreamDelta, ToolSchema};
 pub use tools::{ListDirTool, ReadFileTool, RunCommandTool, WriteFileTool, register_default_tools};
 use dive_proto::{
-    InferenceMessage, ModelRole, ReasoningEffort, ThreadEvent, ThreadId, ToolCall, ToolResult,
-    TurnId, TurnStreamChunk, WhaleId,
+    ImageAttachment, InferenceMessage, ModelRole, ReasoningEffort, ThreadEvent, ThreadId, ToolCall,
+    ToolResult, TurnId, TurnStreamChunk, WhaleId,
 };
 use dive_sandbox::{SandboxPolicy, SandboxRunner};
 use dive_store::{EventStore, StoreError};
@@ -111,7 +111,19 @@ impl HarnessEngine {
         prompt: impl Into<String>,
         policy: &SandboxPolicy,
     ) -> Result<String, HarnessError> {
-        self.run_turn_streaming(thread_id, author, prompt, policy, &|_| {})
+        self.run_turn_streaming_with_images(thread_id, author, prompt, Vec::new(), policy, &|_| {})
+            .await
+    }
+
+    pub async fn run_turn_with_images(
+        &self,
+        thread_id: ThreadId,
+        author: WhaleId,
+        prompt: impl Into<String>,
+        images: Vec<ImageAttachment>,
+        policy: &SandboxPolicy,
+    ) -> Result<String, HarnessError> {
+        self.run_turn_streaming_with_images(thread_id, author, prompt, images, policy, &|_| {})
             .await
     }
 
@@ -120,6 +132,19 @@ impl HarnessEngine {
         thread_id: ThreadId,
         author: WhaleId,
         prompt: impl Into<String>,
+        policy: &SandboxPolicy,
+        on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
+    ) -> Result<String, HarnessError> {
+        self.run_turn_streaming_with_images(thread_id, author, prompt, Vec::new(), policy, on_chunk)
+            .await
+    }
+
+    pub async fn run_turn_streaming_with_images(
+        &self,
+        thread_id: ThreadId,
+        author: WhaleId,
+        prompt: impl Into<String>,
+        images: Vec<ImageAttachment>,
         policy: &SandboxPolicy,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
     ) -> Result<String, HarnessError> {
@@ -133,6 +158,7 @@ impl HarnessEngine {
                 turn_id,
                 author,
                 content: prompt_str,
+                images,
                 timestamp: Utc::now(),
             },
         )?;
@@ -271,6 +297,7 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
             out.push(InferenceMessage {
                 role: ModelRole::Assistant,
                 content: String::new(),
+                images: vec![],
                 reasoning_content: rc,
                 tool_call_id: None,
                 tool_calls: std::mem::take(pending),
@@ -311,12 +338,15 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
                 out.push(InferenceMessage {
                     role: ModelRole::Tool,
                     content: result.output.clone(),
+                    images: vec![],
                     reasoning_content: None,
                     tool_call_id: Some(result.tool_call_id.clone()),
                     tool_calls: vec![],
                 });
             }
-            ThreadEvent::UserMessage { content, .. } => {
+            ThreadEvent::UserMessage {
+                content, images, ..
+            } => {
                 flush_calls(
                     &mut out,
                     &mut pending_calls,
@@ -326,6 +356,7 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
                 out.push(InferenceMessage {
                     role: ModelRole::User,
                     content: content.clone(),
+                    images: images.clone(),
                     reasoning_content: None,
                     tool_call_id: None,
                     tool_calls: vec![],
@@ -341,6 +372,7 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
                 out.push(InferenceMessage {
                     role: ModelRole::Assistant,
                     content: content.clone(),
+                    images: vec![],
                     reasoning_content: None,
                     tool_call_id: None,
                     tool_calls: vec![],
@@ -499,5 +531,75 @@ mod tests {
         assert!(escaped.is_err());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn harness_persists_and_forwards_user_images_to_provider() {
+        struct VisionCheckProvider {
+            saw_image: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl ModelProvider for VisionCheckProvider {
+            async fn complete(&self, req: &CompletionRequest) -> Result<InferenceResponse, LlmError> {
+                if let Some(first) = req.messages.first() {
+                    if first.images.len() == 1
+                        && first.images[0].media_type == "image/png"
+                        && first.images[0].data_base64 == "iVBORw0KGgo="
+                    {
+                        self.saw_image.store(true, Ordering::SeqCst);
+                    }
+                }
+                Ok(InferenceResponse {
+                    model: "vision-test".into(),
+                    content: "I see your PNG screenshot.".into(),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    prompt_cache_hit_tokens: None,
+                })
+            }
+        }
+
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let provider = Arc::new(VisionCheckProvider {
+            saw_image: std::sync::atomic::AtomicBool::new(false),
+        });
+        let engine = HarnessEngine::new(
+            provider.clone(),
+            Arc::new(LocalProcessSandbox),
+            store.clone(),
+            ToolRegistry::new(),
+            "You are Dive.",
+            "vision-test",
+        );
+
+        let tid = ThreadId::new();
+        let policy = SandboxPolicy::strict(PathBuf::from("/tmp"));
+        let answer = engine
+            .run_turn_with_images(
+                tid,
+                WhaleId("22".repeat(32)),
+                "What is in this image?",
+                vec![ImageAttachment {
+                    media_type: "image/png".into(),
+                    data_base64: "iVBORw0KGgo=".into(),
+                    filename: Some("ui.png".into()),
+                }],
+                &policy,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(answer, "I see your PNG screenshot.");
+        assert!(provider.saw_image.load(Ordering::SeqCst));
+
+        let events = store.load_events(tid).unwrap();
+        match &events[0] {
+            ThreadEvent::UserMessage { images, .. } => {
+                assert_eq!(images.len(), 1);
+                assert_eq!(images[0].filename.as_deref(), Some("ui.png"));
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
     }
 }

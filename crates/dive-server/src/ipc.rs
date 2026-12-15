@@ -60,12 +60,16 @@ async fn handle_ipc_conn(
             continue;
         }
         match serde_json::from_str::<LocalIpcRequest>(&line) {
-            Ok(LocalIpcRequest::SendPromptStream { thread_id, prompt }) => {
+            Ok(LocalIpcRequest::SendPromptStream {
+                thread_id,
+                prompt,
+                images,
+            }) => {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let daemon_clone = daemon.clone();
                 let runner = tokio::spawn(async move {
                     let final_frame = match daemon_clone
-                        .run_local_prompt_streaming(thread_id, prompt, tx.clone())
+                        .run_local_prompt_streaming(thread_id, prompt, images, tx.clone())
                         .await
                     {
                         Ok(answer) => LocalIpcResponse::TurnCompleted { thread_id, answer },

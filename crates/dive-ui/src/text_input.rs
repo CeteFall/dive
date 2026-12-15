@@ -1,11 +1,13 @@
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, Image, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla, point, prelude::*, px,
+    relative, rgb, rgba, size,
 };
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
@@ -90,6 +92,24 @@ pub struct InputSubmitEvent {
 }
 
 #[derive(Debug, Clone)]
+pub struct InputPasteImageEvent {
+    pub images: Vec<Image>,
+    pub paths: Vec<PathBuf>,
+}
+
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+            )
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone)]
 struct EditSnapshot {
     content: SharedString,
     selected_range: Range<usize>,
@@ -100,6 +120,7 @@ pub struct TextInput {
     content: SharedString,
     placeholder: SharedString,
     borderless: bool,
+    allow_empty_submit: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -111,6 +132,7 @@ pub struct TextInput {
 }
 
 impl EventEmitter<InputSubmitEvent> for TextInput {}
+impl EventEmitter<InputPasteImageEvent> for TextInput {}
 
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
@@ -119,6 +141,7 @@ impl TextInput {
             content: "".into(),
             placeholder: placeholder.into(),
             borderless: false,
+            allow_empty_submit: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -132,6 +155,11 @@ impl TextInput {
 
     pub fn borderless(mut self) -> Self {
         self.borderless = true;
+        self
+    }
+
+    pub fn allow_empty_submit(mut self) -> Self {
+        self.allow_empty_submit = true;
         self
     }
 
@@ -229,7 +257,7 @@ impl TextInput {
 
     fn submit(&mut self, _: &Submit, _window: &mut Window, cx: &mut Context<Self>) {
         let text = self.content.trim().to_string();
-        if !text.is_empty() {
+        if !text.is_empty() || self.allow_empty_submit {
             cx.emit(InputSubmitEvent { text });
         }
     }
@@ -427,8 +455,32 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+        if let Some(item) = cx.read_from_clipboard() {
+            let mut images = Vec::new();
+            let mut image_paths = Vec::new();
+            for entry in item.entries() {
+                match entry {
+                    ClipboardEntry::Image(img) => images.push(img.clone()),
+                    ClipboardEntry::ExternalPaths(ext) => {
+                        for p in &ext.0 {
+                            if is_image_path(p) {
+                                image_paths.push(p.clone());
+                            }
+                        }
+                    }
+                    ClipboardEntry::String(_) => {}
+                }
+            }
+            if !images.is_empty() || !image_paths.is_empty() {
+                cx.emit(InputPasteImageEvent {
+                    images,
+                    paths: image_paths,
+                });
+                return;
+            }
+            if let Some(text) = item.text() {
+                self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+            }
         }
     }
 
