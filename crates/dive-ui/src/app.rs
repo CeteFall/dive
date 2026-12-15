@@ -194,6 +194,25 @@ fn format_message_timestamp(ts: DateTime<Utc>) -> String {
     }
 }
 
+fn format_relative_active_time(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - updated_at).num_seconds();
+    if secs < 60 {
+        "now".into()
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else if secs < 86_400 * 7 {
+        format!("{}d", secs / 86_400)
+    } else if secs < 86_400 * 30 {
+        format!("{}w", secs / (86_400 * 7))
+    } else if secs < 86_400 * 365 {
+        format!("{}mo", secs / (86_400 * 30))
+    } else {
+        format!("{}y", secs / (86_400 * 365))
+    }
+}
+
 fn thread_matches_search_query(
     thread: &ThreadSummary,
     projects: &[ProjectEntry],
@@ -712,6 +731,7 @@ pub struct DiveApp {
     next_image_id: u64,
 
     // Message hover actions (Copy + Timestamp) & right-edge turn minimap
+    hovered_thread: Option<ThreadId>,
     hovered_message: Option<usize>,
     copied_message: Option<(usize, Instant)>,
     hovered_nav_turn: Option<usize>,
@@ -965,6 +985,7 @@ impl DiveApp {
             image_preview_cache: HashMap::new(),
             lightbox_image: None,
             next_image_id: 1,
+            hovered_thread: None,
             hovered_message: None,
             copied_message: None,
             hovered_nav_turn: None,
@@ -3403,10 +3424,13 @@ impl DiveApp {
         let menu_open_here = self
             .thread_menu
             .is_some_and(|(id, anchor)| id == t.id && anchor == MenuAnchor::Sidebar);
+        let is_hovered = self.hovered_thread == Some(t.id);
+        let show_more_btn = is_hovered || menu_open_here;
         let is_generating = self.generating_title == Some(t.id);
         let tid = t.id;
         let (title_display, show_caret, is_typing) = self.rendered_title(tid, &t.title);
         let pulse = 0.45 + 0.55 * (self.anim_epoch.elapsed().as_secs_f32() * 5.0).sin().abs();
+        let active_ago = format_relative_active_time(t.updated_at, Utc::now());
         let proj_tag = if show_project_tag {
             self.project_label_for_worktree(t.worktree.as_deref())
         } else {
@@ -3427,6 +3451,17 @@ impl DiveApp {
                 rgba(0x00000000)
             })
             .hover(|s| s.bg(rgb(0x161922)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    if this.hovered_thread != Some(tid) {
+                        this.hovered_thread = Some(tid);
+                        cx.notify();
+                    }
+                } else if this.hovered_thread == Some(tid) {
+                    this.hovered_thread = None;
+                    cx.notify();
+                }
+            }))
             .flex()
             .flex_row()
             .items_center()
@@ -3503,7 +3538,7 @@ impl DiveApp {
                         .bg(rgb(0x38bdf8)),
                 )
             })
-            .child(
+            .child(if show_more_btn {
                 div()
                     .id(SharedString::from(format!("thread-more-{}", tid.0)))
                     .flex_shrink_0()
@@ -3532,10 +3567,27 @@ impl DiveApp {
                         if menu_open_here || is_active {
                             0xd1d5db
                         } else {
-                            0x6b7280
+                            0x8b92a5
                         },
-                    )),
-            )
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .min_w(px(22.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .text_size(px(11.0))
+                    .text_color(if is_active {
+                        rgb(0x8b92a5)
+                    } else {
+                        rgb(0x6b7280)
+                    })
+                    .child(active_ago)
+                    .into_any_element()
+            })
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -10820,5 +10872,39 @@ mod tests {
             &projects,
             "unrelated-xyz"
         ));
+    }
+
+    #[test]
+    fn formats_compact_relative_active_time() {
+        let now = Utc::now();
+        assert_eq!(format_relative_active_time(now, now), "now");
+        assert_eq!(
+            format_relative_active_time(now + chrono::Duration::seconds(30), now),
+            "now"
+        );
+        assert_eq!(
+            format_relative_active_time(now - chrono::Duration::minutes(7), now),
+            "7m"
+        );
+        assert_eq!(
+            format_relative_active_time(now - chrono::Duration::hours(1), now),
+            "1h"
+        );
+        assert_eq!(
+            format_relative_active_time(now - chrono::Duration::days(3), now),
+            "3d"
+        );
+        assert_eq!(
+            format_relative_active_time(now - chrono::Duration::days(15), now),
+            "2w"
+        );
+        assert_eq!(
+            format_relative_active_time(now - chrono::Duration::days(65), now),
+            "2mo"
+        );
+        assert_eq!(
+            format_relative_active_time(now - chrono::Duration::days(400), now),
+            "1y"
+        );
     }
 }
