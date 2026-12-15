@@ -1,10 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use dive_auth::{WhaleKeypair, verify_invite};
 use dive_island::{IslandConfig, IslandServer};
 use dive_proto::{
-    IslandEndpoint, LocalIpcRequest, LocalIpcResponse, OceanId, OceanInvite, RolePreset,
-    RpcRequest, WhaleId,
+    IslandEndpoint, LocalIpcRequest, LocalIpcResponse, OceanId, OceanInvite, ProviderProtocol,
+    RolePreset, RpcRequest, WhaleId, builtin_provider_presets, find_provider_preset,
 };
 use dive_server::ipc::{call_local_ipc, spawn_ipc_server};
 use dive_server::{DeepSeekConfig, WhaleDaemon, WhaleServerConfig, open_default_store};
@@ -43,6 +43,21 @@ impl From<CliRole> for RolePreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliProtocol {
+    Openai,
+    Anthropic,
+}
+
+impl From<CliProtocol> for ProviderProtocol {
+    fn from(p: CliProtocol) -> Self {
+        match p {
+            CliProtocol::Openai => ProviderProtocol::OpenAiCompatible,
+            CliProtocol::Anthropic => ProviderProtocol::Anthropic,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Start a local Whale daemon with persistent identity, SQLite store, IPC, and Ocean mesh.
@@ -77,6 +92,11 @@ enum Commands {
     Threads {
         #[command(subcommand)]
         action: ThreadCommands,
+    },
+    /// Manage model providers (built-in common presets and custom endpoints).
+    Providers {
+        #[command(subcommand)]
+        action: ProviderCommands,
     },
     /// Ping a remote Whale over the Ocean mesh (via local daemon IPC).
     Ping {
@@ -124,6 +144,61 @@ enum ThreadCommands {
         #[arg(long)]
         shared: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProviderCommands {
+    /// Show all built-in common provider presets (DeepSeek, OpenAI, Anthropic, Gemini, etc.).
+    Presets,
+    /// List configured providers on the running local Whale daemon.
+    List,
+    /// Add a built-in common provider preset (e.g. `openai`, `anthropic`, `gemini`, `openrouter`, `ollama`).
+    AddPreset {
+        /// Preset ID from `dive providers presets`.
+        preset: String,
+        /// Optional custom display name override.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional Base URL override (e.g. proxy or self-hosted mirror).
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Optional API key (if omitted, falls back to the preset's environment variable).
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Optional model list override (repeatable or comma-separated).
+        #[arg(long = "model", value_delimiter = ',')]
+        models: Vec<String>,
+        /// Do not switch the active provider to this newly added provider.
+        #[arg(long, default_value_t = false)]
+        no_activate: bool,
+    },
+    /// Add a custom OpenAI-compatible or Anthropic Messages provider.
+    AddCustom {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        base_url: String,
+        #[arg(long, value_enum, default_value = "openai")]
+        protocol: CliProtocol,
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Model IDs (repeatable or comma-separated).
+        #[arg(long = "model", value_delimiter = ',')]
+        models: Vec<String>,
+        /// Do not switch the active provider to this newly added provider.
+        #[arg(long, default_value_t = false)]
+        no_activate: bool,
+    },
+    /// Switch active provider (and optionally model).
+    Use {
+        provider_id: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Query a configured provider's `/models` endpoint to discover available models.
+    Fetch { provider_id: String },
+    /// Remove a configured provider.
+    Remove { provider_id: String },
 }
 
 fn parse_islands(raw: &[String]) -> Result<Vec<IslandEndpoint>> {
@@ -279,6 +354,175 @@ async fn main() -> Result<()> {
                         worktree: None,
                         shared_in_ocean: shared,
                     },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
+        Commands::Providers { action } => match action {
+            ProviderCommands::Presets => {
+                for preset in builtin_provider_presets() {
+                    let env_hint = preset
+                        .env_var
+                        .as_deref()
+                        .unwrap_or("none (local/optional)");
+                    println!(
+                        "{:<12}  {:<20}  [{:<13}]  {}",
+                        preset.id,
+                        preset.name,
+                        preset.protocol.short_label(),
+                        preset.base_url
+                    );
+                    println!(
+                        "              {} | env: {} | models: {}",
+                        preset.description,
+                        env_hint,
+                        preset.default_models.join(", ")
+                    );
+                }
+            }
+            ProviderCommands::List => {
+                let resp = call_local_ipc(&sock, &LocalIpcRequest::GetRuntimeSettings)
+                    .await
+                    .with_context(|| {
+                        format!("failed to contact local daemon at {}", sock.display())
+                    })?;
+                match resp {
+                    LocalIpcResponse::RuntimeSettings(snap) => {
+                        for p in &snap.providers {
+                            let active = if p.id == snap.active_provider_id {
+                                "*"
+                            } else {
+                                " "
+                            };
+                            let key_state = if p.has_api_key { "key saved" } else { "no key" };
+                            let kind = if p.preset_id.is_some() {
+                                "preset"
+                            } else {
+                                "custom"
+                            };
+                            println!(
+                                "{active} {:<16} {} [{} · {} · {}]",
+                                p.id,
+                                p.name,
+                                p.protocol.short_label(),
+                                kind,
+                                key_state
+                            );
+                            println!("    url:    {}", p.base_url);
+                            println!("    models: {}", p.models.join(", "));
+                        }
+                        println!(
+                            "\nActive: {} / {} (effort: {}, sandbox: {})",
+                            snap.active_provider_id,
+                            snap.active_model,
+                            snap.reasoning_effort.label(),
+                            snap.sandbox_mode.label()
+                        );
+                    }
+                    other => println!("{}", serde_json::to_string_pretty(&other)?),
+                }
+            }
+            ProviderCommands::AddPreset {
+                preset,
+                name,
+                base_url,
+                api_key,
+                models,
+                no_activate,
+            } => {
+                let Some(meta) = find_provider_preset(&preset) else {
+                    let valid: Vec<String> = builtin_provider_presets()
+                        .into_iter()
+                        .map(|p| p.id)
+                        .collect();
+                    bail!(
+                        "unknown provider preset `{preset}`. Available presets: {}",
+                        valid.join(", ")
+                    );
+                };
+                let resolved_models = if models.is_empty() {
+                    meta.default_models
+                } else {
+                    models
+                };
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::UpsertProvider {
+                        id: String::new(),
+                        name: name.unwrap_or(meta.name),
+                        protocol: meta.protocol,
+                        base_url: base_url.unwrap_or(meta.base_url),
+                        api_key,
+                        models: resolved_models,
+                        preset_id: Some(meta.id),
+                        make_active: !no_activate,
+                    },
+                )
+                .await
+                .with_context(|| format!("failed to contact local daemon at {}", sock.display()))?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            ProviderCommands::AddCustom {
+                name,
+                base_url,
+                protocol,
+                api_key,
+                models,
+                no_activate,
+            } => {
+                if models.is_empty() {
+                    bail!("at least one --model is required for a custom provider");
+                }
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::UpsertProvider {
+                        id: String::new(),
+                        name,
+                        protocol: protocol.into(),
+                        base_url,
+                        api_key,
+                        models,
+                        preset_id: None,
+                        make_active: !no_activate,
+                    },
+                )
+                .await
+                .with_context(|| format!("failed to contact local daemon at {}", sock.display()))?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            ProviderCommands::Use { provider_id, model } => {
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::SelectProvider { provider_id, model },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            ProviderCommands::Fetch { provider_id } => {
+                let settings = call_local_ipc(&sock, &LocalIpcRequest::GetRuntimeSettings).await?;
+                let LocalIpcResponse::RuntimeSettings(snap) = settings else {
+                    bail!("unexpected response fetching runtime settings: {settings:?}");
+                };
+                let Some(provider) = snap.providers.into_iter().find(|p| p.id == provider_id) else {
+                    bail!("provider `{provider_id}` not found");
+                };
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::FetchProviderModels {
+                        provider_id: Some(provider.id),
+                        protocol: provider.protocol,
+                        base_url: provider.base_url,
+                        api_key: None,
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            ProviderCommands::Remove { provider_id } => {
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::DeleteProvider { id: provider_id },
                 )
                 .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);

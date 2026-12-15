@@ -13,7 +13,9 @@ pub use rpc::{
     LocalIpcRequest, LocalIpcResponse, RpcError, RpcRequest, RpcResponse, TurnStreamChunk,
 };
 pub use runtime::{
-    ProjectEntry, ProviderProfile, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode,
+    ProjectEntry, ProviderCategory, ProviderPreset, ProviderProfile, ProviderProtocol,
+    ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, builtin_provider_presets,
+    find_provider_preset,
 };
 pub use thread::{
     ModelRole, ThreadEvent, ThreadId, ThreadSummary, ToolCall, ToolResult, TurnId,

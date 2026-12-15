@@ -4,10 +4,11 @@ use crate::ipc_client::IpcClient;
 use crate::text_input::{InputSubmitEvent, TextInput};
 use dive_proto::{
     ApprovalDecision, ApprovalRequest, Capability, CapabilityGrant, IslandEndpoint,
-    LocalIpcRequest, LocalIpcResponse, PresenceEvent, ProjectEntry, ProviderProfile,
-    ReasoningEffort, RolePreset, RuntimeSettingsSnapshot, SandboxMode, ThreadEvent, ThreadId,
-    ThreadSummary, ToolCall, ToolResult, TurnId, TurnStreamChunk, WhaleActivity, WhaleId,
-    WhaleProfile,
+    LocalIpcRequest, LocalIpcResponse, PresenceEvent, ProjectEntry, ProviderCategory,
+    ProviderPreset, ProviderProfile, ProviderProtocol, ReasoningEffort, RolePreset,
+    RuntimeSettingsSnapshot, SandboxMode, ThreadEvent, ThreadId, ThreadSummary, ToolCall,
+    ToolResult, TurnId, TurnStreamChunk, WhaleActivity, WhaleId, WhaleProfile,
+    builtin_provider_presets, find_provider_preset,
 };
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
@@ -103,14 +104,59 @@ enum ComposerPopover {
     Sandbox,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderPresetFilter {
+    All,
+    Cloud,
+    Gateway,
+    Local,
+}
+
+impl ProviderPresetFilter {
+    fn label(self) -> &'static str {
+        match self {
+            ProviderPresetFilter::All => "All",
+            ProviderPresetFilter::Cloud => "Cloud",
+            ProviderPresetFilter::Gateway => "Gateways",
+            ProviderPresetFilter::Local => "Local",
+        }
+    }
+
+    fn matches(self, category: ProviderCategory) -> bool {
+        match self {
+            ProviderPresetFilter::All => true,
+            ProviderPresetFilter::Cloud => category == ProviderCategory::Cloud,
+            ProviderPresetFilter::Gateway => category == ProviderCategory::Gateway,
+            ProviderPresetFilter::Local => category == ProviderCategory::Local,
+        }
+    }
+
+    const ALL: [ProviderPresetFilter; 4] = [
+        ProviderPresetFilter::All,
+        ProviderPresetFilter::Cloud,
+        ProviderPresetFilter::Gateway,
+        ProviderPresetFilter::Local,
+    ];
+}
+
+fn provider_is_local_no_key(p: &ProviderProfile) -> bool {
+    p.preset_id
+        .as_deref()
+        .and_then(find_provider_preset)
+        .map(|preset| !preset.requires_api_key)
+        .unwrap_or(false)
+}
+
 fn default_runtime_settings() -> RuntimeSettingsSnapshot {
     RuntimeSettingsSnapshot {
         providers: vec![ProviderProfile {
             id: "deepseek".into(),
             name: "DeepSeek".into(),
+            protocol: ProviderProtocol::OpenAiCompatible,
             base_url: "https://api.deepseek.com/v1".into(),
             has_api_key: false,
             models: vec!["deepseek-reasoner".into(), "deepseek-chat".into()],
+            preset_id: Some("deepseek".into()),
         }],
         active_provider_id: "deepseek".into(),
         active_model: "deepseek-reasoner".into(),
@@ -344,6 +390,11 @@ pub struct DiveApp {
     approvals: Vec<(ApprovalRequest, ApprovalDecision)>,
     runtime_settings: RuntimeSettingsSnapshot,
     editing_provider_id: Option<String>,
+    editing_provider_protocol: ProviderProtocol,
+    editing_provider_preset_id: Option<String>,
+    provider_preset_filter: ProviderPresetFilter,
+    fetching_provider_models: bool,
+    discovered_models: Vec<String>,
 
     // Real-time streaming & 60fps micro-interaction state
     streaming: Option<ActiveStreamState>,
@@ -456,6 +507,11 @@ impl DiveApp {
             approvals: vec![],
             runtime_settings: default_runtime_settings(),
             editing_provider_id: None,
+            editing_provider_protocol: ProviderProtocol::OpenAiCompatible,
+            editing_provider_preset_id: None,
+            provider_preset_filter: ProviderPresetFilter::All,
+            fetching_provider_models: false,
+            discovered_models: Vec::new(),
             streaming: None,
             title_anims: HashMap::new(),
             modal_opened_at: None,
@@ -545,6 +601,7 @@ impl DiveApp {
             || self.generating_title.is_some()
             || self.sidebar_anim.is_some()
             || self.loading_thread.is_some()
+            || self.fetching_provider_models
             || !self.initial_sync_done
         {
             return true;
@@ -1231,22 +1288,27 @@ impl DiveApp {
 
     fn load_provider_into_form_silent(&mut self, p: &ProviderProfile, cx: &mut Context<Self>) {
         self.editing_provider_id = Some(p.id.clone());
+        self.editing_provider_protocol = p.protocol;
+        self.editing_provider_preset_id = p.preset_id.clone();
+        self.discovered_models.clear();
         self.provider_name_input
             .update(cx, |i, cx| i.set_text_silent(p.name.clone(), cx));
         self.base_url_input
             .update(cx, |i, cx| i.set_text_silent(p.base_url.clone(), cx));
         self.model_input
             .update(cx, |i, cx| i.set_text_silent(p.models.join(", "), cx));
+        let key_placeholder = if p.has_api_key {
+            "Key saved locally (leave blank to keep current key)".to_string()
+        } else {
+            p.preset_id
+                .as_deref()
+                .and_then(find_provider_preset)
+                .map(|pr| pr.api_key_placeholder)
+                .unwrap_or_else(|| "sk-... (optional for local endpoints)".into())
+        };
         self.api_key_input.update(cx, |i, cx| {
             i.set_text_silent(String::new(), cx);
-            i.set_placeholder(
-                if p.has_api_key {
-                    "Key saved locally (leave blank to keep current key)"
-                } else {
-                    "sk-... (optional for local endpoints)"
-                },
-                cx,
-            );
+            i.set_placeholder(key_placeholder, cx);
         });
     }
 
@@ -1257,39 +1319,214 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         self.editing_provider_id = Some(p.id.clone());
+        self.editing_provider_protocol = p.protocol;
+        self.editing_provider_preset_id = p.preset_id.clone();
+        self.discovered_models.clear();
         self.provider_name_input
             .update(cx, |i, cx| i.set_text(p.name.clone(), window, cx));
         self.base_url_input
             .update(cx, |i, cx| i.set_text(p.base_url.clone(), window, cx));
         self.model_input
             .update(cx, |i, cx| i.set_text(p.models.join(", "), window, cx));
+        let key_placeholder = if p.has_api_key {
+            "Key saved locally (leave blank to keep current key)".to_string()
+        } else {
+            p.preset_id
+                .as_deref()
+                .and_then(find_provider_preset)
+                .map(|pr| pr.api_key_placeholder)
+                .unwrap_or_else(|| "sk-... (optional for local endpoints)".into())
+        };
         self.api_key_input.update(cx, |i, cx| {
             i.clear(window, cx);
-            i.set_placeholder(
-                if p.has_api_key {
-                    "Key saved locally (leave blank to keep current key)"
-                } else {
-                    "sk-... (optional for local endpoints)"
-                },
-                cx,
-            );
+            i.set_placeholder(key_placeholder, cx);
         });
         cx.notify();
     }
 
-    fn start_new_provider_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_provider_preset(
+        &mut self,
+        preset: &ProviderPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self
+            .runtime_settings
+            .providers
+            .iter()
+            .find(|p| p.preset_id.as_deref() == Some(preset.id.as_str()) || p.id == preset.id)
+            .cloned()
+        {
+            self.load_provider_into_form(&existing, window, cx);
+            window.focus(&self.api_key_input.focus_handle(cx), cx);
+            return;
+        }
+
         self.editing_provider_id = None;
+        self.editing_provider_protocol = preset.protocol;
+        self.editing_provider_preset_id = Some(preset.id.clone());
+        self.discovered_models.clear();
         self.provider_name_input
-            .update(cx, |i, cx| i.clear(window, cx));
+            .update(cx, |i, cx| i.set_text(preset.name.clone(), window, cx));
         self.base_url_input
-            .update(cx, |i, cx| i.set_text("https://", window, cx));
-        self.model_input
-            .update(cx, |i, cx| i.set_text("deepseek-reasoner, deepseek-chat", window, cx));
+            .update(cx, |i, cx| i.set_text(preset.base_url.clone(), window, cx));
+        self.model_input.update(cx, |i, cx| {
+            i.set_text(preset.default_models.join(", "), window, cx)
+        });
+        self.api_key_input.update(cx, |i, cx| {
+            i.clear(window, cx);
+            i.set_placeholder(preset.api_key_placeholder.clone(), cx);
+        });
+        if preset.requires_api_key {
+            window.focus(&self.api_key_input.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.base_url_input.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn start_custom_provider_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_provider_id = None;
+        self.editing_provider_protocol = ProviderProtocol::OpenAiCompatible;
+        self.editing_provider_preset_id = None;
+        self.discovered_models.clear();
+        self.provider_name_input.update(cx, |i, cx| {
+            i.clear(window, cx);
+            i.set_placeholder("e.g. Company Gateway, Local SGLang, My Proxy", cx);
+        });
+        self.base_url_input.update(cx, |i, cx| {
+            i.clear(window, cx);
+            i.set_placeholder("https://api.example.com/v1", cx);
+        });
+        self.model_input.update(cx, |i, cx| {
+            i.clear(window, cx);
+            i.set_placeholder("model-1, model-2 (or click Fetch Models)", cx);
+        });
         self.api_key_input.update(cx, |i, cx| {
             i.clear(window, cx);
             i.set_placeholder("sk-... (optional for local endpoints)", cx);
         });
         window.focus(&self.provider_name_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn set_editing_provider_protocol(
+        &mut self,
+        protocol: ProviderProtocol,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_provider_protocol = protocol;
+        let url_placeholder = match protocol {
+            ProviderProtocol::OpenAiCompatible => "https://api.example.com/v1",
+            ProviderProtocol::Anthropic => "https://api.anthropic.com/v1",
+        };
+        self.base_url_input
+            .update(cx, |i, cx| i.set_placeholder(url_placeholder, cx));
+        cx.notify();
+    }
+
+    fn fetch_provider_models_for_form(&mut self, cx: &mut Context<Self>) {
+        if self.fetching_provider_models {
+            return;
+        }
+        let base_url = self.base_url_input.read(cx).text().trim().to_string();
+        if base_url.is_empty() {
+            self.show_toast("Enter a Base URL before fetching models.", true, cx);
+            return;
+        }
+        let api_key_raw = self.api_key_input.read(cx).text().trim().to_string();
+        let api_key = if api_key_raw.is_empty() {
+            None
+        } else {
+            Some(api_key_raw)
+        };
+        let provider_id = self.editing_provider_id.clone();
+        let protocol = self.editing_provider_protocol;
+        let ipc = self.ipc.clone();
+
+        self.fetching_provider_models = true;
+        self.ensure_anim_loop(cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    ipc.call(&LocalIpcRequest::FetchProviderModels {
+                        provider_id,
+                        protocol,
+                        base_url,
+                        api_key,
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.fetching_provider_models = false;
+                match res {
+                    Ok(LocalIpcResponse::ProviderModels(models)) => {
+                        let count = models.len();
+                        if models.is_empty() {
+                            app.show_toast(
+                                "Connected, but endpoint returned no models.",
+                                false,
+                                cx,
+                            );
+                        } else {
+                            let existing = app.model_input.read(cx).text().trim().to_string();
+                            if existing.is_empty() || existing == "local-model" {
+                                let initial: Vec<String> =
+                                    models.iter().take(6).cloned().collect();
+                                app.model_input.update(cx, |i, cx| {
+                                    i.set_text_silent(initial.join(", "), cx);
+                                });
+                            }
+                            app.discovered_models = models;
+                            app.show_toast(
+                                format!(
+                                    "Discovered {count} model{}. Click chips below to add or remove.",
+                                    if count == 1 { "" } else { "s" }
+                                ),
+                                false,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(LocalIpcResponse::Error(e)) => {
+                        app.show_toast(format!("Model discovery failed: {}", e.message), true, cx);
+                    }
+                    Err(e) => {
+                        app.show_toast(format!("Model discovery failed: {e}"), true, cx);
+                    }
+                    _ => {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_discovered_model_in_form(
+        &mut self,
+        model: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut current: Vec<String> = self
+            .model_input
+            .read(cx)
+            .text()
+            .split([',', '\n'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(pos) = current.iter().position(|m| m == &model) {
+            current.remove(pos);
+        } else {
+            current.push(model);
+        }
+        self.model_input
+            .update(cx, |i, cx| i.set_text(current.join(", "), window, cx));
         cx.notify();
     }
 
@@ -1435,6 +1672,8 @@ impl DiveApp {
         }
 
         let id = self.editing_provider_id.clone().unwrap_or_default();
+        let protocol = self.editing_provider_protocol;
+        let preset_id = self.editing_provider_preset_id.clone();
         let api_key = if api_key_raw.is_empty() {
             None
         } else {
@@ -1451,22 +1690,28 @@ impl DiveApp {
                     ipc.call(&LocalIpcRequest::UpsertProvider {
                         id,
                         name,
+                        protocol,
                         base_url,
                         api_key,
                         models,
+                        preset_id,
                         make_active: true,
                     })
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                let ok = matches!(res, Ok(LocalIpcResponse::RuntimeSettings(_)));
                 app.apply_runtime_ipc_result(
                     res,
                     Some(format!("Saved provider \"{toast_name}\" and set active.")),
                     false,
                     cx,
                 );
-                if let Some(active) = app.active_provider().cloned() {
-                    app.load_provider_into_form_silent(&active, cx);
+                if ok {
+                    app.discovered_models.clear();
+                    if let Some(active) = app.active_provider().cloned() {
+                        app.load_provider_into_form_silent(&active, cx);
+                    }
                 }
             });
         })
@@ -4798,6 +5043,9 @@ impl DiveApp {
         let mut provider_cards = div().flex().flex_col().gap_2();
         for provider in &self.runtime_settings.providers {
             let is_active = provider.id == active_provider_id;
+            let is_editing = self.editing_provider_id.as_deref() == Some(provider.id.as_str());
+            let is_local = provider_is_local_no_key(provider);
+            let is_custom = provider.preset_id.is_none();
             let pid_use = provider.id.clone();
             let pid_del = provider.id.clone();
             let p_for_edit = provider.clone();
@@ -4847,6 +5095,21 @@ impl DiveApp {
                 );
             }
 
+            let key_label = if provider.has_api_key {
+                "Key saved"
+            } else if is_local {
+                "Local"
+            } else {
+                "No key"
+            };
+            let key_color = if provider.has_api_key {
+                0x34d399
+            } else if is_local {
+                0x38bdf8
+            } else {
+                0x6b7280
+            };
+
             provider_cards = provider_cards.child(
                 div()
                     .p_3()
@@ -4857,7 +5120,9 @@ impl DiveApp {
                         rgb(0x13151c)
                     })
                     .border_1()
-                    .border_color(if is_active {
+                    .border_color(if is_editing {
+                        rgb(0x3b82f6)
+                    } else if is_active {
                         rgb(0x2f3b54)
                     } else {
                         rgb(0x212430)
@@ -4877,9 +5142,10 @@ impl DiveApp {
                                     .flex()
                                     .flex_row()
                                     .items_center()
+                                    .flex_wrap()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .text_xs()
@@ -4899,19 +5165,38 @@ impl DiveApp {
                                                 .child("Active"),
                                         )
                                     })
+                                    .when(
+                                        provider.protocol == ProviderProtocol::Anthropic,
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgb(0x2a1f3d))
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(0xc4b5fd))
+                                                    .child("Anthropic API"),
+                                            )
+                                        },
+                                    )
+                                    .when(is_custom, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .bg(rgb(0x20232f))
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(0x9ca3af))
+                                                .child("Custom"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(10.0))
-                                            .text_color(if provider.has_api_key {
-                                                rgb(0x34d399)
-                                            } else {
-                                                rgb(0x6b7280)
-                                            })
-                                            .child(if provider.has_api_key {
-                                                "Key saved"
-                                            } else {
-                                                "No key"
-                                            }),
+                                            .text_color(rgb(key_color))
+                                            .child(key_label),
                                     ),
                             )
                             .child(
@@ -5013,10 +5298,347 @@ impl DiveApp {
             );
         }
 
-        let form_heading = match &self.editing_provider_id {
-            Some(id) => format!("Edit Provider ({id})"),
-            None => "Add Provider".to_string(),
+        // Common provider preset catalog (2-column grid + Custom Provider tile)
+        let current_filter = self.provider_preset_filter;
+        let filtered_presets: Vec<ProviderPreset> = builtin_provider_presets()
+            .into_iter()
+            .filter(|p| current_filter.matches(p.category))
+            .collect();
+
+        let is_adding_custom =
+            self.editing_provider_id.is_none() && self.editing_provider_preset_id.is_none();
+
+        enum CatalogTile {
+            Preset(ProviderPreset),
+            Custom,
+        }
+        let mut catalog_tiles: Vec<CatalogTile> = filtered_presets
+            .into_iter()
+            .map(CatalogTile::Preset)
+            .collect();
+        catalog_tiles.push(CatalogTile::Custom);
+
+        let mut preset_grid = div().flex().flex_col().gap_2();
+        for pair in catalog_tiles.chunks(2) {
+            let mut row = div().flex().flex_row().gap_2().w_full();
+            for tile in pair {
+                match tile {
+                    CatalogTile::Preset(preset) => {
+                        let already_added = self.runtime_settings.providers.iter().any(|p| {
+                            p.preset_id.as_deref() == Some(preset.id.as_str())
+                                || p.id == preset.id
+                        });
+                        let is_selected = self.editing_provider_id.is_none()
+                            && self.editing_provider_preset_id.as_deref()
+                                == Some(preset.id.as_str());
+                        let preset_click = preset.clone();
+                        row = row.child(
+                            div()
+                                .id(SharedString::from(format!("preset-tile-{}", preset.id)))
+                                .flex_1()
+                                .min_w_0()
+                                .px_3()
+                                .py_2p5()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .bg(if is_selected {
+                                    rgb(0x1b2336)
+                                } else {
+                                    rgb(0x13151d)
+                                })
+                                .border_1()
+                                .border_color(if is_selected {
+                                    rgb(0x3b82f6)
+                                } else if already_added {
+                                    rgb(0x252c3b)
+                                } else {
+                                    rgb(0x202330)
+                                })
+                                .hover(|s| s.bg(rgb(0x1a1e2c)))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.select_provider_preset(&preset_click, window, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0xf3f4f6))
+                                                        .child(preset.name.clone()),
+                                                )
+                                                .when(
+                                                    preset.protocol == ProviderProtocol::Anthropic,
+                                                    |el| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px_1()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(rgb(0x2a1f3d))
+                                                                .text_size(px(9.5))
+                                                                .text_color(rgb(0xc4b5fd))
+                                                                .child("Anthropic"),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .child(if already_added {
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_0p5()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(0x34d399))
+                                                .child(icon(Icon::Check, 11.0, 0x34d399))
+                                                .child("Added")
+                                                .into_any_element()
+                                        } else {
+                                            icon(Icon::Plus, 12.0, 0x6b7280).into_any_element()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(0x6b7280))
+                                        .child(preset.description.clone()),
+                                ),
+                        );
+                    }
+                    CatalogTile::Custom => {
+                        row = row.child(
+                            div()
+                                .id("preset-tile-custom")
+                                .flex_1()
+                                .min_w_0()
+                                .px_3()
+                                .py_2p5()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .bg(if is_adding_custom {
+                                    rgb(0x1b2336)
+                                } else {
+                                    rgb(0x141722)
+                                })
+                                .border_1()
+                                .border_color(if is_adding_custom {
+                                    rgb(0x3b82f6)
+                                } else {
+                                    rgb(0x2c3347)
+                                })
+                                .hover(|s| s.bg(rgb(0x1c2130)))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.start_custom_provider_form(window, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(icon(Icon::Plus, 12.5, 0x60a5fa))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0x93c5fd))
+                                                        .child("Custom Provider"),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(0x6b7280))
+                                        .child("Any OpenAI-compatible or Anthropic URL"),
+                                ),
+                        );
+                    }
+                }
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            preset_grid = preset_grid.child(row);
+        }
+
+        let filter_btn = |filter: ProviderPresetFilter, cx: &mut Context<Self>| {
+            let selected = current_filter == filter;
+            div()
+                .id(SharedString::from(format!("preset-filter-{}", filter.label())))
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if selected {
+                    rgb(0x252a38)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(if selected { rgb(0x252a38) } else { rgb(0x1a1d27) }))
+                .text_size(px(11.0))
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected {
+                    rgb(0xf3f4f6)
+                } else {
+                    rgb(0x9ca3af)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.provider_preset_filter = filter;
+                        cx.notify();
+                    }),
+                )
+                .child(filter.label())
         };
+
+        let current_protocol = self.editing_provider_protocol;
+        let protocol_btn = |proto: ProviderProtocol, cx: &mut Context<Self>| {
+            let selected = current_protocol == proto;
+            div()
+                .id(SharedString::from(format!("set-proto-{}", proto.short_label())))
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if selected {
+                    rgb(0x252a38)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(if selected { rgb(0x252a38) } else { rgb(0x1a1d27) }))
+                .text_xs()
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected {
+                    rgb(0xf3f4f6)
+                } else {
+                    rgb(0x9ca3af)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_editing_provider_protocol(proto, cx);
+                    }),
+                )
+                .child(proto.label())
+        };
+
+        let form_heading = match (&self.editing_provider_id, &self.editing_provider_preset_id) {
+            (Some(id), _) => format!("Edit Provider ({id})"),
+            (None, Some(pid)) => {
+                let pname = find_provider_preset(pid)
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| pid.clone());
+                format!("Add {pname}")
+            }
+            (None, None) => "Add Custom Provider".to_string(),
+        };
+
+        let current_form_models: HashSet<String> = self
+            .model_input
+            .read(cx)
+            .text()
+            .split([',', '\n'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let spin_angle = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
+        let fetching = self.fetching_provider_models;
+
+        let mut discovered_chips = div().flex().flex_row().flex_wrap().gap_1p5();
+        for m in self.discovered_models.iter().take(24) {
+            let in_input = current_form_models.contains(m);
+            let m_click = m.clone();
+            discovered_chips = discovered_chips.child(
+                div()
+                    .id(SharedString::from(format!("disc-model-{m}")))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if in_input {
+                        rgb(0x1e3a5f)
+                    } else {
+                        rgb(0x141721)
+                    })
+                    .border_1()
+                    .border_color(if in_input {
+                        rgb(0x3b82f6)
+                    } else {
+                        rgb(0x282c3c)
+                    })
+                    .hover(|s| s.bg(if in_input { rgb(0x1e3a5f) } else { rgb(0x202536) }))
+                    .text_size(px(10.5))
+                    .text_color(if in_input {
+                        rgb(0xbfdbfe)
+                    } else {
+                        rgb(0x9ca3af)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.toggle_discovered_model_in_form(m_click.clone(), window, cx);
+                        }),
+                    )
+                    .child(if in_input {
+                        format!("✓ {m}")
+                    } else {
+                        format!("+ {m}")
+                    }),
+            );
+        }
 
         div()
             .flex()
@@ -5168,12 +5790,15 @@ impl DiveApp {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xf3f4f6))
-                                    .child("Providers"),
+                                    .child(format!(
+                                        "Configured Providers ({})",
+                                        self.runtime_settings.providers.len()
+                                    )),
                             )
                             .child(
                                 div()
                                     .id("new-provider-btn")
-                                    .px_2()
+                                    .px_2p5()
                                     .py_1()
                                     .rounded_md()
                                     .bg(rgb(0x1b1e2a))
@@ -5190,16 +5815,56 @@ impl DiveApp {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
-                                            this.start_new_provider_form(window, cx);
+                                            this.start_custom_provider_form(window, cx);
                                         }),
                                     )
                                     .child(icon(Icon::Plus, 12.5, 0xd1d5db))
-                                    .child("Add"),
+                                    .child("Custom Provider"),
                             ),
                     )
                     .child(provider_cards),
             )
-            // Section 3: Add / Edit Provider Form
+            // Section 3: Add Provider (Common Presets + Custom)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf3f4f6))
+                                    .child("Add Provider"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .p_0p5()
+                                    .rounded_lg()
+                                    .bg(rgb(0x101218))
+                                    .border_1()
+                                    .border_color(rgb(0x222532))
+                                    .flex()
+                                    .flex_row()
+                                    .gap_0p5()
+                                    .children(
+                                        ProviderPresetFilter::ALL
+                                            .into_iter()
+                                            .map(|f| filter_btn(f, cx)),
+                                    ),
+                            ),
+                    )
+                    .child(preset_grid),
+            )
+            // Section 4: Configure / Add Provider Form
             .child(
                 div()
                     .p_4()
@@ -5246,6 +5911,50 @@ impl DiveApp {
                                     .child("Save & Activate"),
                             ),
                     )
+                    // API Protocol selector
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x9ca3af))
+                                            .child("API Protocol"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .p_0p5()
+                                            .rounded_lg()
+                                            .bg(rgb(0x101218))
+                                            .border_1()
+                                            .border_color(rgb(0x222532))
+                                            .flex()
+                                            .flex_row()
+                                            .gap_0p5()
+                                            .children(
+                                                ProviderProtocol::ALL
+                                                    .into_iter()
+                                                    .map(|proto| protocol_btn(proto, cx)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(0x6b7280))
+                                    .child(current_protocol.description()),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
@@ -5267,21 +5976,92 @@ impl DiveApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x9ca3af))
-                                    .child("Models (comma-separated)"),
-                            )
-                            .child(self.model_input.clone()),
+                            .child(div().text_xs().text_color(rgb(0x9ca3af)).child("API Key"))
+                            .child(self.api_key_input.clone()),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(0x9ca3af)).child("API Key"))
-                            .child(self.api_key_input.clone()),
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x9ca3af))
+                                            .child("Models (comma-separated)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fetch-provider-models-btn")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(rgb(0x1b1e2a))
+                                            .border_1()
+                                            .border_color(rgb(0x2a2f42))
+                                            .hover(|s| s.bg(rgb(0x232838)))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(11.0))
+                                            .text_color(if fetching {
+                                                rgb(0x93c5fd)
+                                            } else {
+                                                rgb(0xd1d5db)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.fetch_provider_models_for_form(cx);
+                                                }),
+                                            )
+                                            .child(if fetching {
+                                                icon_rotated(
+                                                    Icon::Loader,
+                                                    11.5,
+                                                    0x60a5fa,
+                                                    spin_angle,
+                                                )
+                                            } else {
+                                                icon(Icon::RefreshCw, 11.5, 0x9ca3af)
+                                            })
+                                            .child(if fetching {
+                                                "Fetching..."
+                                            } else {
+                                                "Fetch Models"
+                                            }),
+                                    ),
+                            )
+                            .child(self.model_input.clone())
+                            .when(!self.discovered_models.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .pt_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(0x6b7280))
+                                                .child(format!(
+                                                    "Discovered models (click to toggle, showing {} of {}):",
+                                                    self.discovered_models.len().min(24),
+                                                    self.discovered_models.len()
+                                                )),
+                                        )
+                                        .child(discovered_chips),
+                                )
+                            }),
                     ),
             )
     }
@@ -5945,6 +6725,7 @@ impl DiveApp {
                 let mut provider_list = div().flex().flex_col().gap_0p5();
                 for p in &self.runtime_settings.providers {
                     let selected = p.id == active_pid;
+                    let is_local = provider_is_local_no_key(p);
                     let pid = p.id.clone();
                     provider_list = provider_list.child(
                         div()
@@ -5985,6 +6766,8 @@ impl DiveApp {
                                             .rounded_full()
                                             .bg(if p.has_api_key {
                                                 rgb(0x34d399)
+                                            } else if is_local {
+                                                rgb(0x38bdf8)
                                             } else {
                                                 rgb(0x6b7280)
                                             }),
@@ -6000,7 +6783,19 @@ impl DiveApp {
                                             })
                                             .text_color(rgb(0xf3f4f6))
                                             .child(p.name.clone()),
-                                    ),
+                                    )
+                                    .when(p.protocol == ProviderProtocol::Anthropic, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(0x2a1f3d))
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(0xc4b5fd))
+                                                .child("Anthropic"),
+                                        )
+                                    }),
                             )
                             .when(selected, |el| el.child(icon(Icon::Check, 13.0, 0x60a5fa))),
                     );
@@ -6114,6 +6909,33 @@ impl DiveApp {
                             .child("MODEL"),
                     )
                     .child(model_list)
+                    .child(div().my_0p5().h(px(1.0)).w_full().bg(rgb(0x222532)))
+                    .child(
+                        div()
+                            .id("pop-add-provider")
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x232838)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(rgb(0x93c5fd))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.composer_popover = None;
+                                    this.set_settings_open(Some(SettingsTab::Models), cx);
+                                    this.start_custom_provider_form(window, cx);
+                                }),
+                            )
+                            .child(icon(Icon::Plus, 12.5, 0x60a5fa))
+                            .child("Add Provider..."),
+                    )
                     .into_any_element()
             }
 

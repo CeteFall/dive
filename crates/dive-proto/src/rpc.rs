@@ -1,7 +1,9 @@
 use crate::capability::{ApprovalDecision, ApprovalRequest, CapabilityGrant, RolePreset};
 use crate::identity::{IslandEndpoint, OceanId, WhaleId, WhaleProfile};
 use crate::presence::{PresenceEvent, WhaleActivity};
-use crate::runtime::{ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode};
+use crate::runtime::{
+    ProviderProtocol, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode,
+};
 use crate::thread::{ModelRole, ThreadEvent, ThreadId, ThreadSummary, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -170,13 +172,26 @@ pub enum LocalIpcRequest {
     UpsertProvider {
         id: String,
         name: String,
+        #[serde(default)]
+        protocol: ProviderProtocol,
         base_url: String,
         api_key: Option<String>,
         models: Vec<String>,
+        #[serde(default)]
+        preset_id: Option<String>,
         make_active: bool,
     },
     DeleteProvider {
         id: String,
+    },
+    FetchProviderModels {
+        #[serde(default)]
+        provider_id: Option<String>,
+        #[serde(default)]
+        protocol: ProviderProtocol,
+        base_url: String,
+        #[serde(default)]
+        api_key: Option<String>,
     },
     SelectProject {
         /// `None` switches to "No Project" mode.
@@ -242,6 +257,7 @@ pub enum LocalIpcResponse {
         has_api_key: bool,
     },
     RuntimeSettings(RuntimeSettingsSnapshot),
+    ProviderModels(Vec<String>),
     Approvals(Vec<(ApprovalRequest, ApprovalDecision)>),
     RemoteResponse(RpcResponse),
     Ok,

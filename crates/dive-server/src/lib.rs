@@ -8,9 +8,9 @@ use dive_llm::{CompletionRequest, DeepSeekProvider, ModelProvider};
 use dive_net::{NetError, NetworkConfig, RemoteRpcHandler, WhaleNetwork};
 use dive_proto::{
     Capability, InferenceMessage, IslandEndpoint, LocalIpcRequest, LocalIpcResponse, ModelRole,
-    OceanId, PresenceEvent, ProjectEntry, ProviderProfile, ReasoningEffort, RpcError, RpcRequest,
-    RpcResponse, RuntimeSettingsSnapshot, SandboxMode, ThreadEvent, ThreadId, ThreadSummary,
-    TurnStreamChunk, WhaleActivity, WhaleId, WhaleProfile,
+    OceanId, PresenceEvent, ProjectEntry, ProviderProfile, ProviderProtocol, ReasoningEffort,
+    RpcError, RpcRequest, RpcResponse, RuntimeSettingsSnapshot, SandboxMode, ThreadEvent, ThreadId,
+    ThreadSummary, TurnStreamChunk, WhaleActivity, WhaleId, WhaleProfile, find_provider_preset,
 };
 use dive_sandbox::{LocalProcessSandbox, SandboxPolicy};
 use dive_store::{EventStore, SqliteStore, StoreError};
@@ -42,9 +42,13 @@ impl PersistedLlmConfig {
 pub struct StoredProvider {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub protocol: ProviderProtocol,
     pub base_url: String,
     pub api_key: String,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
 }
 
 impl StoredProvider {
@@ -52,9 +56,11 @@ impl StoredProvider {
         ProviderProfile {
             id: self.id.clone(),
             name: self.name.clone(),
+            protocol: self.protocol,
             base_url: self.base_url.clone(),
             has_api_key: !self.api_key.trim().is_empty(),
             models: self.models.clone(),
+            preset_id: self.preset_id.clone(),
         }
     }
 }
@@ -95,6 +101,13 @@ impl PersistedRuntimeConfig {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "deepseek-reasoner".into());
+        }
+        for provider in &mut parsed.providers {
+            if provider.preset_id.is_none() {
+                if let Some(preset) = find_provider_preset(&provider.id) {
+                    provider.preset_id = Some(preset.id);
+                }
+            }
         }
         Some(parsed)
     }
@@ -140,9 +153,11 @@ impl PersistedRuntimeConfig {
             providers.push(StoredProvider {
                 id: id.clone(),
                 name: label,
+                protocol: effective.protocol,
                 base_url: effective.base_url.clone(),
                 api_key: effective.api_key.clone(),
                 models,
+                preset_id: None,
             });
             active_provider_id = id;
             active_model = effective.default_model.clone();
@@ -161,6 +176,7 @@ impl PersistedRuntimeConfig {
         providers.push(StoredProvider {
             id: "deepseek".into(),
             name: "DeepSeek".into(),
+            protocol: ProviderProtocol::OpenAiCompatible,
             base_url: "https://api.deepseek.com/v1".into(),
             api_key: if is_default_deepseek {
                 effective.api_key.clone()
@@ -168,6 +184,7 @@ impl PersistedRuntimeConfig {
                 String::new()
             },
             models: deepseek_models,
+            preset_id: Some("deepseek".into()),
         });
 
         let mut ollama_models = vec!["deepseek-r1:14b".into(), "qwen2.5-coder:14b".into()];
@@ -177,6 +194,7 @@ impl PersistedRuntimeConfig {
         providers.push(StoredProvider {
             id: "ollama".into(),
             name: "Ollama (Local)".into(),
+            protocol: ProviderProtocol::OpenAiCompatible,
             base_url: "http://127.0.0.1:11434/v1".into(),
             api_key: if is_default_ollama {
                 effective.api_key.clone()
@@ -184,6 +202,7 @@ impl PersistedRuntimeConfig {
                 String::new()
             },
             models: ollama_models,
+            preset_id: Some("ollama".into()),
         });
 
         Self {
@@ -226,7 +245,8 @@ impl PersistedRuntimeConfig {
 
     fn active_deepseek_config(&self) -> DeepSeekConfig {
         let p = self.active_provider();
-        DeepSeekConfig::custom(
+        DeepSeekConfig::with_protocol(
+            p.protocol,
             p.base_url.clone(),
             p.api_key.clone(),
             self.active_model.clone(),
@@ -592,13 +612,16 @@ impl WhaleDaemon {
         snapshot
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_provider(
         &self,
         id: String,
         name: String,
+        protocol: ProviderProtocol,
         base_url: String,
         api_key: Option<String>,
         models: Vec<String>,
+        preset_id: Option<String>,
         make_active: bool,
     ) -> Result<RuntimeSettingsSnapshot, String> {
         let name = name.trim().to_string();
@@ -609,18 +632,44 @@ impl WhaleDaemon {
         if base_url.is_empty() {
             return Err("provider base URL cannot be empty".into());
         }
-        let cleaned_models: Vec<String> = models
-            .into_iter()
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-            .collect();
+        match url::Url::parse(&base_url) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() => {}
+            _ => {
+                return Err(format!(
+                    "provider base URL must be a valid http:// or https:// URL: `{base_url}`"
+                ));
+            }
+        }
+
+        let mut cleaned_models: Vec<String> = Vec::new();
+        for m in models {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && !cleaned_models.iter().any(|existing| existing == trimmed) {
+                cleaned_models.push(trimmed.to_string());
+            }
+        }
+
+        let normalized_preset_id = preset_id
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
+        let preset_meta = normalized_preset_id
+            .as_deref()
+            .and_then(find_provider_preset);
 
         let mut state = self
             .runtime_state
             .write()
             .expect("runtime_state lock poisoned");
         let target_id = if id.trim().is_empty() {
-            slugify_provider_id(&name, &state.providers)
+            if let Some(ref pid) = normalized_preset_id {
+                if !state.providers.iter().any(|p| p.id == *pid) {
+                    pid.clone()
+                } else {
+                    slugify_provider_id(&name, &state.providers)
+                }
+            } else {
+                slugify_provider_id(&name, &state.providers)
+            }
         } else {
             id.trim().to_string()
         };
@@ -628,7 +677,11 @@ impl WhaleDaemon {
         let first_model = if let Some(existing) = state.providers.iter_mut().find(|p| p.id == target_id)
         {
             existing.name = name;
+            existing.protocol = protocol;
             existing.base_url = base_url;
+            if let Some(pid) = normalized_preset_id {
+                existing.preset_id = Some(pid);
+            }
             if let Some(key) = api_key {
                 if !key.trim().is_empty() {
                     existing.api_key = key.trim().to_string();
@@ -637,22 +690,40 @@ impl WhaleDaemon {
             if !cleaned_models.is_empty() {
                 existing.models = cleaned_models;
             } else if existing.models.is_empty() {
-                existing.models = vec!["deepseek-reasoner".into()];
+                existing.models = preset_meta
+                    .map(|p| p.default_models)
+                    .unwrap_or_else(|| vec!["deepseek-reasoner".into()]);
             }
             existing.models[0].clone()
         } else {
             let new_models = if cleaned_models.is_empty() {
-                vec!["deepseek-reasoner".into()]
+                preset_meta
+                    .as_ref()
+                    .map(|p| p.default_models.clone())
+                    .unwrap_or_else(|| vec!["deepseek-reasoner".into()])
             } else {
                 cleaned_models
             };
+            let explicit_key = api_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty());
+            let resolved_key = explicit_key.or_else(|| {
+                preset_meta
+                    .as_ref()
+                    .and_then(|p| p.env_var.as_deref())
+                    .and_then(|var| std::env::var(var).ok())
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            });
             let m0 = new_models[0].clone();
             state.providers.push(StoredProvider {
                 id: target_id.clone(),
                 name,
+                protocol,
                 base_url,
-                api_key: api_key.unwrap_or_default().trim().to_string(),
+                api_key: resolved_key.unwrap_or_default(),
                 models: new_models,
+                preset_id: normalized_preset_id,
             });
             m0
         };
@@ -673,6 +744,52 @@ impl WhaleDaemon {
         }
 
         Ok(self.apply_runtime_state(&state))
+    }
+
+    pub async fn fetch_provider_models(
+        &self,
+        provider_id: Option<String>,
+        protocol: ProviderProtocol,
+        base_url: String,
+        api_key: Option<String>,
+    ) -> Result<Vec<String>, String> {
+        let base_url = base_url.trim().trim_end_matches('/').to_string();
+        match url::Url::parse(&base_url) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() => {}
+            _ => {
+                return Err(format!(
+                    "provider base URL must be a valid http:// or https:// URL: `{base_url}`"
+                ));
+            }
+        }
+
+        let explicit_key = api_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        let resolved_key = if let Some(key) = explicit_key {
+            key
+        } else if let Some(pid) = provider_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let state = self
+                .runtime_state
+                .read()
+                .expect("runtime_state lock poisoned");
+            state
+                .providers
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.api_key.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let client = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
+            protocol,
+            base_url,
+            resolved_key,
+            String::new(),
+        ));
+        client.fetch_models().await.map_err(|e| e.to_string())
     }
 
     pub fn delete_provider(&self, id: &str) -> Result<RuntimeSettingsSnapshot, String> {
@@ -1003,17 +1120,22 @@ impl WhaleDaemon {
             })
             .unwrap_or(0);
 
-        self.set_local_activity(
-            WhaleActivity::DeepThinking,
-            Some("DeepSeek reasoning...".into()),
-        );
-        let (sandbox_mode, effort, active_model) = {
+        let (sandbox_mode, effort, active_model, active_provider_name) = {
             let st = self
                 .runtime_state
                 .read()
                 .expect("runtime_state lock poisoned");
-            (st.sandbox_mode, st.reasoning_effort, st.active_model.clone())
+            (
+                st.sandbox_mode,
+                st.reasoning_effort,
+                st.active_model.clone(),
+                st.active_provider().name.clone(),
+            )
         };
+        self.set_local_activity(
+            WhaleActivity::DeepThinking,
+            Some(format!("{active_provider_name} reasoning...")),
+        );
 
         let thread_worktree = self
             .store
@@ -1287,11 +1409,22 @@ impl WhaleDaemon {
             LocalIpcRequest::UpsertProvider {
                 id,
                 name,
+                protocol,
                 base_url,
                 api_key,
                 models,
+                preset_id,
                 make_active,
-            } => match self.upsert_provider(id, name, base_url, api_key, models, make_active) {
+            } => match self.upsert_provider(
+                id,
+                name,
+                protocol,
+                base_url,
+                api_key,
+                models,
+                preset_id,
+                make_active,
+            ) {
                 Ok(snap) => LocalIpcResponse::RuntimeSettings(snap),
                 Err(message) => LocalIpcResponse::Error(RpcError {
                     code: "PROVIDER_ERROR".into(),
@@ -1302,6 +1435,21 @@ impl WhaleDaemon {
                 Ok(snap) => LocalIpcResponse::RuntimeSettings(snap),
                 Err(message) => LocalIpcResponse::Error(RpcError {
                     code: "PROVIDER_ERROR".into(),
+                    message,
+                }),
+            },
+            LocalIpcRequest::FetchProviderModels {
+                provider_id,
+                protocol,
+                base_url,
+                api_key,
+            } => match self
+                .fetch_provider_models(provider_id, protocol, base_url, api_key)
+                .await
+            {
+                Ok(models) => LocalIpcResponse::ProviderModels(models),
+                Err(message) => LocalIpcResponse::Error(RpcError {
+                    code: "PROVIDER_FETCH_ERROR".into(),
                     message,
                 }),
             },
@@ -1619,9 +1767,11 @@ mod tests {
                 LocalIpcRequest::UpsertProvider {
                     id: String::new(),
                     name: "OpenRouter".into(),
+                    protocol: ProviderProtocol::OpenAiCompatible,
                     base_url: "https://openrouter.ai/api/v1/".into(),
                     api_key: Some("sk-or-secret".into()),
                     models: vec!["deepseek/deepseek-r1".into(), "deepseek/deepseek-chat".into()],
+                    preset_id: Some("openrouter".into()),
                     make_active: true,
                 },
             )
@@ -1680,6 +1830,180 @@ mod tests {
 
         let after_rm = reloaded_again.remove_project("second-repo").unwrap();
         assert_eq!(after_rm.projects.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn supports_common_preset_anthropic_custom_provider_and_model_discovery() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("dive-prov-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime_path = dir.join("runtime.json");
+
+        // Start a mock OpenAI-compatible `/v1/models` server requiring Bearer auth.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /v1/models"));
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer sk-custom-secret")
+            );
+            let body = serde_json::json!({
+                "data": [
+                    {"id": "my-custom-coder-32b"},
+                    {"id": "my-custom-fast-7b"}
+                ]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let make_daemon = || {
+            WhaleDaemon::new(
+                WhaleKeypair::generate(),
+                WhaleServerConfig {
+                    display_name: "local-whale".into(),
+                    accent_color: "#38bdf8".into(),
+                    worktree_root: dir.clone(),
+                    islands: vec![],
+                    allow_default_relays: false,
+                    force_relay_only: false,
+                    offers_inference: false,
+                    deepseek: DeepSeekConfig::deepseek_api(""),
+                    runtime_config_path: Some(runtime_path.clone()),
+                },
+                open_default_store(None).unwrap(),
+            )
+        };
+
+        let daemon = make_daemon();
+
+        // 1. Add common Anthropic preset provider.
+        let resp = daemon
+            .handle_local_ipc(
+                None,
+                LocalIpcRequest::UpsertProvider {
+                    id: String::new(),
+                    name: "Anthropic".into(),
+                    protocol: ProviderProtocol::Anthropic,
+                    base_url: "https://api.anthropic.com/v1".into(),
+                    api_key: Some("sk-ant-test".into()),
+                    models: vec![],
+                    preset_id: Some("anthropic".into()),
+                    make_active: true,
+                },
+            )
+            .await;
+        match resp {
+            LocalIpcResponse::RuntimeSettings(snap) => {
+                assert_eq!(snap.active_provider_id, "anthropic");
+                let anth = snap
+                    .providers
+                    .iter()
+                    .find(|p| p.id == "anthropic")
+                    .unwrap();
+                assert_eq!(anth.protocol, ProviderProtocol::Anthropic);
+                assert_eq!(anth.preset_id.as_deref(), Some("anthropic"));
+                assert!(anth.has_api_key);
+                assert!(!anth.models.is_empty());
+            }
+            other => panic!("expected RuntimeSettings, got {other:?}"),
+        }
+
+        // 2. Add a custom provider with arbitrary base URL.
+        let custom_url = format!("http://{addr}/v1");
+        let resp = daemon
+            .handle_local_ipc(
+                None,
+                LocalIpcRequest::UpsertProvider {
+                    id: String::new(),
+                    name: "Lab Gateway".into(),
+                    protocol: ProviderProtocol::OpenAiCompatible,
+                    base_url: custom_url.clone(),
+                    api_key: Some("sk-custom-secret".into()),
+                    models: vec!["placeholder-model".into()],
+                    preset_id: None,
+                    make_active: false,
+                },
+            )
+            .await;
+        let custom_id = match resp {
+            LocalIpcResponse::RuntimeSettings(snap) => {
+                let p = snap
+                    .providers
+                    .iter()
+                    .find(|p| p.name == "Lab Gateway")
+                    .unwrap();
+                assert_eq!(p.preset_id, None);
+                assert_eq!(p.protocol, ProviderProtocol::OpenAiCompatible);
+                p.id.clone()
+            }
+            other => panic!("expected RuntimeSettings, got {other:?}"),
+        };
+
+        // 3. Reject invalid base URLs.
+        let bad = daemon
+            .handle_local_ipc(
+                None,
+                LocalIpcRequest::UpsertProvider {
+                    id: String::new(),
+                    name: "Broken".into(),
+                    protocol: ProviderProtocol::OpenAiCompatible,
+                    base_url: "not-a-url".into(),
+                    api_key: None,
+                    models: vec!["x".into()],
+                    preset_id: None,
+                    make_active: false,
+                },
+            )
+            .await;
+        assert!(matches!(bad, LocalIpcResponse::Error(e) if e.code == "PROVIDER_ERROR"));
+
+        // 4. Fetch models via IPC using saved key (api_key: None, provider_id: Some(custom_id)).
+        let fetched = daemon
+            .handle_local_ipc(
+                None,
+                LocalIpcRequest::FetchProviderModels {
+                    provider_id: Some(custom_id.clone()),
+                    protocol: ProviderProtocol::OpenAiCompatible,
+                    base_url: custom_url,
+                    api_key: None,
+                },
+            )
+            .await;
+        assert_eq!(
+            fetched,
+            LocalIpcResponse::ProviderModels(vec![
+                "my-custom-coder-32b".into(),
+                "my-custom-fast-7b".into()
+            ])
+        );
+
+        // 5. Reload daemon from disk and verify protocol & preset_id persisted.
+        let reloaded = make_daemon();
+        let snap = reloaded.runtime_settings();
+        let anth = snap
+            .providers
+            .iter()
+            .find(|p| p.id == "anthropic")
+            .unwrap();
+        assert_eq!(anth.protocol, ProviderProtocol::Anthropic);
+        assert_eq!(anth.preset_id.as_deref(), Some("anthropic"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
