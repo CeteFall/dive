@@ -247,7 +247,9 @@ pub struct ActiveStreamState {
     pub reasoning_shown_chars: usize,
     pub content_full: String,
     pub content_shown_chars: usize,
+    pub step_briefs: Vec<String>,
     pub live_tools: Vec<LiveToolEntry>,
+    pub tools_expanded: bool,
     pub reasoning_expanded: bool,
     pub rx: mpsc::Receiver<TurnStreamChunk>,
 }
@@ -271,12 +273,21 @@ impl ActiveStreamState {
                 }
                 TurnStreamChunk::ReasoningDelta(d) => self.reasoning_full.push_str(&d),
                 TurnStreamChunk::ContentDelta(d) => self.content_full.push_str(&d),
-                TurnStreamChunk::ToolInvoked(call) => self.live_tools.push(LiveToolEntry {
-                    call,
-                    result: None,
-                    started_at: Instant::now(),
-                    completed_at: None,
-                }),
+                TurnStreamChunk::ToolInvoked(call) => {
+                    // Intermediate assistant text emitted before tool calls is a step brief, not final answer.
+                    let pending = self.content_full.trim();
+                    if !pending.is_empty() {
+                        self.step_briefs.push(pending.to_string());
+                    }
+                    self.content_full.clear();
+                    self.content_shown_chars = 0;
+                    self.live_tools.push(LiveToolEntry {
+                        call,
+                        result: None,
+                        started_at: Instant::now(),
+                        completed_at: None,
+                    });
+                }
                 TurnStreamChunk::ToolCompleted(res) => {
                     if let Some(entry) = self
                         .live_tools
@@ -638,4 +649,157 @@ pub fn project_badge_palette(label: Option<&str>) -> (u32, u32) {
 
 pub fn take_chars(s: &str, count: usize) -> String {
     s.chars().take(count).collect()
+}
+
+pub fn clip_one_line(s: &str, max_chars: usize) -> String {
+    let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = compact.chars().take(max_chars).collect();
+    if compact.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// Extract a concise single-line brief snippet from explicit brief text or reasoning fallback.
+pub fn extract_brief_snippet(text: &str, max_chars: usize) -> Option<String> {
+    let line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let cleaned = clip_one_line(line, max_chars);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Format a tool call into a short `(verb, target)` pair for expanded tool rows.
+pub fn describe_tool_call(call: &ToolCall) -> (String, String) {
+    let v: serde_json::Value =
+        serde_json::from_str(&call.arguments_json).unwrap_or(serde_json::Value::Null);
+    match call.name.as_str() {
+        "read_file" => {
+            let path = v["path"].as_str().unwrap_or("");
+            let range = match (v["start_line"].as_u64(), v["end_line"].as_u64()) {
+                (Some(s), Some(e)) => format!("{path}:{s}-{e}"),
+                (Some(s), None) => format!("{path}:{s}+"),
+                _ => path.to_string(),
+            };
+            ("Read".into(), clip_one_line(&range, 72))
+        }
+        "write_file" => (
+            "Wrote".into(),
+            clip_one_line(v["path"].as_str().unwrap_or(""), 72),
+        ),
+        "list_dir" => (
+            "Listed".into(),
+            clip_one_line(v["path"].as_str().unwrap_or("."), 72),
+        ),
+        "find_files" => {
+            let path = v["path"].as_str().unwrap_or(".");
+            let target = match (v["query"].as_str(), v["extension"].as_str()) {
+                (Some(q), _) if !q.is_empty() => format!("{q} in {path}"),
+                (_, Some(ext)) if !ext.is_empty() => format!("*.{} in {path}", ext.trim_start_matches('.')),
+                _ => path.to_string(),
+            };
+            ("Found files".into(), clip_one_line(&target, 72))
+        }
+        "search_text" => {
+            let q = v["query"].as_str().unwrap_or("");
+            let path = v["path"].as_str().unwrap_or(".");
+            ("Searched".into(), clip_one_line(&format!("\"{q}\" in {path}"), 72))
+        }
+        "run_command" => {
+            let cmd = if let Some(c) = v["command"].as_str().filter(|s| !s.trim().is_empty()) {
+                c.to_string()
+            } else {
+                let prog = v["program"].as_str().unwrap_or("");
+                let args: Vec<&str> = v["args"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                    .unwrap_or_default();
+                // Unwrap legacy `sh -c "<cmd>"` so persisted history stays readable.
+                if matches!(prog, "sh" | "/bin/sh" | "zsh" | "/bin/zsh" | "bash")
+                    && args.len() == 2
+                    && args[0] == "-c"
+                {
+                    args[1].to_string()
+                } else if args.is_empty() {
+                    prog.to_string()
+                } else {
+                    format!("{prog} {}", args.join(" "))
+                }
+            };
+            ("Ran".into(), clip_one_line(&cmd, 72))
+        }
+        other => (other.to_string(), clip_one_line(&call.arguments_json, 72)),
+    }
+}
+
+/// Produce a T3-style collapsed summary string (e.g. `"Ran 5 commands and read 2 files"`) and error count.
+pub fn summarize_tool_calls<'a, I>(items: I) -> (String, usize)
+where
+    I: IntoIterator<Item = (&'a ToolCall, Option<&'a ToolResult>)>,
+{
+    let (mut commands, mut reads, mut writes, mut searches, mut explores, mut others, mut failed) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for (call, res) in items {
+        if res.is_some_and(|r| r.is_error) {
+            failed += 1;
+        }
+        match call.name.as_str() {
+            "run_command" => commands += 1,
+            "read_file" => reads += 1,
+            "write_file" => writes += 1,
+            "search_text" => searches += 1,
+            "list_dir" | "find_files" => explores += 1,
+            _ => others += 1,
+        }
+    }
+    let plural = |n: usize, one: &str, many: &str| {
+        if n == 1 { format!("{n} {one}") } else { format!("{n} {many}") }
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if commands > 0 {
+        parts.push(format!("ran {}", plural(commands, "command", "commands")));
+    }
+    if reads > 0 {
+        parts.push(format!("read {}", plural(reads, "file", "files")));
+    }
+    if writes > 0 {
+        parts.push(format!("edited {}", plural(writes, "file", "files")));
+    }
+    if searches > 0 {
+        parts.push(format!("searched {}", plural(searches, "time", "times")));
+    }
+    if explores > 0 {
+        parts.push(format!("explored {}", plural(explores, "path", "paths")));
+    }
+    if others > 0 {
+        parts.push(format!("ran {}", plural(others, "tool", "tools")));
+    }
+    let joined = match parts.len() {
+        0 => "Worked".to_string(),
+        1 => parts.remove(0),
+        2 => format!("{} and {}", parts[0], parts[1]),
+        _ => {
+            let last = parts.pop().unwrap();
+            format!("{}, and {last}", parts.join(", "))
+        }
+    };
+    let mut chars = joined.chars();
+    let capitalized = match chars.next() {
+        Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+        None => "Worked".to_string(),
+    };
+    (capitalized, failed)
+}
+
+pub fn format_elapsed_compact(secs: f32) -> String {
+    let total = secs.max(0.0) as u64;
+    if total >= 60 {
+        format!("{}m {}s", total / 60, total % 60)
+    } else if total >= 10 {
+        format!("{total}s")
+    } else {
+        format!("{secs:.1}s")
+    }
 }

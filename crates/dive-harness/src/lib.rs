@@ -75,7 +75,7 @@ pub struct HarnessEngine {
     system_prompt: String,
     model: String,
     reasoning_effort: ReasoningEffort,
-    max_steps: usize,
+    max_steps: Option<usize>,
 }
 
 impl HarnessEngine {
@@ -95,12 +95,19 @@ impl HarnessEngine {
             system_prompt: system_prompt.into(),
             model: model.into(),
             reasoning_effort: ReasoningEffort::Medium,
-            max_steps: 12,
+            max_steps: None,
         }
     }
 
     pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = effort;
+        self
+    }
+
+    /// Optional upper bound on tool-loop steps per turn. `None` (default) lets the agent run
+    /// until the model finishes naturally or the user cancels, matching `deepseek-harness` / T3.
+    pub fn with_max_steps(mut self, max_steps: Option<usize>) -> Self {
+        self.max_steps = max_steps;
         self
     }
 
@@ -163,7 +170,64 @@ impl HarnessEngine {
             },
         )?;
 
-        for step in 0..self.max_steps {
+        let mut step = 0usize;
+        loop {
+            if let Some(limit) = self.max_steps {
+                if step >= limit {
+                    // Graceful final tool-less synthesis before reporting step-cap exhaustion.
+                    on_chunk(TurnStreamChunk::StepStarted { step });
+                    let history = self.store.load_events(thread_id)?;
+                    let mut messages = events_to_messages(&history, turn_id);
+                    messages.push(InferenceMessage {
+                        role: ModelRole::User,
+                        content: "You have reached the step budget for this turn. Stop calling tools and provide a concise final response summarizing what you found so far.".into(),
+                        images: vec![],
+                        reasoning_content: None,
+                        tool_call_id: None,
+                        tool_calls: vec![],
+                    });
+                    if let Ok(resp) = self
+                        .provider
+                        .complete_stream(
+                            &CompletionRequest {
+                                model: self.model.clone(),
+                                system_prompt: self.system_prompt.clone(),
+                                messages,
+                                tools: BTreeMap::new(),
+                                enable_reasoning: self.reasoning_effort != ReasoningEffort::Off,
+                                reasoning_effort: self.reasoning_effort,
+                                max_tokens: None,
+                            },
+                            &|delta| match delta {
+                                StreamDelta::Reasoning(s) => {
+                                    on_chunk(TurnStreamChunk::ReasoningDelta(s))
+                                }
+                                StreamDelta::Content(s) => {
+                                    on_chunk(TurnStreamChunk::ContentDelta(s))
+                                }
+                                StreamDelta::CacheHitTokens(_) => {}
+                            },
+                        )
+                        .await
+                    {
+                        if !resp.content.trim().is_empty() {
+                            self.store.append_event(
+                                thread_id,
+                                &ThreadEvent::AssistantMessage {
+                                    thread_id,
+                                    turn_id,
+                                    content: resp.content.clone(),
+                                    reasoning_summary: resp.reasoning_content,
+                                    timestamp: Utc::now(),
+                                },
+                            )?;
+                            return Ok(resp.content);
+                        }
+                    }
+                    return Err(HarnessError::MaxStepsExceeded(limit));
+                }
+            }
+
             on_chunk(TurnStreamChunk::StepStarted { step });
             let history = self.store.load_events(thread_id)?;
             let messages = events_to_messages(&history, turn_id);
@@ -202,6 +266,10 @@ impl HarnessEngine {
                 return Ok(resp.content);
             }
 
+            let step_brief = {
+                let trimmed = resp.content.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
             let step_reasoning = resp.reasoning_content.clone();
             for (idx, call) in resp.tool_calls.iter().enumerate() {
                 on_chunk(TurnStreamChunk::ToolInvoked(call.clone()));
@@ -211,6 +279,7 @@ impl HarnessEngine {
                         thread_id,
                         turn_id,
                         call: call.clone(),
+                        brief: if idx == 0 { step_brief.clone() } else { None },
                         reasoning_content: if idx == 0 {
                             step_reasoning.clone()
                         } else {
@@ -234,9 +303,9 @@ impl HarnessEngine {
                     },
                 )?;
             }
-        }
 
-        Err(HarnessError::MaxStepsExceeded(self.max_steps))
+            step += 1;
+        }
     }
 
     async fn execute_tool_call(&self, call: &ToolCall, policy: &SandboxPolicy) -> ToolResult {
@@ -279,11 +348,13 @@ impl HarnessEngine {
 fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<InferenceMessage> {
     let mut out: Vec<InferenceMessage> = Vec::new();
     let mut pending_calls: Vec<ToolCall> = Vec::new();
+    let mut pending_brief: Option<String> = None;
     let mut pending_reasoning: Option<String> = None;
     let mut pending_turn: Option<TurnId> = None;
 
     let flush_calls = |out: &mut Vec<InferenceMessage>,
                        pending: &mut Vec<ToolCall>,
+                       brief: &mut Option<String>,
                        reasoning: &mut Option<String>,
                        p_turn: &mut Option<TurnId>| {
         if !pending.is_empty() {
@@ -296,7 +367,7 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
             };
             out.push(InferenceMessage {
                 role: ModelRole::Assistant,
-                content: String::new(),
+                content: brief.take().unwrap_or_default(),
                 images: vec![],
                 reasoning_content: rc,
                 tool_call_id: None,
@@ -311,6 +382,7 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
             ThreadEvent::ToolInvoked {
                 turn_id,
                 call,
+                brief,
                 reasoning_content,
                 ..
             } => {
@@ -318,11 +390,15 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
                     flush_calls(
                         &mut out,
                         &mut pending_calls,
+                        &mut pending_brief,
                         &mut pending_reasoning,
                         &mut pending_turn,
                     );
                 }
                 pending_turn = Some(*turn_id);
+                if pending_brief.is_none() && brief.is_some() {
+                    pending_brief = brief.clone();
+                }
                 if pending_reasoning.is_none() && reasoning_content.is_some() {
                     pending_reasoning = reasoning_content.clone();
                 }
@@ -332,6 +408,7 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
                 flush_calls(
                     &mut out,
                     &mut pending_calls,
+                    &mut pending_brief,
                     &mut pending_reasoning,
                     &mut pending_turn,
                 );
@@ -350,6 +427,7 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
                 flush_calls(
                     &mut out,
                     &mut pending_calls,
+                    &mut pending_brief,
                     &mut pending_reasoning,
                     &mut pending_turn,
                 );
@@ -366,6 +444,7 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
                 flush_calls(
                     &mut out,
                     &mut pending_calls,
+                    &mut pending_brief,
                     &mut pending_reasoning,
                     &mut pending_turn,
                 );
@@ -384,6 +463,7 @@ fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<In
     flush_calls(
         &mut out,
         &mut pending_calls,
+        &mut pending_brief,
         &mut pending_reasoning,
         &mut pending_turn,
     );

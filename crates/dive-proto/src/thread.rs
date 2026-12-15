@@ -107,6 +107,8 @@ pub enum ThreadEvent {
         turn_id: TurnId,
         call: ToolCall,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        brief: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
         timestamp: DateTime<Utc>,
     },

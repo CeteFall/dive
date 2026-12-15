@@ -421,13 +421,26 @@ impl WhaleDaemon {
         let mut registry = ToolRegistry::new();
         register_default_tools(&mut registry);
 
+        let os_note = match std::env::consts::OS {
+            "macos" => "macOS (BSD find/sed/grep; avoid GNU-only flags such as `find -printf`)",
+            "linux" => "Linux",
+            "windows" => "Windows",
+            other => other,
+        };
+        let system_prompt = format!(
+            "You are Dive, a coding agent running on {os_note}.\n\
+             - Use `find_files`, `search_text`, `read_file`, and `list_dir` for exploring the repository, and `run_command` (prefer the `command` shell parameter) for git/build/test commands.\n\
+             - Before calling tools, output a brief 1-sentence progress note (in the user's language) stating what you are about to check or do.\n\
+             - Batch independent read-only tool calls together when helpful, and deliver a clear, structured final answer."
+        );
+
         let harness = Arc::new(
             HarnessEngine::new(
                 provider,
                 sandbox,
                 store,
                 registry,
-                "You are Dive, a DeepSeek-native multiplayer coding harness.",
+                system_prompt,
                 deepseek.default_model.clone(),
             )
             .with_reasoning_effort(reasoning_effort),

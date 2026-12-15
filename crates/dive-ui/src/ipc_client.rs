@@ -87,7 +87,8 @@ impl IpcClient {
             .map_err(|e| format!("write error: {e}"))?;
         stream.flush().map_err(|e| format!("flush error: {e}"))?;
 
-        let deadline = Instant::now() + Duration::from_secs(180);
+        let idle_timeout = Duration::from_secs(180);
+        let mut deadline = Instant::now() + idle_timeout;
         let mut reader = BufReader::new(stream);
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -97,6 +98,7 @@ impl IpcClient {
             match reader.read_line(&mut line) {
                 Ok(0) => return Err("IPC stream closed before completion".into()),
                 Ok(_) => {
+                    deadline = Instant::now() + idle_timeout;
                     if line.trim().is_empty() {
                         continue;
                     }

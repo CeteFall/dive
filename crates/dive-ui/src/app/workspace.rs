@@ -3,7 +3,7 @@ use super::ui_kit::icon_btn;
 use super::*;
 use crate::icons::{Icon, icon, icon_rotated};
 use chrono::{DateTime, Utc};
-use dive_proto::{ImageAttachment, ReasoningEffort, SandboxMode, ThreadEvent, WhaleId};
+use dive_proto::{ImageAttachment, ReasoningEffort, SandboxMode, ThreadEvent, ToolCall, ToolResult, WhaleId};
 use gpui::{Context, FontWeight, MouseButton, ObjectFit, SharedString, div, img, prelude::*, px, rgb, rgba};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -518,6 +518,7 @@ impl DiveApp {
 
         let is_loading = self.active_thread.is_some() && self.loading_thread == self.active_thread;
         let mut nav_turns: Vec<(usize, usize, String)> = Vec::new();
+        let mut rendered_count = 0usize;
 
         if is_loading {
             let spin = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
@@ -620,36 +621,142 @@ impl DiveApp {
                 );
             }
         } else {
+            struct GroupedTool<'a> {
+                ev_idx: usize,
+                call: &'a ToolCall,
+                result: Option<&'a ToolResult>,
+            }
+            enum FeedItem<'a> {
+                Single(usize, &'a ThreadEvent),
+                ToolGroup {
+                    key_idx: usize,
+                    calls: Vec<GroupedTool<'a>>,
+                    briefs: Vec<String>,
+                    fallback_brief: Option<String>,
+                },
+            }
+
+            let mut feed: Vec<FeedItem<'_>> = Vec::new();
             for (idx, ev) in self.events.iter().enumerate() {
-                if let ThreadEvent::UserMessage { content, images, .. } = ev {
-                    let turn_num = nav_turns.len();
-                    let label = if !content.trim().is_empty() {
-                        let line = content.lines().next().unwrap_or("").trim();
-                        let mut s: String = line.chars().take(46).collect();
-                        if line.chars().count() > 46 {
-                            s.push('…');
+                match ev {
+                    ThreadEvent::ToolInvoked {
+                        call,
+                        brief,
+                        reasoning_content,
+                        ..
+                    } => {
+                        if !matches!(feed.last(), Some(FeedItem::ToolGroup { .. })) {
+                            feed.push(FeedItem::ToolGroup {
+                                key_idx: idx,
+                                calls: Vec::new(),
+                                briefs: Vec::new(),
+                                fallback_brief: None,
+                            });
                         }
-                        s
-                    } else if !images.is_empty() {
-                        format!("[{} image{}]", images.len(), if images.len() == 1 { "" } else { "s" })
-                    } else {
-                        "Message".into()
-                    };
-                    nav_turns.push((idx, turn_num, label));
+                        if let Some(FeedItem::ToolGroup {
+                            calls,
+                            briefs,
+                            fallback_brief,
+                            ..
+                        }) = feed.last_mut()
+                        {
+                            if let Some(b) = brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                briefs.push(b.to_string());
+                            } else if let Some(rc) = reasoning_content.as_deref() {
+                                if let Some(snip) = extract_brief_snippet(rc, 120) {
+                                    *fallback_brief = Some(snip);
+                                }
+                            }
+                            calls.push(GroupedTool {
+                                ev_idx: idx,
+                                call,
+                                result: None,
+                            });
+                        }
+                    }
+                    ThreadEvent::ToolCompleted { result, .. } => {
+                        if let Some(FeedItem::ToolGroup { calls, .. }) = feed.last_mut() {
+                            if let Some(slot) = calls
+                                .iter_mut()
+                                .rev()
+                                .find(|c| c.call.id == result.tool_call_id && c.result.is_none())
+                            {
+                                slot.result = Some(result);
+                                continue;
+                            }
+                        }
+                        feed.push(FeedItem::Single(idx, ev));
+                    }
+                    _ => feed.push(FeedItem::Single(idx, ev)),
                 }
-                scroll_col = scroll_col.child(
-                    div()
-                        .w_full()
-                        .max_w(px(780.0))
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .child(self.render_event(idx, ev, cx)),
-                );
+            }
+
+            for item in feed {
+                match item {
+                    FeedItem::Single(idx, ev) => {
+                        if let ThreadEvent::UserMessage { content, images, .. } = ev {
+                            let turn_num = nav_turns.len();
+                            let label = if !content.trim().is_empty() {
+                                let line = content.lines().next().unwrap_or("").trim();
+                                let mut s: String = line.chars().take(46).collect();
+                                if line.chars().count() > 46 {
+                                    s.push('…');
+                                }
+                                s
+                            } else if !images.is_empty() {
+                                format!(
+                                    "[{} image{}]",
+                                    images.len(),
+                                    if images.len() == 1 { "" } else { "s" }
+                                )
+                            } else {
+                                "Message".into()
+                            };
+                            nav_turns.push((rendered_count, turn_num, label));
+                        }
+                        scroll_col = scroll_col.child(
+                            div()
+                                .w_full()
+                                .max_w(px(780.0))
+                                .min_w_0()
+                                .flex_shrink_0()
+                                .child(self.render_event(idx, ev, cx)),
+                        );
+                        rendered_count += 1;
+                    }
+                    FeedItem::ToolGroup {
+                        key_idx,
+                        calls,
+                        briefs,
+                        fallback_brief,
+                    } => {
+                        let pairs: Vec<(usize, &ToolCall, Option<&ToolResult>)> = calls
+                            .into_iter()
+                            .map(|c| (c.ev_idx, c.call, c.result))
+                            .collect();
+                        scroll_col = scroll_col.child(
+                            div()
+                                .w_full()
+                                .max_w(px(780.0))
+                                .min_w_0()
+                                .flex_shrink_0()
+                                .child(self.render_tool_group(
+                                    key_idx,
+                                    &pairs,
+                                    &briefs,
+                                    fallback_brief.as_deref(),
+                                    cx,
+                                )),
+                        );
+                        rendered_count += 1;
+                    }
+                }
             }
             if let Some(stream) = &self.streaming {
                 scroll_col = scroll_col.child(
                     div().w_full().max_w(px(780.0)).min_w_0().flex_shrink_0().child(self.render_streaming_block(stream, cx)),
                 );
+                rendered_count += 1;
             } else if self.sending_prompt {
                 let spin = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
                 scroll_col = scroll_col.child(
@@ -667,10 +774,11 @@ impl DiveApp {
                         .child(icon_rotated(Icon::Loader, 13.0, 0x60a5fa, spin))
                         .child(div().text_xs().text_color(rgb(0x9ca3af)).child("Thinking...")),
                 );
+                rendered_count += 1;
             }
         }
 
-        let minimap = self.render_turn_minimap(&nav_turns, cx);
+        let minimap = self.render_turn_minimap(&nav_turns, rendered_count, cx);
         let dock_card = self.workspace_card_can_dock() && self.workspace_card_pinned;
         div()
             .relative()
@@ -694,6 +802,7 @@ impl DiveApp {
     fn render_turn_minimap(
         &self,
         nav_turns: &[(usize, usize, String)],
+        rendered_total: usize,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         if nav_turns.is_empty() {
@@ -704,7 +813,10 @@ impl DiveApp {
         let mut active_set = HashSet::new();
         if vp.size.height > px(1.0) {
             for (i, (ev_idx, turn_idx, _)) in nav_turns.iter().enumerate() {
-                let next_ev = nav_turns.get(i + 1).map(|(n, _, _)| *n).unwrap_or(self.events.len());
+                let next_ev = nav_turns
+                    .get(i + 1)
+                    .map(|(n, _, _)| *n)
+                    .unwrap_or(rendered_total);
                 if let Some(start_b) = self.scroll_handle.bounds_for_item(*ev_idx) {
                     let end_y = self
                         .scroll_handle
@@ -790,6 +902,192 @@ impl DiveApp {
         )
     }
 
+    fn render_tool_group(
+        &self,
+        key_idx: usize,
+        items: &[(usize, &ToolCall, Option<&ToolResult>)],
+        briefs: &[String],
+        fallback_brief: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let expanded = self.is_item_expanded(key_idx);
+        let (summary, failed) =
+            summarize_tool_calls(items.iter().map(|&(_, call, res)| (call, res)));
+        let brief_line = briefs
+            .last()
+            .map(|s| clip_one_line(s, 140))
+            .or_else(|| fallback_brief.map(|s| clip_one_line(s, 140)));
+
+        let mut col = div().w_full().min_w_0().px_1().flex().flex_col().gap_1p5();
+
+        if let Some(brief_text) = brief_line {
+            let show_all = expanded && briefs.len() > 1;
+            if show_all {
+                for b in briefs {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(0x9ca3af))
+                            .child(b.clone()),
+                    );
+                }
+            } else {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(if briefs.is_empty() { rgb(0x7c8496) } else { rgb(0xa3aab8) })
+                        .child(div().pt(px(2.0)).child(icon(Icon::Sparkles, 11.5, 0x6b7280)))
+                        .child(div().flex_1().min_w_0().child(brief_text)),
+                );
+            }
+        }
+
+        col = col.child(
+            div()
+                .id(SharedString::from(format!("tool-group-{key_idx}")))
+                .w_full()
+                .min_w_0()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.toggle_item_expanded(key_idx, cx)),
+                )
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .text_color(rgb(0x8b92a5))
+                .hover(|s| s.text_color(rgb(0xd1d5db)))
+                .child(icon(
+                    if expanded { Icon::ChevronDown } else { Icon::ChevronRight },
+                    12.0,
+                    0x6b7280,
+                ))
+                .child(icon(Icon::Wrench, 12.0, 0x6b7280))
+                .child(summary)
+                .when(failed > 0, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xf87171))
+                            .child(format!("· {failed} failed")),
+                    )
+                }),
+        );
+
+        if expanded {
+            let mut list = div()
+                .w_full()
+                .min_w_0()
+                .pl_3()
+                .ml_1p5()
+                .border_l_1()
+                .border_color(rgb(0x242735))
+                .flex()
+                .flex_col()
+                .gap_1();
+            for &(ev_idx, call, res) in items {
+                let detail_key = 1_000_000 + ev_idx;
+                let detail_open = self.is_item_expanded(detail_key);
+                let (verb, target) = describe_tool_call(call);
+                let is_err = res.is_some_and(|r| r.is_error);
+                let (st_icon, st_col) = match res {
+                    None => (Icon::Loader, 0x6b7280),
+                    Some(r) if r.is_error => (Icon::AlertTriangle, 0xf87171),
+                    Some(_) => (Icon::Check, 0x34d399),
+                };
+                let mut row_box = div().w_full().min_w_0().flex().flex_col().gap_1();
+                row_box = row_box.child(
+                    div()
+                        .id(SharedString::from(format!("tool-item-{ev_idx}")))
+                        .w_full()
+                        .min_w_0()
+                        .py_0p5()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.toggle_item_expanded(detail_key, cx)
+                            }),
+                        )
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .hover(|s| s.text_color(rgb(0xe5e7eb)))
+                        .child(icon(st_icon, 11.5, st_col))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_err { rgb(0xfca5a5) } else { rgb(0x9ca3af) })
+                                .child(verb),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(0x6b7280))
+                                .child(target),
+                        ),
+                );
+                if detail_open {
+                    let mut detail = div()
+                        .w_full()
+                        .min_w_0()
+                        .pl_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x13151d))
+                        .border_1()
+                        .border_color(if is_err { rgba(0xef444444) } else { rgb(0x222532) })
+                        .flex()
+                        .flex_col()
+                        .gap_1();
+                    if !call.arguments_json.trim().is_empty() && call.arguments_json.trim() != "{}" {
+                        detail = detail.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0x7c8496))
+                                .child(call.arguments_json.clone()),
+                        );
+                    }
+                    if let Some(r) = res {
+                        detail = detail.child(
+                            div()
+                                .id(SharedString::from(format!("tool-out-{ev_idx}")))
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(200.0))
+                                .overflow_y_scroll()
+                                .text_size(px(11.0))
+                                .text_color(if r.is_error { rgb(0xfca5a5) } else { rgb(0x9ca3af) })
+                                .child(r.output.clone()),
+                        );
+                    }
+                    row_box = row_box.child(detail);
+                }
+                list = list.child(row_box);
+            }
+            col = col.child(list);
+        }
+
+        col.into_any_element()
+    }
+
     fn render_streaming_block(&self, stream: &ActiveStreamState, cx: &mut Context<Self>) -> impl IntoElement {
         let elapsed_s = stream.started_at.elapsed().as_secs_f32();
         let t = self.anim_epoch.elapsed().as_secs_f32();
@@ -801,50 +1099,20 @@ impl DiveApp {
         let content_shown = take_chars(&stream.content_full, stream.content_shown_chars);
         let is_answering = !content_shown.is_empty();
         let is_reasoning = !reasoning_shown.is_empty() && !is_answering;
-        let any_tool_running = stream.live_tools.iter().any(|t| t.result.is_none());
+        let running_tool = stream.live_tools.iter().rev().find(|lt| lt.result.is_none());
+        let elapsed_fmt = format_elapsed_compact(elapsed_s);
 
         let mut col = div().w_full().min_w_0().flex().flex_col().gap_2().px_1();
 
-        for (idx, tool) in stream.live_tools.iter().enumerate() {
-            let dur = tool
-                .completed_at
-                .map_or_else(|| tool.started_at.elapsed(), |d| d.duration_since(tool.started_at))
-                .as_secs_f32();
-            let row = match &tool.result {
-                None => div()
-                    .id(SharedString::from(format!("live-tool-{idx}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(rgb(0x93c5fd))
-                    .child(icon_rotated(Icon::Loader, 12.5, 0x60a5fa, spin_rad))
-                    .child(format!("Running {}", tool.call.name))
-                    .child(div().text_size(px(11.0)).text_color(rgb(0x6b7280)).child(format!("{dur:.1}s"))),
-                Some(res) => div()
-                    .id(SharedString::from(format!("live-tool-{idx}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(if res.is_error { rgb(0xf87171) } else { rgb(0x6b7280) })
-                    .child(icon(if res.is_error { Icon::AlertTriangle } else { Icon::Check }, 12.5, if res.is_error { 0xf87171 } else { 0x34d399 }))
-                    .child(format!("{} {}", res.name, if res.is_error { "failed" } else { "completed" }))
-                    .child(div().text_size(px(11.0)).text_color(rgb(0x525866)).child(format!("{dur:.1}s"))),
-            };
-            col = col.child(row);
-        }
-
+        // 1. Top status row (`Working for 12s` / `Thinking · 3.2s` / `Thought for 12.4s`)
         if !is_answering || !reasoning_shown.is_empty() {
             let expanded = stream.reasoning_expanded;
             let status = if is_answering {
-                format!("Thought for {elapsed_s:.1}s")
-            } else if any_tool_running {
-                format!("Working · {elapsed_s:.1}s")
+                format!("Thought for {elapsed_fmt}")
+            } else if !stream.live_tools.is_empty() || running_tool.is_some() {
+                format!("Working for {elapsed_fmt}")
             } else {
-                format!("Thinking · {elapsed_s:.1}s")
+                format!("Thinking · {elapsed_fmt}")
             };
             col = col.child(
                 div()
@@ -884,12 +1152,135 @@ impl DiveApp {
                                 .border_color(rgb(0x272a38))
                                 .text_xs()
                                 .text_color(rgb(0x9ca3af))
-                                .child(if is_reasoning { format!("{reasoning_shown}▍") } else { reasoning_shown }),
+                                .child(if is_reasoning { format!("{reasoning_shown}▍") } else { reasoning_shown.clone() }),
                         )
                     }),
             );
         }
 
+        // 2. Concise brief line showing what the agent is currently doing (explicit step brief or latest reasoning line)
+        let active_brief = stream
+            .step_briefs
+            .last()
+            .map(|b| (true, clip_one_line(b, 140)))
+            .or_else(|| extract_brief_snippet(&reasoning_shown, 140).map(|b| (false, b)));
+        if let Some((is_explicit, brief_text)) = active_brief {
+            if !stream.reasoning_expanded || is_explicit {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(if is_explicit { rgb(0xb0b7c6) } else { rgb(0x7c8496) })
+                        .child(div().pt(px(2.0)).child(icon(Icon::Sparkles, 11.5, 0x6b7280)))
+                        .child(div().flex_1().min_w_0().child(brief_text)),
+                );
+            }
+        }
+
+        // 3. Single merged, expandable live tool summary row
+        if !stream.live_tools.is_empty() {
+            let (summary, failed) = summarize_tool_calls(
+                stream
+                    .live_tools
+                    .iter()
+                    .map(|lt| (&lt.call, lt.result.as_ref())),
+            );
+            let tools_expanded = stream.tools_expanded;
+            let running_suffix = running_tool.map(|rt| {
+                let (verb, target) = describe_tool_call(&rt.call);
+                let dur = rt.started_at.elapsed().as_secs_f32();
+                format!("{verb} {target} ({dur:.1}s)")
+            });
+
+            col = col.child(
+                div()
+                    .id("live-tools-group-toggle")
+                    .w_full()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        if let Some(s) = &mut this.streaming {
+                            s.tools_expanded = !s.tools_expanded;
+                        }
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(rgb(0x9ca3af))
+                    .hover(|s| s.text_color(rgb(0xe5e7eb)))
+                    .child(icon(if tools_expanded { Icon::ChevronDown } else { Icon::ChevronRight }, 12.0, 0x6b7280))
+                    .child(if running_tool.is_some() {
+                        icon_rotated(Icon::Loader, 12.0, 0x60a5fa, spin_rad)
+                    } else {
+                        icon(Icon::Wrench, 12.0, 0x6b7280)
+                    })
+                    .child(summary)
+                    .when(failed > 0, |el| {
+                        el.child(div().text_size(px(11.0)).text_color(rgb(0xf87171)).child(format!("· {failed} failed")))
+                    })
+                    .when_some(running_suffix, |el, s| {
+                        el.child(div().flex_1().min_w_0().truncate().text_color(rgb(0x93c5fd)).child(format!("· {s}")))
+                    }),
+            );
+
+            if tools_expanded {
+                let mut list = div()
+                    .w_full()
+                    .min_w_0()
+                    .pl_3()
+                    .ml_1p5()
+                    .border_l_1()
+                    .border_color(rgb(0x242735))
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                for (idx, lt) in stream.live_tools.iter().enumerate() {
+                    let (verb, target) = describe_tool_call(&lt.call);
+                    let dur = lt
+                        .completed_at
+                        .map_or_else(|| lt.started_at.elapsed(), |d| d.duration_since(lt.started_at))
+                        .as_secs_f32();
+                    let is_err = lt.result.as_ref().is_some_and(|r| r.is_error);
+                    let st_el = match &lt.result {
+                        None => icon_rotated(Icon::Loader, 11.5, 0x60a5fa, spin_rad),
+                        Some(r) if r.is_error => icon(Icon::AlertTriangle, 11.5, 0xf87171),
+                        Some(_) => icon(Icon::Check, 11.5, 0x34d399),
+                    };
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("live-tool-row-{idx}")))
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .child(st_el)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_err { rgb(0xfca5a5) } else { rgb(0x9ca3af) })
+                                    .child(verb),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().text_color(rgb(0x6b7280)).child(target))
+                            .child(div().flex_shrink_0().text_size(px(10.5)).text_color(rgb(0x525866)).child(format!("{dur:.1}s"))),
+                    );
+                }
+                col = col.child(list);
+            }
+        }
+
+        // 4. Streaming final answer
         if is_answering {
             let caret = div().w(px(2.0)).h(px(13.0)).rounded_full().opacity(caret_alpha).bg(rgb(0x60a5fa));
             let text_el = div().w_full().min_w_0().text_sm().text_color(rgb(0xe5e7eb)).child(content_shown);
@@ -1221,121 +1612,19 @@ impl DiveApp {
                 };
                 self.wrap_hover_meta(SharedString::from(format!("msg-hover-asst-{idx}")), idx, content, *timestamp, false, body, cx)
             }
-            ThreadEvent::ToolInvoked { call, .. } if standard => div()
+            ThreadEvent::ToolInvoked { .. } => div().into_any_element(),
+            ThreadEvent::ToolCompleted { result, .. } => div()
                 .w_full()
                 .min_w_0()
-                .overflow_hidden()
-                .p_3()
-                .rounded_lg()
-                .bg(rgb(0x14161e))
-                .border_1()
-                .border_color(rgb(0x232735))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0x93c5fd)).child(format!("Tool · {}", call.name)))
-                .child(div().w_full().min_w_0().text_xs().text_color(rgb(0x9ca3af)).child(call.arguments_json.clone()))
+                .px_1()
+                .text_xs()
+                .text_color(if result.is_error { rgb(0xf87171) } else { rgb(0x6b7280) })
+                .child(format!(
+                    "{} {}",
+                    result.name,
+                    if result.is_error { "failed" } else { "completed" }
+                ))
                 .into_any_element(),
-            ThreadEvent::ToolInvoked { call, .. } => {
-                let expanded = self.is_item_expanded(idx);
-                div()
-                    .id(SharedString::from(format!("subtle-call-{idx}")))
-                    .w_full()
-                    .min_w_0()
-                    .px_1()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.toggle_item_expanded(idx, cx)))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(rgb(0x6b7280))
-                            .hover(|s| s.text_color(rgb(0x9ca3af)))
-                            .child(icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, 12.0, 0x6b7280))
-                            .child(format!("Ran {}", call.name)),
-                    )
-                    .when(expanded, |el| el.child(div().w_full().min_w_0().pl_3().border_l_1().border_color(rgb(0x242735)).text_xs().text_color(rgb(0x9ca3af)).child(call.arguments_json.clone())))
-                    .into_any_element()
-            }
-            ThreadEvent::ToolCompleted { result, .. } if standard => div()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .p_3()
-                .rounded_lg()
-                .bg(rgb(0x12141b))
-                .border_1()
-                .border_color(if result.is_error { rgba(0xef444444) } else { rgba(0x10b98133) })
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if result.is_error { rgb(0xfca5a5) } else { rgb(0x6ee7b7) })
-                        .child(format!("{} · {}", result.name, if result.is_error { "error" } else { "completed" })),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("std-out-{idx}")))
-                        .w_full()
-                        .min_w_0()
-                        .max_h(px(220.0))
-                        .overflow_y_scroll()
-                        .text_xs()
-                        .text_color(rgb(0x9ca3af))
-                        .child(result.output.clone()),
-                )
-                .into_any_element(),
-            ThreadEvent::ToolCompleted { result, .. } => {
-                let expanded = self.is_item_expanded(idx);
-                div()
-                    .id(SharedString::from(format!("subtle-res-{idx}")))
-                    .w_full()
-                    .min_w_0()
-                    .px_1()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.toggle_item_expanded(idx, cx)))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(if result.is_error { rgb(0xf87171) } else { rgb(0x6b7280) })
-                            .hover(|s| s.text_color(rgb(0x9ca3af)))
-                            .child(icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, 12.0, if result.is_error { 0xf87171 } else { 0x6b7280 }))
-                            .child(format!("{} {}", result.name, if result.is_error { "failed" } else { "completed" })),
-                    )
-                    .when(expanded, |el| {
-                        el.child(
-                            div()
-                                .id(SharedString::from(format!("subtle-out-{idx}")))
-                                .w_full()
-                                .min_w_0()
-                                .max_h(px(220.0))
-                                .overflow_y_scroll()
-                                .pl_3()
-                                .border_l_1()
-                                .border_color(if result.is_error { rgba(0xef444455) } else { rgb(0x242735) })
-                                .text_xs()
-                                .text_color(rgb(0x9ca3af))
-                                .child(result.output.clone()),
-                        )
-                    })
-                    .into_any_element()
-            }
             ThreadEvent::ReasoningDelta { delta, .. } => div()
                 .when(!standard, |el| el.px_1())
                 .text_xs()
