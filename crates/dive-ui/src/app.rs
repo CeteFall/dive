@@ -91,6 +91,15 @@ enum MessageStyle {
     Subtle,
 }
 
+/// Sidebar session organization mode, configured in Settings -> General -> Sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarViewMode {
+    /// Group sessions under collapsible project folders (plus No Project).
+    Projects,
+    /// Unified chronological list across all projects and No Project.
+    Sessions,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuAnchor {
     Sidebar,
@@ -363,7 +372,7 @@ pub struct DiveApp {
     sidebar_open: bool,
     sidebar_width_px: f32,
     sidebar_anim: Option<(f32, f32, Instant)>,
-    group_by_project: bool,
+    sidebar_view_mode: SidebarViewMode,
     collapsed_projects: HashSet<String>,
     show_archived: bool,
     thread_menu: Option<(ThreadId, MenuAnchor)>,
@@ -482,7 +491,7 @@ impl DiveApp {
             sidebar_open: true,
             sidebar_width_px: SIDEBAR_FULL_WIDTH,
             sidebar_anim: None,
-            group_by_project: false,
+            sidebar_view_mode: SidebarViewMode::Projects,
             collapsed_projects: HashSet::new(),
             show_archived: false,
             thread_menu: None,
@@ -2310,7 +2319,7 @@ impl DiveApp {
                 threads_col = threads_col.child(div().h(px(6.0)));
             }
 
-            if self.group_by_project {
+            if self.sidebar_view_mode == SidebarViewMode::Projects {
                 // Grouped by project: show every registered project + any unregistered folder + No Project.
                 let mut seen_paths: HashSet<String> = HashSet::new();
                 for proj in &self.runtime_settings.projects {
@@ -2664,7 +2673,7 @@ impl DiveApp {
                             .child("Dive"),
                     ),
             )
-            // Minimal Sessions header with quick icon actions (group by project + add project)
+            // Calm sidebar section header (view mode is configured in Settings -> General -> Sidebar)
             .child(
                 div()
                     .flex_shrink_0()
@@ -2679,69 +2688,31 @@ impl DiveApp {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(0x6b7280))
-                            .child(if self.group_by_project {
-                                "Projects"
-                            } else {
-                                "Sessions"
+                            .child(match self.sidebar_view_mode {
+                                SidebarViewMode::Projects => "Projects",
+                                SidebarViewMode::Sessions => "Sessions",
                             }),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .id("sidebar-toggle-grouping")
-                                    .size(px(22.0))
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .bg(if self.group_by_project {
-                                        rgb(0x1d2230)
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .hover(|s| s.bg(rgb(0x1a1d27)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.group_by_project = !this.group_by_project;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(icon(
-                                        Icon::Folder,
-                                        12.5,
-                                        if self.group_by_project {
-                                            0x60a5fa
-                                        } else {
-                                            0x6b7280
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("sidebar-add-project")
-                                    .size(px(22.0))
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x1a1d27)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.open_add_project_picker(cx);
-                                        }),
-                                    )
-                                    .child(icon(Icon::FolderPlus, 12.5, 0x6b7280)),
-                            ),
-                    ),
+                    .when(self.sidebar_view_mode == SidebarViewMode::Projects, |el| {
+                        el.child(
+                            div()
+                                .id("sidebar-add-project")
+                                .size(px(22.0))
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x1a1d27)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_add_project_picker(cx);
+                                    }),
+                                )
+                                .child(icon(Icon::Plus, 13.0, 0x8b92a5)),
+                        )
+                    }),
             )
             // Unified or Project-grouped sessions list (all projects always visible)
             .child(
@@ -4652,6 +4623,41 @@ impl DiveApp {
                 .child(label)
         };
 
+        let sidebar_view_btn = |mode: SidebarViewMode, label: &'static str, cx: &mut Context<Self>| {
+            let selected = self.sidebar_view_mode == mode;
+            div()
+                .id(SharedString::from(format!("sidebar-view-{label}")))
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if selected {
+                    rgb(0x252a38)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(if selected { rgb(0x252a38) } else { rgb(0x1a1d27) }))
+                .text_xs()
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected {
+                    rgb(0xf3f4f6)
+                } else {
+                    rgb(0x9ca3af)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.sidebar_view_mode = mode;
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
+
         div()
             .flex()
             .flex_col()
@@ -4795,7 +4801,7 @@ impl DiveApp {
                             .border_color(rgb(0x232632))
                             .flex()
                             .flex_col()
-                            // Row 1: Project grouping
+                            // Row 1: Sidebar view (Projects vs Sessions)
                             .child(
                                 div()
                                     .px_4()
@@ -4819,27 +4825,36 @@ impl DiveApp {
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(0xf3f4f6))
-                                                    .child("Project grouping"),
+                                                    .child("Sidebar view"),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(rgb(0x6b7280))
-                                                    .child("Group sessions under collapsible project folders; turn off to mix all sessions together."),
+                                                    .child("Projects groups sessions under project folders; Sessions shows a flat unified list."),
                                             ),
                                     )
                                     .child(
-                                        Self::render_pill_switch(
-                                            "toggle-project-grouping",
-                                            self.group_by_project,
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.group_by_project = !this.group_by_project;
-                                                cx.notify();
-                                            }),
-                                        ),
+                                        div()
+                                            .flex_shrink_0()
+                                            .p_0p5()
+                                            .rounded_lg()
+                                            .bg(rgb(0x101218))
+                                            .border_1()
+                                            .border_color(rgb(0x222532))
+                                            .flex()
+                                            .flex_row()
+                                            .gap_0p5()
+                                            .child(sidebar_view_btn(
+                                                SidebarViewMode::Projects,
+                                                "Projects",
+                                                cx,
+                                            ))
+                                            .child(sidebar_view_btn(
+                                                SidebarViewMode::Sessions,
+                                                "Sessions",
+                                                cx,
+                                            )),
                                     ),
                             )
                             // Row 2: Show sidebar
