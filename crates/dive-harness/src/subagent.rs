@@ -11,7 +11,7 @@ use dive_sandbox::{JobRegistry, SandboxPolicy, SandboxRunner};
 use dive_store::{EventStore, SqliteStore};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -39,6 +39,7 @@ struct SubagentEntry {
     cancel: CancelSignal,
     done: Arc<Notify>,
     state: Arc<Mutex<SubagentState>>,
+    notified_done: AtomicBool,
 }
 
 /// Registry tracking background subagents spawned during a parent agent session.
@@ -77,6 +78,36 @@ impl SubagentRegistry {
             .unwrap_or_default();
         items.sort_by_key(|a| a.started_at);
         items
+    }
+
+    /// Atomically collects one-shot completion notices for background subagents that finished
+    /// since the last check (and were not already collected via `subagent_output`).
+    pub fn take_completed_notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        for item in self.list() {
+            let st = item
+                .state
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or(SubagentState::Running);
+            let status_text = match st {
+                SubagentState::Running => continue,
+                SubagentState::Completed { elapsed_secs, .. } => {
+                    let steps = item.steps_seen.load(Ordering::Relaxed);
+                    format!("completed ({elapsed_secs:.1}s, {steps} steps)")
+                }
+                SubagentState::Failed { elapsed_secs, .. } => {
+                    format!("failed ({elapsed_secs:.1}s)")
+                }
+            };
+            if !item.notified_done.swap(true, Ordering::AcqRel) {
+                notices.push(format!(
+                    "{} ({}) {status_text} — call `subagent_output` to collect",
+                    item.id, item.mode
+                ));
+            }
+        }
+        notices
     }
 }
 
@@ -250,14 +281,15 @@ impl SubagentOutputTool {
     }
 }
 
-/// Register the isolated `subagent` and `subagent_output` tools sharing a `SubagentRegistry`.
+/// Register the isolated `subagent` and `subagent_output` tools sharing a `SubagentRegistry`,
+/// returning the registry so `HarnessEngine` can emit automatic background completion notices.
 pub fn register_subagent_tool(
     registry: &mut ToolRegistry,
     provider: Arc<dyn ModelProvider>,
     sandbox: Arc<dyn SandboxRunner>,
     model: impl Into<String>,
     reasoning_effort: ReasoningEffort,
-) {
+) -> Arc<SubagentRegistry> {
     let sub_registry = Arc::new(SubagentRegistry::new());
     registry.register(Arc::new(SubagentTool::with_registry(
         provider,
@@ -266,7 +298,8 @@ pub fn register_subagent_tool(
         reasoning_effort,
         sub_registry.clone(),
     )));
-    registry.register(Arc::new(SubagentOutputTool::new(sub_registry)));
+    registry.register(Arc::new(SubagentOutputTool::new(sub_registry.clone())));
+    sub_registry
 }
 
 #[async_trait]
@@ -351,7 +384,18 @@ impl Tool for SubagentTool {
             Some(other) => {
                 return Err(format!("invalid reasoning_effort `{other}`"));
             }
-            None => self.default_reasoning_effort,
+            None => {
+                // Step background subagents down one notch by default for faster parallel turnaround.
+                if run_in_background {
+                    match self.default_reasoning_effort {
+                        ReasoningEffort::Max => ReasoningEffort::High,
+                        ReasoningEffort::High => ReasoningEffort::Medium,
+                        other => other,
+                    }
+                } else {
+                    self.default_reasoning_effort
+                }
+            }
         };
 
         let (child_engine, thread_id, child_policy) =
@@ -375,6 +419,7 @@ impl Tool for SubagentTool {
                 cancel: cancel.clone(),
                 done: done.clone(),
                 state: state.clone(),
+                notified_done: AtomicBool::new(false),
             });
             self.registry.insert(entry.clone());
 
@@ -546,6 +591,7 @@ impl Tool for SubagentOutputTool {
             .ok_or_else(|| format!("unknown background subagent `{sub_id}`"))?;
 
         if args["cancel"].as_bool().unwrap_or(false) {
+            entry.notified_done.store(true, Ordering::Release);
             entry.cancel.cancel();
             return Ok(format!("Cancellation requested for subagent {sub_id}."));
         }
@@ -564,8 +610,14 @@ impl Tool for SubagentOutputTool {
                 .map(|g| g.clone())
                 .unwrap_or(SubagentState::Running);
             match snapshot {
-                SubagentState::Completed { output, .. } => return Ok(output),
-                SubagentState::Failed { error, .. } => return Err(error),
+                SubagentState::Completed { output, .. } => {
+                    entry.notified_done.store(true, Ordering::Release);
+                    return Ok(output);
+                }
+                SubagentState::Failed { error, .. } => {
+                    entry.notified_done.store(true, Ordering::Release);
+                    return Err(error);
+                }
                 SubagentState::Running => {
                     let now = Instant::now();
                     if now >= deadline {

@@ -207,9 +207,9 @@ fn event_payload(ev: &Value) -> &Value {
 
 fn parse_ts(v: &Value) -> Option<DateTime<Utc>> {
     let payload = event_payload(v);
-    let s = v["created_at"]
+    let s = payload["timestamp"]
         .as_str()
-        .or_else(|| payload["timestamp"].as_str())
+        .or_else(|| v["created_at"].as_str())
         .or_else(|| v["timestamp"].as_str())?;
     DateTime::parse_from_rfc3339(s)
         .ok()

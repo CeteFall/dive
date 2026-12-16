@@ -219,9 +219,9 @@ impl WhaleDaemon {
         let provider: Arc<dyn ModelProvider> = llm.clone();
         let sandbox: Arc<dyn dive_sandbox::SandboxRunner> = Arc::new(LocalProcessSandbox);
         let mut registry = ToolRegistry::new();
-        register_default_tools_with_jobs(&mut registry, jobs);
+        register_default_tools_with_jobs(&mut registry, jobs.clone());
         register_web_tools(&mut registry, provider.clone());
-        register_subagent_tool(
+        let subagents = register_subagent_tool(
             &mut registry,
             provider.clone(),
             sandbox.clone(),
@@ -238,7 +238,9 @@ impl WhaleDaemon {
                 build_agent_system_prompt(worktree_root, None),
                 deepseek.default_model.clone(),
             )
-            .with_reasoning_effort(reasoning_effort),
+            .with_reasoning_effort(reasoning_effort)
+            .with_job_registry(jobs)
+            .with_subagent_registry(subagents),
         );
         (llm, harness)
     }

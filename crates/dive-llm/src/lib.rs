@@ -7,7 +7,7 @@ pub use repair::repair_tool_arguments_json;
 pub use sse::{AnthropicSseAccumulator, SseAccumulator};
 
 use async_trait::async_trait;
-use dive_proto::{InferenceMessage, InferenceResponse, ReasoningEffort, TokenUsage};
+use dive_proto::{InferenceMessage, InferenceResponse, ReasoningEffort, TokenUsage, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -49,6 +49,10 @@ pub enum StreamDelta {
     Content(String),
     CacheHitTokens(u32),
     Usage(TokenUsage),
+    /// Emitted as soon as a tool call's name and JSON arguments are finalized in the stream
+    /// (before `[DONE]` / `message_stop`), allowing read-only tools to begin executing while
+    /// subsequent tool calls are still streaming.
+    ToolCallReady(ToolCall),
 }
 
 #[async_trait]
@@ -703,5 +707,54 @@ mod tests {
         assert_eq!(usage.prompt_tokens, 10000);
         assert_eq!(usage.completion_tokens, 42);
         assert_eq!(usage.cache_hit_tokens, 8192);
+    }
+
+    #[test]
+    fn sse_accumulators_emit_tool_call_ready_before_stream_ends() {
+        // 1. OpenAI SSE: emits index 0 ready as soon as index 1 starts streaming.
+        let mut oa = SseAccumulator::new("deepseek-flash");
+        let d1 = oa
+            .feed_sse_line(
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#,
+            )
+            .unwrap();
+        assert!(d1.is_empty());
+        let d2 = oa
+            .feed_sse_line(
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","function":{"name":"read_file","arguments":"{\"path\":\"b.rs\"}"}}]}}]}"#,
+            )
+            .unwrap();
+        assert_eq!(d2.len(), 1);
+        match &d2[0] {
+            StreamDelta::ToolCallReady(tc) => {
+                assert_eq!(tc.id, "c0");
+                assert_eq!(tc.name, "read_file");
+                assert_eq!(tc.arguments_json, r#"{"path":"a.rs"}"#);
+            }
+            other => panic!("expected ToolCallReady, got {other:?}"),
+        }
+
+        // 2. Anthropic SSE: emits ToolCallReady on content_block_stop.
+        let mut ant = AnthropicSseAccumulator::new("claude-sonnet");
+        ant.feed_sse_line(
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"search_text"}}"#,
+        )
+        .unwrap();
+        ant.feed_sse_line(
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"main\"}"}}"#,
+        )
+        .unwrap();
+        let stop = ant
+            .feed_sse_line(r#"data: {"type":"content_block_stop","index":0}"#)
+            .unwrap();
+        assert_eq!(stop.len(), 1);
+        match &stop[0] {
+            StreamDelta::ToolCallReady(tc) => {
+                assert_eq!(tc.id, "toolu_1");
+                assert_eq!(tc.name, "search_text");
+                assert_eq!(tc.arguments_json, r#"{"query":"main"}"#);
+            }
+            other => panic!("expected ToolCallReady, got {other:?}"),
+        }
     }
 }

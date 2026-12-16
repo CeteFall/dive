@@ -119,12 +119,116 @@ fn shell_command_spec(cmd: String, cwd: std::path::PathBuf) -> CommandSpec {
     #[cfg(windows)]
     let (program, args) = ("cmd".to_string(), vec!["/C".to_string(), cmd]);
     #[cfg(not(windows))]
-    let (program, args) = ("/bin/sh".to_string(), vec!["-c".to_string(), cmd]);
+    let (program, args) = {
+        static SHELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        let sh = *SHELL.get_or_init(|| {
+            if Path::new("/bin/bash").exists() {
+                "/bin/bash"
+            } else {
+                "/bin/sh"
+            }
+        });
+        (sh.to_string(), vec!["-c".to_string(), cmd])
+    };
+    let mut extra_env = BTreeMap::new();
+    // Standard Unix non-interactive hints so CLI tools natively disable ANSI/pagers without
+    // post-hoc output mangling.
+    for (k, v) in [("NO_COLOR", "1"), ("PAGER", "cat"), ("GIT_PAGER", "cat")] {
+        if std::env::var_os(k).is_none() {
+            extra_env.insert(k.to_string(), v.to_string());
+        }
+    }
     CommandSpec {
         program,
         args,
         cwd,
-        extra_env: BTreeMap::new(),
+        extra_env,
+    }
+}
+
+/// Applies `old_str -> new_str` to `content`. Tries exact substring matching first; when
+/// `replace_all` is false and exact matching finds 0 hits, falls back to a strictly unique
+/// trailing-whitespace/CRLF-normalized line-span match.
+fn apply_string_replacement(
+    content: &str,
+    old_str: &str,
+    new_str: &str,
+    replace_all: bool,
+    rel_label: &str,
+) -> Result<(String, usize), String> {
+    let count = content.matches(old_str).count();
+    if count > 0 {
+        if count > 1 && !replace_all {
+            return Err(format!(
+                "`old_string` matched {count} locations in {rel_label}; include more surrounding context or pass `replace_all: true`"
+            ));
+        }
+        return if replace_all {
+            Ok((content.replace(old_str, new_str), count))
+        } else {
+            Ok((content.replacen(old_str, new_str, 1), 1))
+        };
+    }
+    if replace_all {
+        return Err(format!("`old_string` not found in {rel_label}"));
+    }
+
+    // Trailing-whitespace & CRLF normalized unique line-window fallback.
+    let needle_had_trailing_nl = old_str.ends_with('\n');
+    let needle_lines: Vec<&str> = old_str
+        .strip_suffix('\n')
+        .unwrap_or(old_str)
+        .split('\n')
+        .map(|l| l.trim_end_matches([' ', '\t', '\r']))
+        .collect();
+    if needle_lines.is_empty() {
+        return Err(format!("`old_string` not found in {rel_label}"));
+    }
+
+    let mut content_lines: Vec<(usize, usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in content.split_inclusive('\n') {
+        let end_with_nl = offset + raw_line.len();
+        let without_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let end_no_nl = offset + without_nl.len();
+        let norm = without_nl.trim_end_matches([' ', '\t', '\r']);
+        content_lines.push((offset, end_no_nl, end_with_nl, norm));
+        offset = end_with_nl;
+    }
+
+    if content_lines.len() < needle_lines.len() {
+        return Err(format!("`old_string` not found in {rel_label}"));
+    }
+
+    let mut matched_spans: Vec<(usize, usize)> = Vec::new();
+    let win_len = needle_lines.len();
+    for start_idx in 0..=content_lines.len() - win_len {
+        let all_match = (0..win_len).all(|j| content_lines[start_idx + j].3 == needle_lines[j]);
+        if all_match {
+            let span_start = content_lines[start_idx].0;
+            let last = content_lines[start_idx + win_len - 1];
+            let span_end = if needle_had_trailing_nl {
+                last.2
+            } else {
+                last.1
+            };
+            matched_spans.push((span_start, span_end));
+        }
+    }
+
+    match matched_spans.as_slice() {
+        [(start, end)] => {
+            let mut updated = String::with_capacity(content.len() + new_str.len());
+            updated.push_str(&content[..*start]);
+            updated.push_str(new_str);
+            updated.push_str(&content[*end..]);
+            Ok((updated, 1))
+        }
+        [] => Err(format!("`old_string` not found in {rel_label}")),
+        many => Err(format!(
+            "`old_string` matched {} locations (whitespace-normalized) in {rel_label}; include more surrounding context",
+            many.len()
+        )),
     }
 }
 
@@ -285,24 +389,11 @@ impl Tool for EditFileTool {
             .await
             .map_err(|e| format!("failed to read {rel}: {e}"))?;
 
-        let count = content.matches(old_str).count();
-        if count == 0 {
-            return Err(format!("`old_string` not found in {rel}"));
-        }
-        if count > 1 && !replace_all {
-            return Err(format!(
-                "`old_string` matched {count} locations in {rel}; include more surrounding context or pass `replace_all: true`"
-            ));
-        }
-        let updated = if replace_all {
-            content.replace(old_str, new_str)
-        } else {
-            content.replacen(old_str, new_str, 1)
-        };
+        let (updated, replaced) =
+            apply_string_replacement(&content, old_str, new_str, replace_all, rel)?;
         tokio::fs::write(&resolved, &updated)
             .await
             .map_err(|e| format!("failed to write {rel}: {e}"))?;
-        let replaced = if replace_all { count } else { 1 };
         Ok(format!("edited {rel} ({replaced} replacement(s))"))
     }
 }
@@ -318,7 +409,7 @@ impl Tool for MultiEditTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "multi_edit".into(),
-            description: "Apply multiple targeted string replacements atomically across one or more existing UTF-8 files inside the active worktree. All edits are validated in memory first; if any edit fails, zero files are modified. Prefer this over shell `python3`/`sed` patching when changing multiple hunks or files at once.".into(),
+            description: "Apply multiple targeted string replacements atomically across one or more UTF-8 files inside the active worktree (use `old_string: \"\"` to create a new file). All edits are validated in memory first; if any edit fails, zero files are modified. Prefer this over shell `python3`/`sed` patching when changing multiple hunks or files at once.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -363,8 +454,7 @@ impl Tool for MultiEditTool {
                 .ok_or_else(|| format!("edits[{idx}]: missing non-empty string `path`"))?;
             let old_str = item["old_string"]
                 .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("edits[{idx}] ({rel}): missing non-empty `old_string`"))?;
+                .ok_or_else(|| format!("edits[{idx}] ({rel}): missing string `old_string`"))?;
             let new_str = item["new_string"]
                 .as_str()
                 .ok_or_else(|| format!("edits[{idx}] ({rel}): missing string `new_string`"))?;
@@ -375,6 +465,17 @@ impl Tool for MultiEditTool {
                 .resolve_contained_path(Path::new(rel))
                 .map_err(|e| format!("edits[{idx}] ({rel}): {e}"))?;
 
+            if old_str.is_empty() {
+                if buffers.contains_key(&resolved) || resolved.exists() {
+                    return Err(format!(
+                        "edits[{idx}] ({rel}): `old_string` must be non-empty for existing files (aborted; 0 files modified)"
+                    ));
+                }
+                buffers.insert(resolved.clone(), (rel.to_string(), new_str.to_string(), 1));
+                total_replacements += 1;
+                continue;
+            }
+
             if !buffers.contains_key(&resolved) {
                 let content = tokio::fs::read_to_string(&resolved)
                     .await
@@ -383,31 +484,23 @@ impl Tool for MultiEditTool {
             }
 
             let (_, content, file_replacements) = buffers.get_mut(&resolved).unwrap();
-            let count = content.matches(old_str).count();
-            if count == 0 {
-                return Err(format!(
-                    "edits[{idx}] ({rel}): `old_string` not found (aborted; 0 files modified)"
-                ));
-            }
-            if count > 1 && !replace_all {
-                return Err(format!(
-                    "edits[{idx}] ({rel}): `old_string` matched {count} locations; include more surrounding context or pass `replace_all: true` (aborted; 0 files modified)"
-                ));
-            }
-            if replace_all {
-                *content = content.replace(old_str, new_str);
-                *file_replacements += count;
-                total_replacements += count;
-            } else {
-                *content = content.replacen(old_str, new_str, 1);
-                *file_replacements += 1;
-                total_replacements += 1;
-            }
+            let (updated, replaced) =
+                apply_string_replacement(content, old_str, new_str, replace_all, rel).map_err(
+                    |err| format!("edits[{idx}] ({rel}): {err} (aborted; 0 files modified)"),
+                )?;
+            *content = updated;
+            *file_replacements += replaced;
+            total_replacements += replaced;
         }
 
         // Phase 2: commit all validated file buffers to disk.
         let mut per_file_summary = Vec::with_capacity(buffers.len());
         for (resolved, (rel, updated, count)) in &buffers {
+            if let Some(parent) = resolved.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| format!("failed to create parent dirs for {rel}: {e}"))?;
+            }
             tokio::fs::write(resolved, updated)
                 .await
                 .map_err(|e| format!("failed to write {rel}: {e}"))?;
@@ -1546,24 +1639,56 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool
 }
 
 /// Conservative classifier for shell commands that are strictly read-only and safe to execute
-/// concurrently with other read-only tools. Rejects redirection, chaining, subshells, and mutators.
+/// concurrently with other read-only tools. Rejects redirection, subshells, backgrounding, and
+/// mutators, while permitting `&&` chains of `cd <dir>` and read-only inspection pipelines.
 pub(crate) fn is_read_only_shell_command(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty()
         || trimmed.contains('>')
         || trimmed.contains('<')
         || trimmed.contains(';')
-        || trimmed.contains("&&")
         || trimmed.contains("||")
-        || trimmed.contains('&')
         || trimmed.contains('`')
         || trimmed.contains("$(")
         || trimmed.contains('\n')
     {
         return false;
     }
-    // Single pipes (`|`) are safe only if EVERY segment is strictly read-only.
-    trimmed.split('|').all(is_read_only_shell_segment)
+    // Reject single `&` (backgrounding) while allowing `&&` (logical AND chaining).
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        i += 1;
+    }
+
+    // Every `&&`-separated clause must be either `cd <dir>` or a strictly read-only pipe.
+    let mut has_non_cd = false;
+    for clause in trimmed.split("&&") {
+        let clause = clause.trim();
+        if clause.is_empty() {
+            return false;
+        }
+        if is_simple_cd(clause) {
+            continue;
+        }
+        if !clause.split('|').all(is_read_only_shell_segment) {
+            return false;
+        }
+        has_non_cd = true;
+    }
+    has_non_cd
+}
+
+fn is_simple_cd(clause: &str) -> bool {
+    let mut parts = clause.split_whitespace();
+    matches!(parts.next(), Some("cd")) && parts.next().is_some() && parts.next().is_none()
 }
 
 fn is_read_only_shell_segment(seg: &str) -> bool {
@@ -1578,7 +1703,18 @@ fn is_read_only_shell_segment(seg: &str) -> bool {
     match bin {
         "rg" | "grep" | "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "which" | "uname"
         | "stat" | "file" | "tree" | "du" | "df" | "realpath" | "dirname" | "basename" | "env"
-        | "printenv" | "echo" | "sort" | "uniq" | "cut" => true,
+        | "printenv" | "echo" | "sort" | "uniq" | "cut" | "readelf" | "llvm-readelf"
+        | "objdump" | "llvm-objdump" | "nm" | "llvm-nm" | "addr2line" | "llvm-addr2line"
+        | "strings" | "size" | "sha256sum" | "shasum" | "md5" | "otool" | "lsof" | "ps"
+        | "pgrep" | "xxd" | "hexdump" | "od" => true,
+        "sed" => {
+            let args: Vec<&str> = parts.collect();
+            let has_quiet = args.iter().any(|&a| a == "-n" || a == "--quiet");
+            let has_inplace = args
+                .iter()
+                .any(|&a| a == "-i" || a.starts_with("-i") || a.starts_with("--in-place"));
+            has_quiet && !has_inplace
+        }
         "find" => !parts.any(|a| {
             matches!(
                 a,
@@ -1638,6 +1774,12 @@ mod tests {
         assert!(is_read_only_shell_command("git -C sub diff HEAD~1"));
         assert!(is_read_only_shell_command("rg foo crates | wc -l"));
         assert!(is_read_only_shell_command("find src -name '*.rs'"));
+        assert!(is_read_only_shell_command("cd crates && rg foo | head -20"));
+        assert!(is_read_only_shell_command("sed -n '1,20p' src/main.rs"));
+        assert!(is_read_only_shell_command(
+            "readelf -h target/kernel.elf && nm target/kernel.elf | grep _start"
+        ));
+        assert!(!is_read_only_shell_command("sed -i 's/a/b/' src/main.rs"));
         assert!(!is_read_only_shell_command("git status > out.txt"));
         assert!(!is_read_only_shell_command("git status && rm -rf tmp"));
         assert!(!is_read_only_shell_command("git checkout main"));
@@ -1646,6 +1788,75 @@ mod tests {
         assert!(!is_read_only_shell_command("cargo test --workspace"));
         assert!(contains_ascii_case_insensitive(b"Hello World", b"world"));
         assert!(!contains_ascii_case_insensitive(b"Hello World", b"rust"));
+    }
+
+    #[tokio::test]
+    async fn edit_file_tolerates_trailing_whitespace_and_multi_edit_creates_new_file() {
+        let dir = std::env::temp_dir().join(format!("dive-edit-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Source has CRLF and trailing spaces on line 2.
+        std::fs::write(
+            dir.join("src.rs"),
+            "fn alpha() {\r\n    let x = 1;   \r\n}\r\n",
+        )
+        .unwrap();
+
+        let policy = SandboxPolicy::strict(dir.clone());
+        let sandbox = LocalProcessSandbox;
+        let ctx = ToolContext {
+            policy: &policy,
+            sandbox: &sandbox,
+        };
+
+        // Model passes clean LF without trailing spaces — should match uniquely via fallback.
+        let out = EditFileTool
+            .execute(
+                &ctx,
+                json!({
+                    "path": "src.rs",
+                    "old_string": "fn alpha() {\n    let x = 1;\n}",
+                    "new_string": "fn alpha() {\n    let x = 2;\n}"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("1 replacement(s)"));
+        let updated = std::fs::read_to_string(dir.join("src.rs")).unwrap();
+        assert!(updated.contains("let x = 2;"));
+
+        // multi_edit creates a brand new file when old_string is empty and edits an existing one.
+        let multi_out = MultiEditTool
+            .execute(
+                &ctx,
+                json!({
+                    "edits": [
+                        {
+                            "path": "nested/new_mod.rs",
+                            "old_string": "",
+                            "new_string": "pub fn created() -> i32 { 7 }\n"
+                        },
+                        {
+                            "path": "src.rs",
+                            "old_string": "let x = 2;",
+                            "new_string": "let x = 99;"
+                        }
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(multi_out.contains("applied 2 replacement(s) across 2 file(s)"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("nested/new_mod.rs")).unwrap(),
+            "pub fn created() -> i32 { 7 }\n"
+        );
+        assert!(
+            std::fs::read_to_string(dir.join("src.rs"))
+                .unwrap()
+                .contains("let x = 99;")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

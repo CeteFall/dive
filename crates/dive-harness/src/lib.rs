@@ -17,7 +17,7 @@ use dive_proto::{
     ImageAttachment, InferenceMessage, ModelRole, ReasoningEffort, ThreadEvent, ThreadId, ToolCall,
     ToolResult, TurnId, TurnStreamChunk, WhaleId,
 };
-use dive_sandbox::{SandboxPolicy, SandboxRunner};
+use dive_sandbox::{JobRegistry, SandboxPolicy, SandboxRunner};
 use dive_store::{EventStore, StoreError};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -137,6 +137,86 @@ impl ToolRegistry {
     }
 }
 
+type PrefetchedResult = (ToolResult, chrono::DateTime<Utc>);
+type PrefetchedMap =
+    Arc<std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<PrefetchedResult>>>>;
+
+struct PrefetchGuard(PrefetchedMap);
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.0.lock() {
+            for (_, handle) in map.drain() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+fn result_looks_like_failure(res: &ToolResult) -> bool {
+    if res.is_error {
+        return true;
+    }
+    res.output
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("exit_code:"))
+        .and_then(|rest| rest.trim().parse::<i32>().ok())
+        .is_some_and(|code| code != 0)
+}
+
+#[derive(Default)]
+struct DoomLoopTracker {
+    last_sig: Option<String>,
+    consecutive_fails: usize,
+    nudged_for_sig: bool,
+}
+
+impl DoomLoopTracker {
+    /// Observes a step's calls and results, returning a loop-guard reminder if the exact same
+    /// failing tool call has repeated 3+ times consecutively.
+    fn observe(&mut self, calls: &[ToolCall], results: &[PrefetchedResult]) -> Option<String> {
+        let mut saw_success_mutation = false;
+        let mut trigger_call: Option<String> = None;
+
+        for (call, (res, _)) in calls.iter().zip(results.iter()) {
+            let failed = result_looks_like_failure(res);
+            if failed {
+                let sig = format!("{}:{}", call.name, call.arguments_json.trim());
+                if self.last_sig.as_deref() == Some(sig.as_str()) {
+                    self.consecutive_fails += 1;
+                } else {
+                    self.last_sig = Some(sig);
+                    self.consecutive_fails = 1;
+                    self.nudged_for_sig = false;
+                }
+                if self.consecutive_fails >= 3 && !self.nudged_for_sig {
+                    self.nudged_for_sig = true;
+                    trigger_call = Some(call.name.clone());
+                }
+            } else if matches!(
+                call.name.as_str(),
+                "edit_file" | "multi_edit" | "write_file"
+            ) {
+                saw_success_mutation = true;
+            }
+        }
+
+        if saw_success_mutation && trigger_call.is_none() {
+            self.last_sig = None;
+            self.consecutive_fails = 0;
+            self.nudged_for_sig = false;
+        }
+
+        trigger_call.map(|name| {
+            format!(
+                "[loop-guard] `{name}` failed {} times in a row with identical arguments. Stop retrying identically; inspect the full error/file context or change approach.",
+                self.consecutive_fails
+            )
+        })
+    }
+}
+
 /// Pure, trait-injected Agent orchestration engine (Layer 2).
 /// Never directly spawns OS processes or opens network sockets.
 pub struct HarnessEngine {
@@ -152,6 +232,8 @@ pub struct HarnessEngine {
     context_window_override: Option<usize>,
     soft_compaction_tokens: Option<usize>,
     max_tool_concurrency: usize,
+    job_registry: Option<Arc<JobRegistry>>,
+    subagent_registry: Option<Arc<SubagentRegistry>>,
 }
 
 impl HarnessEngine {
@@ -177,7 +259,19 @@ impl HarnessEngine {
             context_window_override: None,
             soft_compaction_tokens: Some(SOFT_MID_TURN_COMPACTION_CAP_TOKENS),
             max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
+            job_registry: None,
+            subagent_registry: None,
         }
+    }
+
+    pub fn with_job_registry(mut self, jobs: Arc<JobRegistry>) -> Self {
+        self.job_registry = Some(jobs);
+        self
+    }
+
+    pub fn with_subagent_registry(mut self, subagents: Arc<SubagentRegistry>) -> Self {
+        self.subagent_registry = Some(subagents);
+        self
     }
 
     pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
@@ -349,6 +443,7 @@ impl HarnessEngine {
 
         let mut step = 0usize;
         let mut last_mid_turn_compact_step: Option<usize> = None;
+        let mut loop_guard = DoomLoopTracker::default();
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
                 return Err(HarnessError::Cancelled);
@@ -480,8 +575,11 @@ impl HarnessEngine {
                 reasoning_effort: self.reasoning_effort,
                 max_tokens: None,
             };
+            let prefetched: PrefetchedMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let _prefetch_guard = PrefetchGuard(prefetched.clone());
+            let prefetch_target = authorizer.is_none().then_some((prefetched.clone(), policy));
             let resp = self
-                .call_provider_cancellable(&req, cancel, on_chunk)
+                .call_provider_cancellable_with_prefetch(&req, cancel, prefetch_target, on_chunk)
                 .await?;
             let step_usage = resp.usage.map(|mut u| {
                 u.duration_ms = step_started.elapsed().as_millis() as u64;
@@ -548,9 +646,39 @@ impl HarnessEngine {
                 .await?;
             history.extend(inv_events);
 
-            let (results, batch_cancelled) = self
-                .execute_tool_batch(&resp.tool_calls, policy, authorizer, cancel, on_chunk)
+            let (mut results, batch_cancelled) = self
+                .execute_tool_batch_with_prefetch(
+                    &resp.tool_calls,
+                    policy,
+                    authorizer,
+                    cancel,
+                    Some(&prefetched),
+                    on_chunk,
+                )
                 .await;
+
+            // Append one-shot event-driven background completion notices and doom-loop guard
+            // nudges ONLY onto the newest tool result of this batch (100% KV-cache safe).
+            if !batch_cancelled && let Some((last_res, _)) = results.last_mut() {
+                let mut notices = Vec::new();
+                if let Some(ref jobs) = self.job_registry {
+                    notices.extend(jobs.take_completed_notices());
+                }
+                if let Some(ref subs) = self.subagent_registry {
+                    notices.extend(subs.take_completed_notices());
+                }
+                if !notices.is_empty() {
+                    last_res
+                        .output
+                        .push_str(&format!("\n\n[background notice] {}", notices.join(" | ")));
+                }
+                if let Some(nudge) = loop_guard.observe(&resp.tool_calls, &results)
+                    && let Some((tail_res, _)) = results.last_mut()
+                {
+                    tail_res.output.push_str(&format!("\n\n{nudge}"));
+                }
+            }
+
             let done_events: Vec<ThreadEvent> = results
                 .into_iter()
                 .map(|(result, completed_at)| ThreadEvent::ToolCompleted {
@@ -614,9 +742,58 @@ impl HarnessEngine {
         cancel: Option<&CancelSignal>,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
     ) -> Result<dive_proto::InferenceResponse, HarnessError> {
+        self.call_provider_cancellable_with_prefetch(req, cancel, None, on_chunk)
+            .await
+    }
+
+    async fn call_provider_cancellable_with_prefetch(
+        &self,
+        req: &CompletionRequest,
+        cancel: Option<&CancelSignal>,
+        prefetch: Option<(PrefetchedMap, &SandboxPolicy)>,
+        on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
+    ) -> Result<dive_proto::InferenceResponse, HarnessError> {
         let on_delta = |delta: StreamDelta| match delta {
             StreamDelta::Reasoning(s) => on_chunk(TurnStreamChunk::ReasoningDelta(s)),
             StreamDelta::Content(s) => on_chunk(TurnStreamChunk::ContentDelta(s)),
+            StreamDelta::ToolCallReady(call) => {
+                if let Some((ref map, policy)) = prefetch {
+                    let args: Value =
+                        serde_json::from_str(&call.arguments_json).unwrap_or(Value::Null);
+                    if let Some(tool) = self.registry.get(&call.name)
+                        && tool.is_read_only_call(&args)
+                        && let Ok(mut guard) = map.lock()
+                        && !guard.contains_key(&call.id)
+                    {
+                        let sandbox = self.sandbox.clone();
+                        let pol = policy.clone();
+                        let cid = call.id.clone();
+                        let cname = call.name.clone();
+                        let handle = tokio::spawn(async move {
+                            let ctx = ToolContext {
+                                sandbox: sandbox.as_ref(),
+                                policy: &pol,
+                            };
+                            let res = match tool.execute(&ctx, args).await {
+                                Ok(output) => ToolResult {
+                                    tool_call_id: cid,
+                                    name: cname,
+                                    output,
+                                    is_error: false,
+                                },
+                                Err(err) => ToolResult {
+                                    tool_call_id: cid,
+                                    name: cname,
+                                    output: err,
+                                    is_error: true,
+                                },
+                            };
+                            (res, Utc::now())
+                        });
+                        guard.insert(call.id, handle);
+                    }
+                }
+            }
             StreamDelta::CacheHitTokens(_) | StreamDelta::Usage(_) => {}
         };
         if let Some(sig) = cancel {
@@ -742,6 +919,7 @@ impl HarnessEngine {
     /// - Deduplicates identical read-only calls within the same parallel read run.
     /// - Bounds concurrency with a Semaphore, streams `ToolCompleted` chunks as each call finishes,
     ///   converts task panics into `is_error` results, and preserves completed results on cancellation.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn execute_tool_batch(
         &self,
         calls: &[ToolCall],
@@ -749,7 +927,20 @@ impl HarnessEngine {
         authorizer: Option<&dyn ToolAuthorizer>,
         cancel: Option<&CancelSignal>,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
-    ) -> (Vec<(ToolResult, chrono::DateTime<Utc>)>, bool) {
+    ) -> (Vec<PrefetchedResult>, bool) {
+        self.execute_tool_batch_with_prefetch(calls, policy, authorizer, cancel, None, on_chunk)
+            .await
+    }
+
+    async fn execute_tool_batch_with_prefetch(
+        &self,
+        calls: &[ToolCall],
+        policy: &SandboxPolicy,
+        authorizer: Option<&dyn ToolAuthorizer>,
+        cancel: Option<&CancelSignal>,
+        prefetched: Option<&PrefetchedMap>,
+        on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
+    ) -> (Vec<PrefetchedResult>, bool) {
         let parsed: Vec<ParsedCall> = calls
             .iter()
             .map(|c| {
@@ -798,6 +989,7 @@ impl HarnessEngine {
                             policy,
                             authorizer,
                             cancel,
+                            prefetched,
                             on_chunk,
                             true,
                         )
@@ -833,6 +1025,7 @@ impl HarnessEngine {
                             policy,
                             authorizer,
                             cancel,
+                            None,
                             on_chunk,
                             false,
                         )
@@ -848,17 +1041,51 @@ impl HarnessEngine {
 
             let call = &calls[cursor];
             let entry = &parsed[cursor];
-            let res = if let Some(sig) = cancel {
-                tokio::select! {
-                    biased;
-                    _ = sig.cancelled() => return (results, true),
-                    r = self.execute_parsed_call(call, entry.tool.as_ref(), &entry.args, policy, authorizer) => r,
+            let prefetched_handle = prefetched
+                .and_then(|m| m.lock().ok())
+                .and_then(|mut g| g.remove(&call.id));
+            let (res, completed_at) = if let Some(handle) = prefetched_handle {
+                let joined = if let Some(sig) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => return (results, true),
+                        r = handle => r,
+                    }
+                } else {
+                    handle.await
+                };
+                match joined {
+                    Ok(pair) => pair,
+                    Err(_) => (
+                        ToolResult {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            output: "tool execution failed unexpectedly (prefetched task panicked)"
+                                .into(),
+                            is_error: true,
+                        },
+                        Utc::now(),
+                    ),
                 }
             } else {
-                self.execute_parsed_call(call, entry.tool.as_ref(), &entry.args, policy, authorizer)
+                let res = if let Some(sig) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => return (results, true),
+                        r = self.execute_parsed_call(call, entry.tool.as_ref(), &entry.args, policy, authorizer) => r,
+                    }
+                } else {
+                    self.execute_parsed_call(
+                        call,
+                        entry.tool.as_ref(),
+                        &entry.args,
+                        policy,
+                        authorizer,
+                    )
                     .await
+                };
+                (res, Utc::now())
             };
-            let completed_at = Utc::now();
             on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
             results.push((res, completed_at));
             cursor += 1;
@@ -874,9 +1101,10 @@ impl HarnessEngine {
         policy: &SandboxPolicy,
         authorizer: Option<&dyn ToolAuthorizer>,
         cancel: Option<&CancelSignal>,
+        prefetched: Option<&PrefetchedMap>,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
         dedup_identical: bool,
-    ) -> (Vec<(ToolResult, chrono::DateTime<Utc>)>, bool) {
+    ) -> (Vec<PrefetchedResult>, bool) {
         let mut ordered: Vec<Option<(ToolResult, chrono::DateTime<Utc>)>> = vec![None; calls.len()];
 
         // Phase 1: run sequential authorization checks first (if any), decoupling auth from execution.
@@ -935,10 +1163,43 @@ impl HarnessEngine {
             }
         }
 
-        // Phase 3: execute unique read-only calls concurrently with bounded Semaphore concurrency.
+        // Phase 3: execute unique read-only calls concurrently with bounded Semaphore concurrency,
+        // reusing any speculatively prefetched handles launched during SSE streaming.
         let sem = Arc::new(Semaphore::new(self.max_tool_concurrency.max(1)));
         let mut set = tokio::task::JoinSet::new();
         for (leader_idx, member_indices) in groups {
+            let existing_handle = prefetched.and_then(|m| {
+                let mut guard = m.lock().ok()?;
+                let mut found = None;
+                for &idx in &member_indices {
+                    if let Some(h) = guard.remove(&calls[idx].id) {
+                        if found.is_none() {
+                            found = Some(h);
+                        } else {
+                            h.abort();
+                        }
+                    }
+                }
+                found
+            });
+            if let Some(handle) = existing_handle {
+                set.spawn(async move {
+                    let outcome = match handle.await {
+                        Ok((res, _)) => {
+                            if res.is_error {
+                                Err(res.output)
+                            } else {
+                                Ok(res.output)
+                            }
+                        }
+                        Err(_) => Err(
+                            "tool execution failed unexpectedly (prefetched task panicked)".into(),
+                        ),
+                    };
+                    (member_indices, outcome)
+                });
+                continue;
+            }
             let tool = parsed[leader_idx].tool.clone().unwrap();
             let args = parsed[leader_idx].args.clone();
             let sandbox = self.sandbox.clone();
@@ -2320,5 +2581,158 @@ mod tests {
         assert!(store.list_threads().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doom_loop_tracker_nudges_after_three_identical_failures_and_resets_on_edit() {
+        let mut tracker = DoomLoopTracker::default();
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "run_command".into(),
+            arguments_json: r#"{"command":"cargo build"}"#.into(),
+        };
+        let err_res = ToolResult {
+            tool_call_id: "c1".into(),
+            name: "run_command".into(),
+            output: "error[E0425]: cannot find value `foo`".into(),
+            is_error: true,
+        };
+
+        let now = Utc::now();
+        let err_pair = (err_res, now);
+        assert!(
+            tracker
+                .observe(std::slice::from_ref(&call), std::slice::from_ref(&err_pair))
+                .is_none()
+        );
+        assert!(
+            tracker
+                .observe(std::slice::from_ref(&call), std::slice::from_ref(&err_pair))
+                .is_none()
+        );
+        let nudge = tracker.observe(std::slice::from_ref(&call), std::slice::from_ref(&err_pair));
+        assert!(nudge.is_some());
+        assert!(nudge.unwrap().contains("[loop-guard]"));
+
+        // A successful edit resets the streak.
+        let edit_call = ToolCall {
+            id: "e1".into(),
+            name: "edit_file".into(),
+            arguments_json: r#"{"path":"src/lib.rs"}"#.into(),
+        };
+        let ok_res = ToolResult {
+            tool_call_id: "e1".into(),
+            name: "edit_file".into(),
+            output: "ok".into(),
+            is_error: false,
+        };
+        assert!(tracker.observe(&[edit_call], &[(ok_res, now)]).is_none());
+        assert!(tracker.observe(&[call], &[err_pair]).is_none());
+    }
+
+    #[tokio::test]
+    async fn prefetches_read_only_tool_during_sse_stream_without_double_execution() {
+        struct StreamingBatchProvider {
+            step: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ModelProvider for StreamingBatchProvider {
+            async fn complete(
+                &self,
+                _req: &CompletionRequest,
+            ) -> Result<InferenceResponse, LlmError> {
+                unreachable!("complete_stream should be used")
+            }
+
+            async fn complete_stream(
+                &self,
+                _req: &CompletionRequest,
+                on_delta: &(dyn Fn(StreamDelta) + Send + Sync),
+            ) -> Result<InferenceResponse, LlmError> {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let c1 = ToolCall {
+                        id: "p1".into(),
+                        name: "counted_read".into(),
+                        arguments_json: r#"{"k":"first"}"#.into(),
+                    };
+                    let c2 = ToolCall {
+                        id: "p2".into(),
+                        name: "counted_read".into(),
+                        arguments_json: r#"{"k":"second"}"#.into(),
+                    };
+                    // Emit c1 ready early while stream is still generating c2!
+                    on_delta(StreamDelta::ToolCallReady(c1.clone()));
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    Ok(InferenceResponse {
+                        model: "stream-test".into(),
+                        content: String::new(),
+                        reasoning_content: None,
+                        tool_calls: vec![c1, c2],
+                        prompt_cache_hit_tokens: None,
+                        usage: None,
+                    })
+                } else {
+                    Ok(InferenceResponse {
+                        model: "stream-test".into(),
+                        content: "all done".into(),
+                        reasoning_content: None,
+                        tool_calls: vec![],
+                        prompt_cache_hit_tokens: None,
+                        usage: None,
+                    })
+                }
+            }
+        }
+
+        struct CountedReadTool(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Tool for CountedReadTool {
+            fn is_read_only(&self) -> bool {
+                true
+            }
+            fn schema(&self) -> ToolSchema {
+                ToolSchema {
+                    name: "counted_read".into(),
+                    description: "Counted read-only tool".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                }
+            }
+            async fn execute(&self, _ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("read:{}", args["k"].as_str().unwrap_or("")))
+            }
+        }
+
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CountedReadTool(exec_count.clone())));
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let engine = HarnessEngine::new(
+            Arc::new(StreamingBatchProvider {
+                step: AtomicUsize::new(0),
+            }),
+            Arc::new(LocalProcessSandbox),
+            store.clone(),
+            registry,
+            "You are Dive.",
+            "stream-test",
+        );
+
+        let tid = ThreadId::new();
+        let ans = engine
+            .run_turn(
+                tid,
+                WhaleId("88".repeat(32)),
+                "read both",
+                &SandboxPolicy::strict(PathBuf::from("/tmp")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ans, "all done");
+        // Must execute each call exactly once (c1 reused from prefetch, c2 executed in batch).
+        assert_eq!(exec_count.load(Ordering::SeqCst), 2);
     }
 }

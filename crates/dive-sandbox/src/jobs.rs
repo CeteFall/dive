@@ -171,6 +171,7 @@ struct JobState {
     stdout: RollingStream,
     stderr: RollingStream,
     last_output_at: Instant,
+    notified_done: bool,
 }
 
 struct JobEntry {
@@ -206,6 +207,9 @@ impl JobEntry {
 
     fn snapshot_unread(&self) -> JobOutputSnapshot {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.status.is_running() {
+            st.notified_done = true;
+        }
         let stdout_delta = st.stdout.take_unread();
         let stderr_delta = st.stderr.take_unread();
         JobOutputSnapshot {
@@ -289,6 +293,7 @@ impl JobRegistry {
                 stdout: RollingStream::default(),
                 stderr: RollingStream::default(),
                 last_output_at: now,
+                notified_done: false,
             }),
             notify: Notify::new(),
         });
@@ -583,6 +588,43 @@ impl JobRegistry {
         jobs.into_iter().map(|e| e.summary()).collect()
     }
 
+    /// Atomically collects one-shot completion notices for any tracked background jobs that
+    /// finished since the last check (and were not already inspected via `job_output`/`job_kill`).
+    pub fn take_completed_notices(&self) -> Vec<String> {
+        let jobs: Vec<Arc<JobEntry>> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut notices = Vec::new();
+        for entry in jobs {
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.status.is_running() && !st.notified_done {
+                st.notified_done = true;
+                let unread = st
+                    .stdout
+                    .total_written
+                    .saturating_sub(st.stdout.read_cursor)
+                    + st.stderr
+                        .total_written
+                        .saturating_sub(st.stderr.read_cursor);
+                let elapsed = entry.started_at.elapsed().as_secs();
+                let status_str = match st.status {
+                    JobStatus::Exited(code) => format!("exited ({code})"),
+                    JobStatus::Killed => "killed".to_string(),
+                    JobStatus::Running => continue,
+                };
+                notices.push(format!(
+                    "{} {status_str} after {elapsed}s ({unread}B unread) — call `job_output` to inspect",
+                    entry.id
+                ));
+            }
+        }
+        notices
+    }
+
     /// Terminate a background job's entire process group and return its remaining output.
     pub async fn kill(&self, job_id: &str) -> Result<JobOutputSnapshot, String> {
         let entry = self
@@ -740,5 +782,45 @@ fn kill_process_group(pid: u32) {
     #[cfg(not(unix))]
     {
         let _ = pid;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn take_completed_notices_emits_once_after_background_job_exits() {
+        let dir = std::env::temp_dir().join(format!("dive-jobs-notice-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let policy = SandboxPolicy::strict(dir.clone());
+        let registry = JobRegistry::new();
+
+        let spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo done-ok".into()],
+            cwd: dir.clone(),
+            extra_env: std::collections::BTreeMap::new(),
+        };
+        let summary = registry.spawn(&policy, &spec, "echo".into()).unwrap();
+        assert_eq!(summary.id, "job-1");
+
+        // Wait until the short background job finishes.
+        for _ in 0..40 {
+            if registry.list().iter().all(|j| !j.status.is_running()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let first = registry.take_completed_notices();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("job-1"));
+        assert!(first[0].contains("exited (0)"));
+
+        // Second call must not repeat the already-delivered notice.
+        assert!(registry.take_completed_notices().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

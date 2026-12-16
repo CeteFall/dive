@@ -2,7 +2,7 @@ use crate::repair::repair_tool_arguments_json;
 use crate::{LlmError, StreamDelta};
 use dive_proto::{InferenceResponse, TokenUsage, ToolCall};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Default)]
 struct PartialToolCall {
@@ -99,6 +99,21 @@ fn assemble_response(
     }
 }
 
+fn build_ready_tool_call(tc: &PartialToolCall, fallback_id_prefix: &str) -> Option<ToolCall> {
+    if tc.name.is_empty() {
+        return None;
+    }
+    Some(ToolCall {
+        id: if tc.id.is_empty() {
+            format!("{fallback_id_prefix}_{}", tc.name)
+        } else {
+            tc.id.clone()
+        },
+        name: tc.name.clone(),
+        arguments_json: repair_tool_arguments_json(&tc.arguments),
+    })
+}
+
 /// Pure, IO-free SSE line accumulator for DeepSeek / OpenAI-compatible streams.
 #[derive(Debug)]
 pub struct SseAccumulator {
@@ -106,6 +121,7 @@ pub struct SseAccumulator {
     content: String,
     reasoning: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
+    emitted_ready: HashSet<usize>,
     prompt_cache_hit_tokens: Option<u32>,
     usage: Option<TokenUsage>,
 }
@@ -117,6 +133,7 @@ impl SseAccumulator {
             content: String::new(),
             reasoning: String::new(),
             tool_calls: BTreeMap::new(),
+            emitted_ready: HashSet::new(),
             prompt_cache_hit_tokens: None,
             usage: None,
         }
@@ -180,6 +197,20 @@ impl SseAccumulator {
             if let Some(tcs) = delta["tool_calls"].as_array() {
                 for tc in tcs {
                     let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                    let ready_indices: Vec<usize> = self
+                        .tool_calls
+                        .keys()
+                        .copied()
+                        .filter(|&prev| prev < idx && !self.emitted_ready.contains(&prev))
+                        .collect();
+                    for prev_idx in ready_indices {
+                        if let Some(prev) = self.tool_calls.get(&prev_idx)
+                            && let Some(call) = build_ready_tool_call(prev, "call")
+                        {
+                            self.emitted_ready.insert(prev_idx);
+                            deltas.push(StreamDelta::ToolCallReady(call));
+                        }
+                    }
                     let entry = self.tool_calls.entry(idx).or_default();
                     if let Some(id) = tc["id"].as_str() {
                         entry.id.push_str(id);
@@ -217,6 +248,7 @@ pub struct AnthropicSseAccumulator {
     content: String,
     reasoning: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
+    emitted_ready: HashSet<usize>,
     prompt_cache_hit_tokens: Option<u32>,
     usage: Option<TokenUsage>,
 }
@@ -228,6 +260,7 @@ impl AnthropicSseAccumulator {
             content: String::new(),
             reasoning: String::new(),
             tool_calls: BTreeMap::new(),
+            emitted_ready: HashSet::new(),
             prompt_cache_hit_tokens: None,
             usage: None,
         }
@@ -361,6 +394,16 @@ impl AnthropicSseAccumulator {
                         }
                     }
                     _ => {}
+                }
+            }
+            Some("content_block_stop") => {
+                if let Some(idx) = event["index"].as_u64().map(|n| n as usize)
+                    && !self.emitted_ready.contains(&idx)
+                    && let Some(tc) = self.tool_calls.get(&idx)
+                    && let Some(call) = build_ready_tool_call(tc, "toolu")
+                {
+                    self.emitted_ready.insert(idx);
+                    deltas.push(StreamDelta::ToolCallReady(call));
                 }
             }
             Some("error") => {

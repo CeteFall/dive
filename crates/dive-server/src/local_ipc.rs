@@ -178,7 +178,7 @@ impl WhaleDaemon {
             let mut registry = ToolRegistry::new();
             register_default_tools_with_jobs(&mut registry, self.jobs.clone());
             register_web_tools(&mut registry, llm.clone());
-            register_subagent_tool(
+            let subagents = register_subagent_tool(
                 &mut registry,
                 llm.clone(),
                 sandbox.clone(),
@@ -194,7 +194,9 @@ impl WhaleDaemon {
                     crate::build_agent_system_prompt(Some(&root), rules.as_deref()),
                     active_model,
                 )
-                .with_reasoning_effort(effort),
+                .with_reasoning_effort(effort)
+                .with_job_registry(self.jobs.clone())
+                .with_subagent_registry(subagents),
             );
             (policy, harness)
         } else {
