@@ -1,7 +1,9 @@
 use crate::{Tool, ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use dive_llm::{ModelProvider, ToolSchema};
-use dive_sandbox::{CommandSpec, ForegroundOutcome, JobRegistry, SandboxPolicy};
+use dive_sandbox::{
+    CommandSpec, ForegroundOutcome, JobRegistry, PromoteReason, RunOptions, SandboxPolicy,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,6 +26,7 @@ pub fn register_default_tools(registry: &mut ToolRegistry) {
 pub fn register_default_tools_with_jobs(registry: &mut ToolRegistry, jobs: Arc<JobRegistry>) {
     registry.register(Arc::new(ReadFileTool));
     registry.register(Arc::new(EditFileTool));
+    registry.register(Arc::new(MultiEditTool));
     registry.register(Arc::new(WriteFileTool));
     registry.register(Arc::new(ListDirTool));
     registry.register(Arc::new(FindFilesTool));
@@ -301,6 +304,121 @@ impl Tool for EditFileTool {
             .map_err(|e| format!("failed to write {rel}: {e}"))?;
         let replaced = if replace_all { count } else { 1 };
         Ok(format!("edited {rel} ({replaced} replacement(s))"))
+    }
+}
+
+/// Atomic multi-hunk / multi-file string replacement tool.
+/// Validates every edit in memory first and writes to disk only if all edits succeed,
+/// preventing silent no-ops (unlike ad-hoc `python3 str.replace` / `sed` shell scripts) and
+/// saving LLM round-trips when updating multiple locations together.
+pub struct MultiEditTool;
+
+#[async_trait]
+impl Tool for MultiEditTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "multi_edit".into(),
+            description: "Apply multiple targeted string replacements atomically across one or more existing UTF-8 files inside the active worktree. All edits are validated in memory first; if any edit fails, zero files are modified. Prefer this over shell `python3`/`sed` patching when changing multiple hunks or files at once.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "edits": {
+                        "type": "array",
+                        "description": "Ordered list of edits to apply atomically",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Relative path inside worktree" },
+                                "old_string": { "type": "string", "description": "Exact existing text to replace" },
+                                "new_string": { "type": "string", "description": "Replacement text" },
+                                "replace_all": { "type": "boolean", "description": "Replace every occurrence (default false)" }
+                            },
+                            "required": ["path", "old_string", "new_string"]
+                        }
+                    }
+                },
+                "required": ["edits"]
+            }),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+        if ctx.policy.read_only {
+            return Err("sandbox is in read-only mode; multi_edit is blocked".to_string());
+        }
+        let edits = args["edits"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| "missing non-empty array argument `edits`".to_string())?;
+
+        // Phase 1: resolve, read, and apply every edit purely in memory.
+        let mut buffers: BTreeMap<std::path::PathBuf, (String, String, usize)> = BTreeMap::new();
+        let mut total_replacements = 0usize;
+
+        for (idx, item) in edits.iter().enumerate() {
+            let rel = item["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("edits[{idx}]: missing non-empty string `path`"))?;
+            let old_str = item["old_string"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("edits[{idx}] ({rel}): missing non-empty `old_string`"))?;
+            let new_str = item["new_string"]
+                .as_str()
+                .ok_or_else(|| format!("edits[{idx}] ({rel}): missing string `new_string`"))?;
+            let replace_all = item["replace_all"].as_bool().unwrap_or(false);
+
+            let resolved = ctx
+                .policy
+                .resolve_contained_path(Path::new(rel))
+                .map_err(|e| format!("edits[{idx}] ({rel}): {e}"))?;
+
+            if !buffers.contains_key(&resolved) {
+                let content = tokio::fs::read_to_string(&resolved)
+                    .await
+                    .map_err(|e| format!("edits[{idx}] ({rel}): failed to read: {e}"))?;
+                buffers.insert(resolved.clone(), (rel.to_string(), content, 0));
+            }
+
+            let (_, content, file_replacements) = buffers.get_mut(&resolved).unwrap();
+            let count = content.matches(old_str).count();
+            if count == 0 {
+                return Err(format!(
+                    "edits[{idx}] ({rel}): `old_string` not found (aborted; 0 files modified)"
+                ));
+            }
+            if count > 1 && !replace_all {
+                return Err(format!(
+                    "edits[{idx}] ({rel}): `old_string` matched {count} locations; include more surrounding context or pass `replace_all: true` (aborted; 0 files modified)"
+                ));
+            }
+            if replace_all {
+                *content = content.replace(old_str, new_str);
+                *file_replacements += count;
+                total_replacements += count;
+            } else {
+                *content = content.replacen(old_str, new_str, 1);
+                *file_replacements += 1;
+                total_replacements += 1;
+            }
+        }
+
+        // Phase 2: commit all validated file buffers to disk.
+        let mut per_file_summary = Vec::with_capacity(buffers.len());
+        for (resolved, (rel, updated, count)) in &buffers {
+            tokio::fs::write(resolved, updated)
+                .await
+                .map_err(|e| format!("failed to write {rel}: {e}"))?;
+            per_file_summary.push(format!("{rel} ({count})"));
+        }
+
+        Ok(format!(
+            "applied {total_replacements} replacement(s) across {} file(s): {}",
+            buffers.len(),
+            per_file_summary.join(", ")
+        ))
     }
 }
 
@@ -806,7 +924,7 @@ impl Tool for RunCommandTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "run_command".into(),
-            description: "Execute a shell command inside the active worktree via SandboxRunner (env scrubbed). Prefer passing `command` as a shell command string. Pass `run_in_background: true` for long-running servers, QEMU, watchers, or builds; foreground commands that exceed `timeout_secs` automatically promote to a tracked background job instead of being killed.".into(),
+            description: "Execute a shell command inside the active worktree via SandboxRunner (env scrubbed). Prefer passing `command` as a shell command string. Pass `run_in_background: true` for long-running servers, QEMU, watchers, or builds. Use `idle_timeout_secs` (return early after N seconds of output silence) and/or `stop_on_pattern` (return immediately when output matches a literal substring, e.g. `[trap]`, `panic`, `listening`) — optionally with `kill_on_stop: true` for one-shot emulator/test runs — to avoid waiting for fixed timeouts.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -815,6 +933,9 @@ impl Tool for RunCommandTool {
                     "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments when using `program`" },
                     "cwd": { "type": "string", "description": "Relative cwd inside worktree (default '.')" },
                     "timeout_secs": { "type": "integer", "description": "Optional foreground timeout in seconds before auto-promoting to a background job" },
+                    "idle_timeout_secs": { "type": "integer", "description": "Optional output-silence timeout in seconds: return early when no stdout/stderr arrives for this long (ideal for QEMU/wfi or servers)" },
+                    "stop_on_pattern": { "type": "string", "description": "Optional literal substring: return immediately as soon as stdout or stderr contains this pattern" },
+                    "kill_on_stop": { "type": "boolean", "description": "When true and `idle_timeout_secs` or `stop_on_pattern` triggers, kill the process group immediately instead of leaving it as a background job (default false)" },
                     "run_in_background": { "type": "boolean", "description": "Start the command immediately in the background and return a job_id (default false)" }
                 }
             }),
@@ -897,9 +1018,20 @@ impl Tool for RunCommandTool {
             ));
         }
 
+        let run_options = RunOptions {
+            idle_timeout: args["idle_timeout_secs"]
+                .as_u64()
+                .map(|s| Duration::from_secs(s.max(1))),
+            stop_on_pattern: args["stop_on_pattern"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            kill_on_stop: args["kill_on_stop"].as_bool().unwrap_or(false),
+        };
+
         if let Some(ref jobs) = self.jobs {
             match jobs
-                .run_or_promote(effective_policy, &spec, label)
+                .run_or_promote_with_options(effective_policy, &spec, label, run_options)
                 .await
                 .map_err(|e| e.to_string())?
             {
@@ -914,12 +1046,27 @@ impl Tool for RunCommandTool {
                 ForegroundOutcome::Promoted {
                     job_id,
                     elapsed,
+                    reason,
                     partial_stdout,
                     partial_stderr,
                 } => {
+                    let header = match reason {
+                        PromoteReason::Timeout => format!(
+                            "[command still running after {}s; automatically moved to background job `{job_id}`]",
+                            elapsed.as_secs()
+                        ),
+                        PromoteReason::IdleTimeout(idle) => format!(
+                            "[output silent for {}s after {}s; moved to background job `{job_id}`]",
+                            idle.as_secs(),
+                            elapsed.as_secs()
+                        ),
+                        PromoteReason::PatternMatched(pat) => format!(
+                            "[matched pattern `{pat}` after {}s; moved to background job `{job_id}`]",
+                            elapsed.as_secs()
+                        ),
+                    };
                     let mut msg = format!(
-                        "[command still running after {}s; automatically moved to background job `{job_id}`]\nUse `job_output` with job_id=\"{job_id}\" (optionally with `wait_secs`) to check progress, or `job_kill` to stop it.",
-                        elapsed.as_secs()
+                        "{header}\nUse `job_output` with job_id=\"{job_id}\" (optionally with `wait_secs`, `idle_timeout_secs`, or `until_pattern`) to check progress, or `job_kill` to stop it."
                     );
                     if !partial_stdout.trim().is_empty() {
                         msg.push_str("\npartial stdout:\n");
@@ -937,6 +1084,47 @@ impl Tool for RunCommandTool {
                             MAX_TOOL_OUTPUT_BYTES / 4,
                             effective_policy,
                             &format!("{job_id}_stderr"),
+                        ));
+                    }
+                    return Ok(msg);
+                }
+                ForegroundOutcome::StoppedEarly {
+                    elapsed,
+                    reason,
+                    stdout,
+                    stderr,
+                } => {
+                    let header = match reason {
+                        PromoteReason::IdleTimeout(idle) => format!(
+                            "[stopped early & killed after {}s ({}s output silence)]",
+                            elapsed.as_secs(),
+                            idle.as_secs()
+                        ),
+                        PromoteReason::PatternMatched(pat) => format!(
+                            "[stopped early & killed after {}s (matched pattern `{pat}`)]",
+                            elapsed.as_secs()
+                        ),
+                        PromoteReason::Timeout => {
+                            format!("[stopped early & killed after {}s]", elapsed.as_secs())
+                        }
+                    };
+                    let mut msg = header;
+                    if !stdout.trim().is_empty() {
+                        msg.push_str("\nstdout:\n");
+                        msg.push_str(&truncate_or_spill_output(
+                            &stdout,
+                            MAX_TOOL_OUTPUT_BYTES,
+                            effective_policy,
+                            "early_stdout",
+                        ));
+                    }
+                    if !stderr.trim().is_empty() {
+                        msg.push_str("\nstderr:\n");
+                        msg.push_str(&truncate_or_spill_output(
+                            &stderr,
+                            MAX_TOOL_OUTPUT_BYTES / 2,
+                            effective_policy,
+                            "early_stderr",
                         ));
                     }
                     return Ok(msg);
@@ -993,12 +1181,14 @@ impl Tool for JobOutputTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "job_output".into(),
-            description: "Read incremental stdout/stderr and status from a background job started via `run_command`.".into(),
+            description: "Read incremental stdout/stderr and status from a background job started via `run_command`. Optionally wait until a literal `until_pattern` appears or output goes silent for `idle_timeout_secs`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string", "description": "Background job ID (e.g. 'job-1')" },
-                    "wait_secs": { "type": "integer", "description": "Optional seconds to wait for new output or job exit if nothing is buffered yet (0..=120, default 0)" }
+                    "wait_secs": { "type": "integer", "description": "Optional max seconds to wait for new output, `until_pattern`, or job exit (0..=120, default 0; defaults to 30 when `until_pattern` or `idle_timeout_secs` is set)" },
+                    "idle_timeout_secs": { "type": "integer", "description": "Optional seconds of output silence before returning early" },
+                    "until_pattern": { "type": "string", "description": "Optional literal substring to wait for in unread stdout/stderr before returning" }
                 },
                 "required": ["job_id"]
             }),
@@ -1012,9 +1202,18 @@ impl Tool for JobOutputTool {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing string argument `job_id`".to_string())?;
         let wait_secs = args["wait_secs"].as_u64().unwrap_or(0).min(120);
+        let idle_timeout = args["idle_timeout_secs"]
+            .as_u64()
+            .map(|s| Duration::from_secs(s.clamp(1, 120)));
+        let until_pattern = args["until_pattern"].as_str().filter(|s| !s.is_empty());
         let snap = self
             .jobs
-            .read_output(job_id, Duration::from_secs(wait_secs))
+            .read_output_with_options(
+                job_id,
+                Duration::from_secs(wait_secs),
+                idle_timeout,
+                until_pattern,
+            )
             .await?;
         Ok(format_job_snapshot(&snap, ctx.policy))
     }

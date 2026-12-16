@@ -10,7 +10,8 @@ use chrono::Utc;
 use config::{expand_tilde, slugify_id};
 use dive_auth::{AuthError, PolicyGate, WhaleKeypair};
 use dive_harness::{
-    HarnessEngine, ToolRegistry, register_default_tools_with_jobs, register_web_tools,
+    HarnessEngine, ToolRegistry, register_default_tools_with_jobs, register_subagent_tool,
+    register_web_tools,
 };
 use dive_llm::{DeepSeekProvider, ModelProvider};
 use dive_net::{NetError, NetworkConfig, WhaleNetwork};
@@ -22,8 +23,8 @@ use dive_proto::{
 use dive_sandbox::{JobRegistry, LocalProcessSandbox};
 use dive_store::{EventStore, SqliteStore, StoreError};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -93,22 +94,111 @@ impl std::fmt::Debug for WhaleDaemon {
     }
 }
 
-pub(crate) fn build_agent_system_prompt(project_rules: Option<&str>) -> String {
-    let os_note = match std::env::consts::OS {
-        "macos" => "macOS (BSD find/sed/grep; avoid GNU-only flags such as `find -printf`)",
-        "linux" => "Linux",
-        "windows" => "Windows",
-        other => other,
+fn probe_command_in_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
     };
-    let mut prompt = format!(
-        "You are Dive, a coding agent running on {os_note}.\n\
-         - Use `find_files`, `search_text` (supports `regex` and `context_lines`), `read_file`, and `list_dir` to explore the repository; use `edit_file` for targeted changes on existing files (prefer `edit_file` over `write_file`) and `run_command` (prefer the `command` parameter) for git/build/test commands.\n\
-         - For long-running servers, QEMU/emulators, watchers, or slow builds, pass `run_in_background: true` to `run_command` and manage them with `job_output`, `job_list`, and `job_kill` (foreground commands that exceed their timeout automatically promote to a tracked background job instead of being killed).\n\
-         - For complex multi-stage tasks, use `todo_write` to track your milestones and compile/verify iteratively.\n\
-         - Use `web_search` and `web_fetch` when the user asks about external projects, libraries, APIs, documentation, or current facts not present in the local repository.\n\
-         - When citing web pages or search results, format them as concise Markdown links using descriptive page titles (`[Page Title](https://...)`) instead of raw URLs; when referencing local files, use `[filename.ext](file:///abs/path#L10-L20)`.\n\
-         - Before calling tools, output a brief 1-sentence progress note (in the user's language) stating what you are about to check or do.\n\
-         - Batch independent read-only calls—and independent `write_file`/`edit_file` calls targeting different files—together in the same step (they execute in parallel), then deliver a clear, structured final answer."
+    #[cfg(windows)]
+    let candidates = [
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        name.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [name.to_string()];
+
+    for dir in std::env::split_paths(&path_var) {
+        for cand in &candidates {
+            let p = dir.join(cand);
+            if p.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Process-lifetime cached summary of host OS/arch and key CLI/debug tools on `PATH`.
+/// Computed once via pure filesystem checks (no subprocesses) so system prompts remain
+/// byte-identical across turns and steps for maximum KV-cache hit rates.
+pub(crate) fn cached_host_environment_summary() -> &'static str {
+    static SUMMARY: OnceLock<String> = OnceLock::new();
+    SUMMARY.get_or_init(|| {
+        let os_note = match std::env::consts::OS {
+            "macos" => "macOS (BSD find/sed/grep; avoid GNU-only flags such as `find -printf`)",
+            "linux" => "Linux",
+            "windows" => "Windows",
+            other => other,
+        };
+        let arch = std::env::consts::ARCH;
+
+        const PROBE_TOOLS: &[&str] = &[
+            "timeout",
+            "gtimeout",
+            "rg",
+            "git",
+            "python3",
+            "curl",
+            "cargo",
+            "rustc",
+            "gcc",
+            "clang",
+            "objdump",
+            "llvm-objdump",
+            "rust-objdump",
+            "readelf",
+            "llvm-readelf",
+            "gdb",
+            "lldb",
+            "qemu-system-riscv64",
+        ];
+        let mut available = Vec::new();
+        let mut has_timeout = false;
+        for &tool in PROBE_TOOLS {
+            if probe_command_in_path(tool) {
+                if tool == "timeout" {
+                    has_timeout = true;
+                }
+                available.push(tool);
+            }
+        }
+
+        let mut lines = vec![format!("- Host: {os_note}, arch={arch}")];
+        if !available.is_empty() {
+            lines.push(format!("- PATH tools available: {}", available.join(", ")));
+        }
+        if !has_timeout {
+            lines.push(
+                "- Note: GNU `timeout` is not on PATH; use `run_command`'s `timeout_secs` / `idle_timeout_secs` / `stop_on_pattern` / `kill_on_stop` instead of hand-rolled `sleep + kill` shell wrappers."
+                    .to_string(),
+            );
+        }
+        lines.join("\n")
+    })
+}
+
+pub(crate) fn build_agent_system_prompt(
+    worktree_root: Option<&Path>,
+    project_rules: Option<&str>,
+) -> String {
+    let mut prompt = String::from("You are Dive, a coding agent.\n\n## Environment\n");
+    prompt.push_str(cached_host_environment_summary());
+    if let Some(root) = worktree_root {
+        prompt.push_str(&format!(
+            "\n- Active working directory (default cwd for all tools — no need to prepend `cd`): `{}`",
+            root.display()
+        ));
+    }
+    prompt.push_str(
+        "\n\n## Tool & Execution Guidelines\n\
+         - Explore workspace files with `find_files`, `search_text` (supports `regex` and `context_lines`), `read_file`, and `list_dir` rather than shell `sed`/`head`/`grep` pipelines.\n\
+         - Create new files with `write_file` (instead of shell heredocs) and edit existing files with `edit_file` or atomic `multi_edit` (multiple hunks/files in one call, validated in memory before writing). Prefer `edit_file` / `multi_edit` over ad-hoc `python3` or `sed` shell patching, and over rewriting whole files.\n\
+         - Run builds/tests/git via `run_command` (prefer the `command` parameter). For long-running servers, QEMU/emulators, watchers, or slow builds, use `run_in_background: true` with `job_output` (supports `wait_secs`, `idle_timeout_secs`, `until_pattern`), `job_list`, and `job_kill`, OR pass `idle_timeout_secs` / `stop_on_pattern` (with `kill_on_stop: true` for one-shot crash/test runs) so runs return immediately on output silence or error patterns instead of sleeping or waiting for fixed timeouts. When writing test kernels or harnesses, exit/shutdown immediately on fatal errors rather than spinning in an idle loop.\n\
+         - Iterate MVP-first and converge once verified: build and execute the smallest end-to-end working slice early, then fill in missing pieces from real runtime feedback rather than writing huge unverified subsystems upfront. Once the user's stated goal and basic sanity checks pass, deliver the result instead of expanding into unrequested stress testing or host-environment workarounds.\n\
+         - Use `subagent` to delegate verbose read-only research (large logs, disassembly dumps, external source/ABI inspection) or independent build/fetch subtasks into an isolated context window; set `run_in_background: true` to run a slow build/fetch/research subtask concurrently while you continue coding on the main line, and collect its result later via `subagent_output`.\n\
+         - Use `todo_write` to track milestones on complex multi-stage tasks, and `web_search` / `web_fetch` for external docs or facts not in the local repository.\n\
+         - Format web citations as `[Page Title](https://...)` and local file references as `[filename.ext](file:///abs/path#L10-L20)`.\n\
+         - Batch independent read-only calls—and independent `write_file`/`edit_file` calls targeting different files—together in the same step (they execute in parallel). Keep progress notes brief and skip filler text during rapid iterative tool calls, then deliver a clear, structured final answer.",
     );
     if let Some(rules) = project_rules {
         prompt.push_str("\n\n## Project Instructions\n");
@@ -123,13 +213,21 @@ impl WhaleDaemon {
         reasoning_effort: ReasoningEffort,
         store: Arc<dyn EventStore>,
         jobs: Arc<JobRegistry>,
+        worktree_root: Option<&Path>,
     ) -> (Arc<DeepSeekProvider>, Arc<HarnessEngine>) {
         let llm = Arc::new(DeepSeekProvider::new(deepseek.clone()));
         let provider: Arc<dyn ModelProvider> = llm.clone();
-        let sandbox = Arc::new(LocalProcessSandbox);
+        let sandbox: Arc<dyn dive_sandbox::SandboxRunner> = Arc::new(LocalProcessSandbox);
         let mut registry = ToolRegistry::new();
         register_default_tools_with_jobs(&mut registry, jobs);
         register_web_tools(&mut registry, provider.clone());
+        register_subagent_tool(
+            &mut registry,
+            provider.clone(),
+            sandbox.clone(),
+            deepseek.default_model.clone(),
+            reasoning_effort,
+        );
 
         let harness = Arc::new(
             HarnessEngine::new(
@@ -137,7 +235,7 @@ impl WhaleDaemon {
                 sandbox,
                 store,
                 registry,
-                build_agent_system_prompt(None),
+                build_agent_system_prompt(worktree_root, None),
                 deepseek.default_model.clone(),
             )
             .with_reasoning_effort(reasoning_effort),
@@ -194,6 +292,7 @@ impl WhaleDaemon {
             runtime_state.reasoning_effort,
             store.clone(),
             jobs.clone(),
+            Some(&config.worktree_root),
         );
 
         let ocean_id = OceanId::new();
@@ -258,6 +357,7 @@ impl WhaleDaemon {
             state.reasoning_effort,
             self.store.clone(),
             self.jobs.clone(),
+            Some(&self.worktree_root),
         );
         *write_lock(&self.llm_config) = cfg;
         *write_lock(&self.llm) = llm;
@@ -1226,5 +1326,18 @@ mod tests {
         assert_eq!(anth.preset_id.as_deref(), Some("anthropic"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_prompt_injects_environment_worktree_and_tool_guidance() {
+        let wt = PathBuf::from("/tmp/sample-dive-project");
+        let prompt = build_agent_system_prompt(Some(&wt), Some("Always run cargo test."));
+        assert!(prompt.contains("Active working directory"));
+        assert!(prompt.contains("/tmp/sample-dive-project"));
+        assert!(prompt.contains("Host:"));
+        assert!(prompt.contains("multi_edit"));
+        assert!(prompt.contains("subagent"));
+        assert!(prompt.contains("idle_timeout_secs"));
+        assert!(prompt.contains("Always run cargo test."));
     }
 }

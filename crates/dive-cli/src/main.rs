@@ -1,3 +1,5 @@
+mod trace;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use dive_auth::{WhaleKeypair, verify_invite};
@@ -110,6 +112,17 @@ enum Commands {
     },
     /// Query running local daemon status (or display protocol info if offline).
     Status,
+    /// Analyze an exported Dive trace (.tar.gz, directory, or events.jsonl) for latency & cache bottlenecks.
+    Trace {
+        /// Path to a trace `.tar.gz` archive, extracted trace directory, or `events.jsonl` file.
+        path: PathBuf,
+        /// Number of slowest tool calls and LLM steps to display.
+        #[arg(long, default_value_t = 8)]
+        top: usize,
+        /// Emit machine-readable JSON instead of human-readable text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -593,6 +606,9 @@ async fn main() -> Result<()> {
                 "  Inference ALPN: {}",
                 String::from_utf8_lossy(dive_proto::ALPN_INFERENCE)
             );
+        }
+        Commands::Trace { path, top, json } => {
+            trace::run_trace_command(&path, top, json)?;
         }
     }
 

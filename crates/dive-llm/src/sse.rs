@@ -12,11 +12,18 @@ struct PartialToolCall {
 }
 
 pub(crate) fn extract_openai_cache_hit_tokens(val: &Value) -> Option<u64> {
-    val["prompt_cache_hit_tokens"]
-        .as_u64()
-        .or_else(|| val["prompt_tokens_details"]["cached_tokens"].as_u64())
-        .or_else(|| val["input_tokens_details"]["cached_tokens"].as_u64())
-        .or_else(|| val["cache_read_input_tokens"].as_u64())
+    // Check all standard OpenAI / DeepSeek / Anthropic-style usage fields and take the maximum so
+    // an endpoint that emits `0` in one field while populating another (e.g. `prompt_cache_hit_tokens: 0`
+    // alongside `prompt_tokens_details.cached_tokens: 12000`) never masks the real cache hit count.
+    [
+        val["prompt_cache_hit_tokens"].as_u64(),
+        val["prompt_tokens_details"]["cached_tokens"].as_u64(),
+        val["input_tokens_details"]["cached_tokens"].as_u64(),
+        val["cache_read_input_tokens"].as_u64(),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
 }
 
 pub(crate) fn parse_openai_usage(val: &Value) -> Option<TokenUsage> {
@@ -135,10 +142,21 @@ impl SseAccumulator {
         let cache_hit = extract_openai_cache_hit_tokens(&chunk["usage"]);
         if let Some(hit) = cache_hit {
             let hit_u32 = hit as u32;
-            self.prompt_cache_hit_tokens = Some(hit_u32);
-            deltas.push(StreamDelta::CacheHitTokens(hit_u32));
+            let merged = self
+                .prompt_cache_hit_tokens
+                .map_or(hit_u32, |prev| prev.max(hit_u32));
+            self.prompt_cache_hit_tokens = Some(merged);
+            deltas.push(StreamDelta::CacheHitTokens(merged));
         }
-        if let Some(u) = parse_openai_usage(&chunk["usage"]) {
+        if let Some(mut u) = parse_openai_usage(&chunk["usage"]) {
+            if let Some(prev) = self.usage {
+                u.prompt_tokens = u.prompt_tokens.max(prev.prompt_tokens);
+                u.completion_tokens = u.completion_tokens.max(prev.completion_tokens);
+                u.cache_hit_tokens = u.cache_hit_tokens.max(prev.cache_hit_tokens);
+            }
+            if let Some(hit) = self.prompt_cache_hit_tokens {
+                u.cache_hit_tokens = u.cache_hit_tokens.max(u64::from(hit));
+            }
             self.usage = Some(u);
             deltas.push(StreamDelta::Usage(u));
         }

@@ -54,14 +54,39 @@ pub struct JobOutputSnapshot {
     pub total_stderr_bytes: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromoteReason {
+    Timeout,
+    IdleTimeout(Duration),
+    PatternMatched(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// Return early if no stdout/stderr bytes arrive for this duration.
+    pub idle_timeout: Option<Duration>,
+    /// Return early as soon as stdout or stderr contains this literal substring.
+    pub stop_on_pattern: Option<String>,
+    /// When `true` and an early stop (`idle_timeout` or `stop_on_pattern`) fires, kill the
+    /// process group immediately instead of leaving it running as a background job.
+    pub kill_on_stop: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum ForegroundOutcome {
     Completed(CommandOutput),
     Promoted {
         job_id: String,
         elapsed: Duration,
+        reason: PromoteReason,
         partial_stdout: String,
         partial_stderr: String,
+    },
+    StoppedEarly {
+        elapsed: Duration,
+        reason: PromoteReason,
+        stdout: String,
+        stderr: String,
     },
 }
 
@@ -123,12 +148,29 @@ impl RollingStream {
     fn all_retained(&self) -> String {
         String::from_utf8_lossy(&self.buf).into_owned()
     }
+
+    fn contains_pattern(&self, pattern: &str) -> bool {
+        if pattern.is_empty() {
+            return false;
+        }
+        String::from_utf8_lossy(&self.buf).contains(pattern)
+    }
+
+    fn unread_contains_pattern(&self, pattern: &str) -> bool {
+        if pattern.is_empty() || self.read_cursor >= self.total_written {
+            return false;
+        }
+        let start = self.read_cursor.saturating_sub(self.base_offset);
+        let slice = &self.buf[start.min(self.buf.len())..];
+        String::from_utf8_lossy(slice).contains(pattern)
+    }
 }
 
 struct JobState {
     status: JobStatus,
     stdout: RollingStream,
     stderr: RollingStream,
+    last_output_at: Instant,
 }
 
 struct JobEntry {
@@ -235,16 +277,18 @@ impl JobRegistry {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let id = format!("job-{seq}");
 
+        let now = Instant::now();
         let entry = Arc::new(JobEntry {
             id: id.clone(),
             command: label,
             cwd: safe_cwd,
             pid,
-            started_at: Instant::now(),
+            started_at: now,
             state: Mutex::new(JobState {
                 status: JobStatus::Running,
                 stdout: RollingStream::default(),
                 stderr: RollingStream::default(),
+                last_output_at: now,
             }),
             notify: Notify::new(),
         });
@@ -307,60 +351,132 @@ impl JobRegistry {
         spec: &CommandSpec,
         label: String,
     ) -> Result<ForegroundOutcome, SandboxError> {
+        self.run_or_promote_with_options(policy, spec, label, RunOptions::default())
+            .await
+    }
+
+    /// Execute a command in the foreground with optional early-exit controls (`idle_timeout`,
+    /// `stop_on_pattern`, and `kill_on_stop`).
+    pub async fn run_or_promote_with_options(
+        &self,
+        policy: &SandboxPolicy,
+        spec: &CommandSpec,
+        label: String,
+        options: RunOptions,
+    ) -> Result<ForegroundOutcome, SandboxError> {
         let entry = self.spawn_entry(policy, spec, label)?;
         let mut cancel_guard = PendingForegroundGuard {
             entry: Some(entry.clone()),
         };
 
+        let pattern = options
+            .stop_on_pattern
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
         let deadline = Instant::now() + policy.timeout;
-        let exited_in_time = loop {
+        let early_reason: Option<PromoteReason> = loop {
             let notified = entry.notify.notified();
-            {
+            let now = Instant::now();
+            let sleep_for = {
                 let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !st.status.is_running() {
-                    break true;
+                    break None;
                 }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break false;
-            }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                break !st.status.is_running();
-            }
+                if let Some(ref pat) = pattern
+                    && (st.stdout.contains_pattern(pat) || st.stderr.contains_pattern(pat))
+                {
+                    break Some(PromoteReason::PatternMatched(pat.clone()));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    break Some(PromoteReason::Timeout);
+                }
+                if let Some(idle) = options.idle_timeout {
+                    let idle_deadline = st.last_output_at + idle;
+                    let idle_rem = idle_deadline.saturating_duration_since(now);
+                    if idle_rem.is_zero() {
+                        break Some(PromoteReason::IdleTimeout(idle));
+                    }
+                    remaining.min(idle_rem)
+                } else {
+                    remaining
+                }
+            };
+            let _ = tokio::time::timeout(sleep_for, notified).await;
         };
 
         cancel_guard.disarm();
 
-        if exited_in_time {
-            wait_for_pipes_eof(&entry, Duration::from_millis(400)).await;
-            let (exit_code, stdout, stderr) = {
-                let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                let code = match st.status {
-                    JobStatus::Exited(c) => c,
-                    JobStatus::Killed => -1,
-                    JobStatus::Running => -1,
+        match early_reason {
+            None => {
+                wait_for_pipes_eof(&entry, Duration::from_millis(400)).await;
+                let (pipes_closed, exit_code, stdout, stderr) = {
+                    let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let code = match st.status {
+                        JobStatus::Exited(c) => c,
+                        JobStatus::Killed => -1,
+                        JobStatus::Running => -1,
+                    };
+                    (
+                        st.stdout.eof && st.stderr.eof,
+                        code,
+                        st.stdout.all_retained(),
+                        st.stderr.all_retained(),
+                    )
                 };
-                (code, st.stdout.all_retained(), st.stderr.all_retained())
-            };
-            self.jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&entry.id);
-            Ok(ForegroundOutcome::Completed(CommandOutput {
-                exit_code,
-                stdout,
-                stderr,
-            }))
-        } else {
-            let snap = entry.snapshot_unread();
-            Ok(ForegroundOutcome::Promoted {
-                job_id: entry.id.clone(),
-                elapsed: entry.started_at.elapsed(),
-                partial_stdout: snap.stdout_delta,
-                partial_stderr: snap.stderr_delta,
-            })
+                if !pipes_closed {
+                    // Clean up orphaned grandchildren (e.g. background `sleep`) holding stdio open.
+                    entry.terminate_process_group();
+                }
+                self.jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&entry.id);
+                Ok(ForegroundOutcome::Completed(CommandOutput {
+                    exit_code,
+                    stdout,
+                    stderr,
+                }))
+            }
+            Some(reason) => {
+                let should_kill = options.kill_on_stop && !matches!(reason, PromoteReason::Timeout);
+                if should_kill {
+                    {
+                        let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.status.is_running() {
+                            st.status = JobStatus::Killed;
+                        }
+                    }
+                    entry.terminate_process_group();
+                    entry.notify.notify_waiters();
+                    wait_for_pipes_eof(&entry, Duration::from_millis(250)).await;
+                    let (stdout, stderr) = {
+                        let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                        (st.stdout.all_retained(), st.stderr.all_retained())
+                    };
+                    self.jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&entry.id);
+                    Ok(ForegroundOutcome::StoppedEarly {
+                        elapsed: entry.started_at.elapsed(),
+                        reason,
+                        stdout,
+                        stderr,
+                    })
+                } else {
+                    let snap = entry.snapshot_unread();
+                    Ok(ForegroundOutcome::Promoted {
+                        job_id: entry.id.clone(),
+                        elapsed: entry.started_at.elapsed(),
+                        reason,
+                        partial_stdout: snap.stdout_delta,
+                        partial_stderr: snap.stderr_delta,
+                    })
+                }
+            }
         }
     }
 
@@ -371,6 +487,19 @@ impl JobRegistry {
         job_id: &str,
         wait: Duration,
     ) -> Result<JobOutputSnapshot, String> {
+        self.read_output_with_options(job_id, wait, None, None)
+            .await
+    }
+
+    /// Read incremental stdout/stderr from a background job with optional pattern matching
+    /// (`until_pattern`) and output-silence early return (`idle_timeout`).
+    pub async fn read_output_with_options(
+        &self,
+        job_id: &str,
+        wait: Duration,
+        idle_timeout: Option<Duration>,
+        until_pattern: Option<&str>,
+    ) -> Result<JobOutputSnapshot, String> {
         let entry = self
             .jobs
             .lock()
@@ -379,23 +508,52 @@ impl JobRegistry {
             .cloned()
             .ok_or_else(|| format!("unknown background job `{job_id}`"))?;
 
-        if !wait.is_zero() {
-            let deadline = Instant::now() + wait;
+        let pattern = until_pattern.filter(|s| !s.is_empty());
+
+        if !wait.is_zero() || pattern.is_some() || idle_timeout.is_some() {
+            let effective_wait = if wait.is_zero() && (pattern.is_some() || idle_timeout.is_some())
+            {
+                Duration::from_secs(30)
+            } else {
+                wait
+            };
+            let wait_started = Instant::now();
+            let deadline = wait_started + effective_wait;
             loop {
                 let notified = entry.notify.notified();
-                {
+                let now = Instant::now();
+                let sleep_for = {
                     let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !st.status.is_running() || st.stdout.has_unread() || st.stderr.has_unread() {
+                    if !st.status.is_running() {
                         break;
                     }
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                if tokio::time::timeout(remaining, notified).await.is_err() {
-                    break;
-                }
+                    if let Some(pat) = pattern {
+                        if st.stdout.unread_contains_pattern(pat)
+                            || st.stderr.unread_contains_pattern(pat)
+                        {
+                            break;
+                        }
+                    } else if idle_timeout.is_none()
+                        && (st.stdout.has_unread() || st.stderr.has_unread())
+                    {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    if let Some(idle) = idle_timeout {
+                        let anchor = st.last_output_at.max(wait_started);
+                        let idle_rem = (anchor + idle).saturating_duration_since(now);
+                        if idle_rem.is_zero() {
+                            break;
+                        }
+                        remaining.min(idle_rem)
+                    } else {
+                        remaining
+                    }
+                };
+                let _ = tokio::time::timeout(sleep_for, notified).await;
             }
         }
 
@@ -527,6 +685,7 @@ async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
             Ok(n) => {
                 {
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_output_at = Instant::now();
                     if is_stdout {
                         st.stdout.push(&chunk[..n]);
                     } else {

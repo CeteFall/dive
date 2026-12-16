@@ -1183,7 +1183,7 @@ impl DiveApp {
         }
         self.events.clear();
         self.expanded_items.clear();
-        self.nested_scroll_handles.borrow_mut().clear();
+        self.expanded_full_items.clear();
         self.text_selection.clear();
         self.auto_scroll_pinned = true;
         self.pending_scroll_to_bottom = true;
@@ -1211,7 +1211,7 @@ impl DiveApp {
         self.loading_thread = Some(thread_id);
         self.events.clear();
         self.expanded_items.clear();
-        self.nested_scroll_handles.borrow_mut().clear();
+        self.expanded_full_items.clear();
         self.text_selection.clear();
         self.auto_scroll_pinned = true;
         self.pending_scroll_to_bottom = true;
@@ -1292,7 +1292,7 @@ impl DiveApp {
         self.loading_thread = None;
         self.events.clear();
         self.expanded_items.clear();
-        self.nested_scroll_handles.borrow_mut().clear();
+        self.expanded_full_items.clear();
         self.spawn_runtime_ipc(
             LocalIpcRequest::SelectProject { project_id },
             None,
@@ -1548,6 +1548,17 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         if self.composer_trigger.is_none() || self.composer_candidates.is_empty() {
+            match key {
+                InputNavKey::Up => {
+                    self.prompt_input
+                        .update(cx, |i, cx| i.move_vertical(-1, false, w, cx));
+                }
+                InputNavKey::Down => {
+                    self.prompt_input
+                        .update(cx, |i, cx| i.move_vertical(1, false, w, cx));
+                }
+                InputNavKey::Tab => {}
+            }
             return;
         }
         let len = self.composer_candidates.len();

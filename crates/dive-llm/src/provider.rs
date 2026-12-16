@@ -905,6 +905,8 @@ impl DeepSeekProvider {
         let payload = serde_json::json!({
             "model": self.config.default_model,
             "stream": false,
+            "reasoning_effort": "low",
+            "max_tokens": 2048,
             "tools": [
                 { "type": "deepseek_web_search", "name": "deepseek_web_search" }
             ],
@@ -919,7 +921,11 @@ impl DeepSeekProvider {
                 }
             ]
         });
-        let mut req = self.http.post(&url).json(&payload);
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(20))
+            .json(&payload);
         if !self.config.api_key.trim().is_empty() {
             req = req.bearer_auth(&self.config.api_key);
         }

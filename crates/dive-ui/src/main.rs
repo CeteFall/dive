@@ -2,6 +2,7 @@ mod app;
 mod appearance;
 mod browser;
 mod composer_triggers;
+mod diff;
 mod icons;
 mod ipc_client;
 mod keybindings;

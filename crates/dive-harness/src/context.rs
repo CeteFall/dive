@@ -10,6 +10,19 @@ const RECENT_TOOL_RESULTS_VERBATIM: usize = 4;
 /// of the effective message budget.
 pub const COMPACTION_TRIGGER_PCT: usize = 82;
 
+/// Absolute soft ceiling (in estimated tokens) for proactive mid-turn compaction on large-window
+/// models (e.g. 400K / 1M context). Gives 1M-window runs headroom to finish ~340K–360K turns with
+/// zero mid-turn compactions and unbroken KV prefix cache, while preventing ballooning past 400K+.
+pub const SOFT_MID_TURN_COMPACTION_CAP_TOKENS: usize = 380_000;
+
+/// Maximum number of recent completed tool-step batches carried verbatim across a mid-turn
+/// `ThreadEvent::Compacted` boundary so the model never suffers post-compaction amnesia on files
+/// it just wrote or commands it just ran.
+const MID_TURN_HOT_TAIL_MAX_BATCHES: usize = 6;
+
+/// Token ceiling for the carried mid-turn hot tail window.
+const MID_TURN_HOT_TAIL_MAX_TOKENS: usize = 24_000;
+
 pub const COMPACTION_SYSTEM_PROMPT: &str = "\
 You are compacting an ongoing software-engineering conversation so the assistant can continue seamlessly without losing critical context.
 Produce a concise, high-signal structured summary in Markdown with these exact sections:
@@ -172,11 +185,13 @@ pub fn should_persist_compaction(
 }
 
 /// Returns whether a long single-turn execution should persist a mid-turn `ThreadEvent::Compacted`
-/// checkpoint before sending the next step request, avoiding per-step truncation & KV-cache churn.
+/// checkpoint before sending the next step request, avoiding per-step truncation, KV-cache churn,
+/// and long-context decode degradation on 400K/1M-window models.
 pub fn should_persist_mid_turn_compaction(
     history: &[ThreadEvent],
     current_turn_id: TurnId,
     step_budget: usize,
+    soft_cap_tokens: Option<usize>,
 ) -> Option<(usize, u64)> {
     let window = active_event_window(history);
     let compactable_count = window
@@ -186,9 +201,13 @@ pub fn should_persist_mid_turn_compaction(
     if compactable_count < 8 {
         return None;
     }
-    let raw_msgs = map_events_to_raw_messages(window, current_turn_id);
+    let raw_msgs = build_active_messages(history, current_turn_id);
     let estimated = estimate_messages_tokens(&raw_msgs);
-    let threshold = step_budget.saturating_mul(COMPACTION_TRIGGER_PCT) / 100;
+    let pct_threshold = step_budget.saturating_mul(COMPACTION_TRIGGER_PCT) / 100;
+    let threshold = match soft_cap_tokens {
+        Some(cap) => pct_threshold.min(cap),
+        None => pct_threshold,
+    };
     (estimated >= threshold).then_some((compactable_count, estimated as u64))
 }
 
@@ -266,6 +285,17 @@ pub fn build_deterministic_compaction_summary(events: &[ThreadEvent]) -> String 
                             modified_files.push(p.to_string());
                         }
                     }
+                    "multi_edit" => {
+                        if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+                            for item in edits {
+                                if let Some(p) = item.get("path").and_then(Value::as_str)
+                                    && modified_seen.insert(p.to_string())
+                                {
+                                    modified_files.push(p.to_string());
+                                }
+                            }
+                        }
+                    }
                     "read_file" => {
                         if let Some(p) = args.get("path").and_then(Value::as_str)
                             && read_seen.insert(p.to_string())
@@ -303,14 +333,15 @@ pub fn build_deterministic_compaction_summary(events: &[ThreadEvent]) -> String 
         sections.push(format!("User requests:\n- {}", recent.join("\n- ")));
     }
     if !modified_files.is_empty() {
-        sections.push(format!("Files modified: {}", modified_files.join(", ")));
+        let sample: Vec<String> = modified_files.into_iter().take(24).collect();
+        sections.push(format!("Files modified: {}", sample.join(", ")));
     }
     if !read_files.is_empty() {
-        let sample: Vec<String> = read_files.into_iter().take(12).collect();
+        let sample: Vec<String> = read_files.into_iter().take(16).collect();
         sections.push(format!("Files inspected: {}", sample.join(", ")));
     }
     if !commands.is_empty() {
-        let recent: Vec<String> = commands.into_iter().rev().take(5).rev().collect();
+        let recent: Vec<String> = commands.into_iter().rev().take(8).rev().collect();
         sections.push(format!("Recent commands:\n- {}", recent.join("\n- ")));
     }
     if let Some(asst) = last_assistant {
@@ -321,6 +352,55 @@ pub fn build_deterministic_compaction_summary(events: &[ThreadEvent]) -> String 
     } else {
         sections.join("\n\n")
     }
+}
+
+/// Detects whether an LLM-produced compaction summary appears truncated or too sparse (e.g. a
+/// reasoning model exhausted `max_tokens` inside its thinking trace and cut off mid-sentence).
+pub fn looks_like_truncated_summary(summary: &str, active_events_count: usize) -> bool {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if active_events_count >= 12 && trimmed.chars().count() < 400 {
+        return true;
+    }
+    // Abrupt dangling syntax or mid-clause cutoffs (like `docker create --` or `kernel/src/`).
+    if trimmed.ends_with("--")
+        || trimmed.ends_with(':')
+        || trimmed.ends_with(',')
+        || trimmed.ends_with('(')
+        || trimmed.ends_with('[')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('`')
+        || trimmed.ends_with("**")
+        || trimmed.ends_with(" -")
+    {
+        return true;
+    }
+    // Unbalanced code fences indicate a hard output cutoff mid-block.
+    let fence_count = trimmed
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    fence_count % 2 == 1
+}
+
+/// Produces the final persisted compaction summary, automatically augmenting truncated/sparse
+/// LLM outputs with the deterministic working-set snapshot so post-compaction amnesia cannot occur.
+pub fn finalize_compaction_summary(llm_summary: Option<&str>, history: &[ThreadEvent]) -> String {
+    let active_count = active_event_window(history)
+        .iter()
+        .filter(|e| !matches!(e, ThreadEvent::Compacted { .. }))
+        .count();
+    let trimmed = llm_summary.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return build_deterministic_compaction_summary(history);
+    }
+    if looks_like_truncated_summary(trimmed, active_count) {
+        let snapshot = build_deterministic_compaction_summary(history);
+        return format!("{trimmed}\n\n## Deterministic State Snapshot\n{snapshot}");
+    }
+    trimmed.to_string()
 }
 
 /// Extract unique `@session:<id_or_hex_prefix>` references from text (works both with
@@ -378,13 +458,144 @@ pub fn events_to_messages_with_refs(
     referenced_sessions: &[String],
     budget_tokens: usize,
 ) -> Vec<InferenceMessage> {
-    let window = active_event_window(events);
-    let mut out = Vec::with_capacity(referenced_sessions.len() + window.len());
+    let active_msgs = build_active_messages(events, current_turn_id);
+    let mut out = Vec::with_capacity(referenced_sessions.len() + active_msgs.len());
     for block in referenced_sessions {
         out.push(InferenceMessage::text(ModelRole::System, block.clone()));
     }
-    out.extend(map_events_to_raw_messages(window, current_turn_id));
+    out.extend(active_msgs);
     fit_messages_to_budget(out, budget_tokens)
+}
+
+/// Builds the active-window messages starting at the latest `ThreadEvent::Compacted` checkpoint.
+/// For mid-turn compactions (where the events immediately preceding `Compacted` belong to the same
+/// turn's tool loop), preserves a deterministic hot tail of the most recent completed tool-step
+/// batches right after the summary + continuation anchor so the model retains exact working state
+/// without breaking KV-cache prefix stability across subsequent steps.
+fn build_active_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<InferenceMessage> {
+    let Some(compacted_idx) = events
+        .iter()
+        .rposition(|ev| matches!(ev, ThreadEvent::Compacted { .. }))
+    else {
+        return map_events_to_raw_messages(events, current_turn_id);
+    };
+
+    let hot_tail = extract_mid_turn_hot_tail(events, compacted_idx, current_turn_id);
+    let mut post_msgs = map_events_to_raw_messages(&events[compacted_idx..], current_turn_id);
+    if hot_tail.is_empty() {
+        return post_msgs;
+    }
+
+    // Insert the carried hot tail immediately after `[System(Compacted), User(Continue...)]`
+    // (or after the leading System message if a real post-compaction UserMessage already starts
+    // a new turn — note `extract_mid_turn_hot_tail` only activates when `Compacted` happened
+    // mid-turn on the same `turn_id`).
+    let insert_at = post_msgs
+        .iter()
+        .position(|m| m.role == ModelRole::User)
+        .map(|u_idx| u_idx + 1)
+        .unwrap_or_else(|| {
+            post_msgs
+                .iter()
+                .position(|m| m.role != ModelRole::System)
+                .unwrap_or(post_msgs.len())
+        });
+    post_msgs.splice(insert_at..insert_at, hot_tail);
+    post_msgs
+}
+
+/// Extracts up to `MID_TURN_HOT_TAIL_MAX_BATCHES` complete tool-call/result batches immediately
+/// preceding a mid-turn `ThreadEvent::Compacted` event (bounded by `MID_TURN_HOT_TAIL_MAX_TOKENS`).
+fn extract_mid_turn_hot_tail(
+    events: &[ThreadEvent],
+    compacted_idx: usize,
+    current_turn_id: TurnId,
+) -> Vec<InferenceMessage> {
+    let ThreadEvent::Compacted {
+        turn_id: compact_turn_id,
+        ..
+    } = events[compacted_idx]
+    else {
+        return Vec::new();
+    };
+    if compacted_idx == 0 {
+        return Vec::new();
+    }
+
+    // Walk backwards from `compacted_idx` while staying strictly inside the same turn's tool loop
+    // (stop at any prior `Compacted`, `UserMessage`, `AssistantMessage`, or different `turn_id`).
+    let mut start = compacted_idx;
+    while start > 0 {
+        match &events[start - 1] {
+            ThreadEvent::ToolInvoked { turn_id, .. }
+            | ThreadEvent::ToolCompleted { turn_id, .. }
+                if *turn_id == compact_turn_id =>
+            {
+                start -= 1;
+            }
+            _ => break,
+        }
+    }
+    if start == compacted_idx {
+        return Vec::new();
+    }
+
+    // Only keep pre-compaction hot tail when `Compacted` actually belongs to the active turn
+    // (or wasn't superseded by a subsequent user turn in the post-compaction slice).
+    if events[compacted_idx + 1..]
+        .iter()
+        .any(|e| matches!(e, ThreadEvent::UserMessage { .. }))
+    {
+        return Vec::new();
+    }
+
+    let mut pre_msgs = map_events_to_raw_messages(&events[start..compacted_idx], current_turn_id);
+    // Remove the synthetic continuation anchor that `map_events_to_raw_messages` adds when there
+    // is no `UserMessage` in the slice.
+    pre_msgs.retain(|m| m.role != ModelRole::User);
+
+    // Strip verbose pre-compaction reasoning text to save tokens while preserving empty
+    // `reasoning_content: Some("")` on active-turn assistant tool calls for DeepSeek compliance.
+    for msg in &mut pre_msgs {
+        if msg.role == ModelRole::Assistant && msg.reasoning_content.is_some() {
+            msg.reasoning_content = Some(String::new());
+        }
+    }
+
+    let ranges = find_tool_step_ranges(&pre_msgs);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+
+    let mut selected_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut used_tokens = 0usize;
+    for &(s, e) in ranges.iter().rev().take(MID_TURN_HOT_TAIL_MAX_BATCHES) {
+        let step_tokens = estimate_messages_tokens(&pre_msgs[s..e]);
+        if !selected_ranges.is_empty() && used_tokens + step_tokens > MID_TURN_HOT_TAIL_MAX_TOKENS {
+            break;
+        }
+        if selected_ranges.is_empty() && step_tokens > MID_TURN_HOT_TAIL_MAX_TOKENS {
+            // Still preserve the single most recent step with bounded tool outputs so the model
+            // always sees the immediate result it was acting on.
+            let mut single = pre_msgs[s..e].to_vec();
+            for m in &mut single {
+                if m.role == ModelRole::Tool && m.content.chars().count() > 4_000 {
+                    m.content =
+                        truncate_head_tail(&m.content, 4_000, "trimmed hot-tail tool output");
+                }
+            }
+            return single;
+        }
+        used_tokens += step_tokens;
+        selected_ranges.push((s, e));
+    }
+    selected_ranges.reverse();
+
+    let mut out = Vec::new();
+    for (s, e) in selected_ranges {
+        out.extend_from_slice(&pre_msgs[s..e]);
+    }
+    out
 }
 
 fn map_events_to_raw_messages(
@@ -952,4 +1163,190 @@ fn find_tool_step_ranges(msgs: &[InferenceMessage]) -> Vec<(usize, usize)> {
         }
     }
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use dive_proto::{ThreadId, ToolResult, WhaleId};
+
+    fn dummy_user(tid: ThreadId, turn_id: TurnId, text: &str) -> ThreadEvent {
+        ThreadEvent::UserMessage {
+            thread_id: tid,
+            turn_id,
+            author: WhaleId("w1".into()),
+            content: text.into(),
+            images: vec![],
+            timestamp: Utc::now(),
+        }
+    }
+
+    fn dummy_tool_pair(
+        tid: ThreadId,
+        turn_id: TurnId,
+        id: &str,
+        name: &str,
+        args: &str,
+        out: &str,
+    ) -> [ThreadEvent; 2] {
+        [
+            ThreadEvent::ToolInvoked {
+                thread_id: tid,
+                turn_id,
+                call: ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments_json: args.into(),
+                },
+                brief: None,
+                reasoning_content: Some("long verbose reasoning trace ".repeat(20)),
+                usage: None,
+                timestamp: Utc::now(),
+            },
+            ThreadEvent::ToolCompleted {
+                thread_id: tid,
+                turn_id,
+                result: ToolResult {
+                    tool_call_id: id.into(),
+                    name: name.into(),
+                    output: out.into(),
+                    is_error: false,
+                },
+                timestamp: Utc::now(),
+            },
+        ]
+    }
+
+    #[test]
+    fn finalize_compaction_summary_augments_truncated_llm_output() {
+        let tid = ThreadId::new();
+        let turn_id = TurnId::new();
+        let mut history = vec![dummy_user(tid, turn_id, "Build a RISC-V kernel")];
+        for i in 0..8 {
+            history.extend(dummy_tool_pair(
+                tid,
+                turn_id,
+                &format!("c{i}"),
+                "multi_edit",
+                r#"{"edits":[{"path":"kernel/src/net.rs","old_string":"a","new_string":"b"}]}"#,
+                "ok",
+            ));
+        }
+        // Simulate a reasoning model running out of max_tokens mid-sentence.
+        let truncated = "# Summary\n- `work/nginx/` — extracted via `docker create --";
+        let out = finalize_compaction_summary(Some(truncated), &history);
+        assert!(out.contains("Deterministic State Snapshot"));
+        assert!(out.contains("kernel/src/net.rs"));
+
+        // Well-formed complete summaries should not be duplicated.
+        let complete = format!(
+            "# Summary\n{}\nAll tests pass.",
+            "Detailed factual findings about the kernel architecture. ".repeat(12)
+        );
+        let out_ok = finalize_compaction_summary(Some(&complete), &history);
+        assert!(!out_ok.contains("Deterministic State Snapshot"));
+        assert_eq!(out_ok, complete);
+    }
+
+    #[test]
+    fn mid_turn_compaction_preserves_recent_hot_tail_and_stable_prefix() {
+        let tid = ThreadId::new();
+        let turn_id = TurnId::new();
+        let mut history = vec![dummy_user(tid, turn_id, "Build kernel")];
+        for i in 0..10 {
+            history.extend(dummy_tool_pair(
+                tid,
+                turn_id,
+                &format!("pre-{i}"),
+                "run_command",
+                &format!(r#"{{"command":"step {i}"}}"#),
+                &format!("output for step {i}"),
+            ));
+        }
+        history.push(ThreadEvent::Compacted {
+            thread_id: tid,
+            turn_id,
+            summary: "Compacted summary of steps 0..9.".into(),
+            compacted_events: 21,
+            estimated_tokens_before: 300_000,
+            estimated_tokens_after: 500,
+            timestamp: Utc::now(),
+        });
+
+        let msgs_step0 = events_to_messages(&history, turn_id, 200_000);
+        // Should contain: System(Compacted), User(Continue...), plus last 6 tool batches (pre-4..pre-9)
+        assert_eq!(msgs_step0[0].role, ModelRole::System);
+        assert_eq!(msgs_step0[1].role, ModelRole::User);
+        let tool_ids: Vec<&str> = msgs_step0
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(
+            tool_ids,
+            vec!["pre-4", "pre-5", "pre-6", "pre-7", "pre-8", "pre-9"]
+        );
+        // Carried hot-tail assistant messages strip verbose reasoning to save tokens.
+        for m in &msgs_step0 {
+            if m.role == ModelRole::Assistant {
+                assert_eq!(m.reasoning_content.as_deref(), Some(""));
+            }
+        }
+
+        // Subsequent post-compaction step keeps the exact same prefix (KV-cache stability).
+        history.extend(dummy_tool_pair(
+            tid,
+            turn_id,
+            "post-0",
+            "run_command",
+            r#"{"command":"post step"}"#,
+            "post output",
+        ));
+        let msgs_step1 = events_to_messages(&history, turn_id, 200_000);
+        assert_eq!(&msgs_step1[..msgs_step0.len()], &msgs_step0[..]);
+        assert_eq!(
+            msgs_step1.last().and_then(|m| m.tool_call_id.as_deref()),
+            Some("post-0")
+        );
+    }
+
+    #[test]
+    fn pre_turn_compaction_does_not_leak_previous_turn_tool_tail() {
+        let tid = ThreadId::new();
+        let turn1 = TurnId::new();
+        let turn2 = TurnId::new();
+        let mut history = vec![dummy_user(tid, turn1, "Turn 1")];
+        history.extend(dummy_tool_pair(
+            tid,
+            turn1,
+            "t1-call",
+            "run_command",
+            r#"{"command":"ls"}"#,
+            "ok",
+        ));
+        history.push(ThreadEvent::AssistantMessage {
+            thread_id: tid,
+            turn_id: turn1,
+            content: "Turn 1 done".into(),
+            reasoning_summary: None,
+            usage: None,
+            timestamp: Utc::now(),
+        });
+        history.push(ThreadEvent::Compacted {
+            thread_id: tid,
+            turn_id: turn2,
+            summary: "Turn 1 completed.".into(),
+            compacted_events: 4,
+            estimated_tokens_before: 100_000,
+            estimated_tokens_after: 200,
+            timestamp: Utc::now(),
+        });
+        history.push(dummy_user(tid, turn2, "Turn 2"));
+
+        let msgs = events_to_messages(&history, turn2, 200_000);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, ModelRole::System);
+        assert_eq!(msgs[1].role, ModelRole::User);
+        assert_eq!(msgs[1].content, "Turn 2");
+    }
 }

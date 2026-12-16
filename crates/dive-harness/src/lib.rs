@@ -1,14 +1,16 @@
 mod context;
+pub mod subagent;
 pub mod tools;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use context::{
-    COMPACTION_SYSTEM_PROMPT, TokenCalibrator, active_event_window,
-    build_deterministic_compaction_summary, effective_message_budget, estimate_messages_tokens,
-    estimate_text_tokens, estimate_tool_schemas_tokens, events_to_messages,
-    events_to_messages_with_refs, extract_session_refs, model_context_window,
-    render_events_for_compaction, should_persist_compaction, should_persist_mid_turn_compaction,
+    COMPACTION_SYSTEM_PROMPT, SOFT_MID_TURN_COMPACTION_CAP_TOKENS, TokenCalibrator,
+    active_event_window, build_deterministic_compaction_summary, effective_message_budget,
+    estimate_messages_tokens, estimate_text_tokens, estimate_tool_schemas_tokens,
+    events_to_messages, events_to_messages_with_refs, extract_session_refs,
+    finalize_compaction_summary, model_context_window, render_events_for_compaction,
+    should_persist_compaction, should_persist_mid_turn_compaction,
 };
 use dive_llm::{CompletionRequest, LlmError, ModelProvider, StreamDelta, ToolSchema};
 use dive_proto::{
@@ -22,11 +24,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+pub use subagent::{SubagentOutputTool, SubagentRegistry, SubagentTool, register_subagent_tool};
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore};
 pub use tools::{
-    EditFileTool, JobKillTool, JobListTool, JobOutputTool, ListDirTool, ReadFileTool,
-    RunCommandTool, TodoWriteTool, WebFetchTool, WebSearchTool, WriteFileTool,
+    EditFileTool, JobKillTool, JobListTool, JobOutputTool, ListDirTool, MultiEditTool,
+    ReadFileTool, RunCommandTool, TodoWriteTool, WebFetchTool, WebSearchTool, WriteFileTool,
     register_default_tools, register_default_tools_with_jobs, register_web_tools,
 };
 
@@ -147,6 +150,7 @@ pub struct HarnessEngine {
     reasoning_effort: ReasoningEffort,
     max_steps: Option<usize>,
     context_window_override: Option<usize>,
+    soft_compaction_tokens: Option<usize>,
     max_tool_concurrency: usize,
 }
 
@@ -171,6 +175,7 @@ impl HarnessEngine {
             reasoning_effort: ReasoningEffort::Medium,
             max_steps: None,
             context_window_override: None,
+            soft_compaction_tokens: Some(SOFT_MID_TURN_COMPACTION_CAP_TOKENS),
             max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
         }
     }
@@ -190,6 +195,13 @@ impl HarnessEngine {
     /// Optional explicit model context window override (in tokens).
     pub fn with_context_window(mut self, context_window: Option<usize>) -> Self {
         self.context_window_override = context_window;
+        self
+    }
+
+    /// Optional absolute soft token cap for proactive mid-turn compaction on large-window models.
+    /// Defaults to `Some(260_000)`; pass `None` to compact strictly at 82% of the model budget.
+    pub fn with_soft_compaction_tokens(mut self, cap: Option<usize>) -> Self {
+        self.soft_compaction_tokens = cap;
         self
     }
 
@@ -345,12 +357,19 @@ impl HarnessEngine {
             let step_budget = calibrator.adjusted_budget(raw_budget);
 
             // Proactive mid-turn compaction: when a long single-turn run approaches the context
-            // limit, persist a clean checkpoint once instead of shredding fresh tool outputs and
-            // busting KV prefix cache on every subsequent step.
+            // limit (or the soft cap on 400K/1M models), persist a clean checkpoint once instead
+            // of shredding fresh tool outputs, busting KV prefix cache, or letting context balloon.
+            let adjusted_soft_cap = self
+                .soft_compaction_tokens
+                .map(|cap| calibrator.adjusted_budget(cap));
             if step > 0
-                && last_mid_turn_compact_step.is_none_or(|prev| step >= prev + 4)
-                && let Some((compacted_events, before_tokens)) =
-                    should_persist_mid_turn_compaction(&history, turn_id, step_budget)
+                && last_mid_turn_compact_step.is_none_or(|prev| step >= prev + 8)
+                && let Some((compacted_events, before_tokens)) = should_persist_mid_turn_compaction(
+                    &history,
+                    turn_id,
+                    step_budget,
+                    adjusted_soft_cap,
+                )
             {
                 let summary = self
                     .summarize_history_for_compaction(&history, cancel)
@@ -534,11 +553,11 @@ impl HarnessEngine {
                 .await;
             let done_events: Vec<ThreadEvent> = results
                 .into_iter()
-                .map(|result| ThreadEvent::ToolCompleted {
+                .map(|(result, completed_at)| ThreadEvent::ToolCompleted {
                     thread_id,
                     turn_id,
                     result,
-                    timestamp: Utc::now(),
+                    timestamp: completed_at,
                 })
                 .collect();
             if !done_events.is_empty() {
@@ -570,7 +589,9 @@ impl HarnessEngine {
             tools: BTreeMap::new(),
             enable_reasoning: false,
             reasoning_effort: ReasoningEffort::Off,
-            max_tokens: Some(4096),
+            // Generous ceiling so always-reasoning models (which may ignore `enable_reasoning: false`
+            // and emit thinking tokens out of the same `max_tokens` budget) never truncate the summary.
+            max_tokens: Some(16_384),
         };
         let res = if let Some(sig) = cancel {
             tokio::select! {
@@ -582,8 +603,8 @@ impl HarnessEngine {
             self.provider.complete(&req).await
         };
         match res {
-            Ok(resp) if !resp.content.trim().is_empty() => Ok(resp.content.trim().to_string()),
-            _ => Ok(build_deterministic_compaction_summary(history)),
+            Ok(resp) => Ok(finalize_compaction_summary(Some(&resp.content), history)),
+            Err(_) => Ok(finalize_compaction_summary(None, history)),
         }
     }
 
@@ -728,7 +749,7 @@ impl HarnessEngine {
         authorizer: Option<&dyn ToolAuthorizer>,
         cancel: Option<&CancelSignal>,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
-    ) -> (Vec<ToolResult>, bool) {
+    ) -> (Vec<(ToolResult, chrono::DateTime<Utc>)>, bool) {
         let parsed: Vec<ParsedCall> = calls
             .iter()
             .map(|c| {
@@ -837,8 +858,9 @@ impl HarnessEngine {
                 self.execute_parsed_call(call, entry.tool.as_ref(), &entry.args, policy, authorizer)
                     .await
             };
+            let completed_at = Utc::now();
             on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
-            results.push(res);
+            results.push((res, completed_at));
             cursor += 1;
         }
         (results, false)
@@ -854,8 +876,8 @@ impl HarnessEngine {
         cancel: Option<&CancelSignal>,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
         dedup_identical: bool,
-    ) -> (Vec<ToolResult>, bool) {
-        let mut ordered: Vec<Option<ToolResult>> = vec![None; calls.len()];
+    ) -> (Vec<(ToolResult, chrono::DateTime<Utc>)>, bool) {
+        let mut ordered: Vec<Option<(ToolResult, chrono::DateTime<Utc>)>> = vec![None; calls.len()];
 
         // Phase 1: run sequential authorization checks first (if any), decoupling auth from execution.
         let mut approved_indices = Vec::with_capacity(calls.len());
@@ -880,8 +902,9 @@ impl HarnessEngine {
                         output: reason,
                         is_error: true,
                     };
+                    let completed_at = Utc::now();
                     on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
-                    ordered[idx] = Some(res);
+                    ordered[idx] = Some((res, completed_at));
                     continue;
                 }
             }
@@ -950,6 +973,7 @@ impl HarnessEngine {
             let Some(joined) = next else { break };
             match joined {
                 Ok((member_indices, outcome)) => {
+                    let completed_at = Utc::now();
                     for idx in member_indices {
                         let call = &calls[idx];
                         let res = match &outcome {
@@ -967,7 +991,7 @@ impl HarnessEngine {
                             },
                         };
                         on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
-                        ordered[idx] = Some(res);
+                        ordered[idx] = Some((res, completed_at));
                     }
                 }
                 Err(join_err) if !join_err.is_cancelled() => {
@@ -988,8 +1012,9 @@ impl HarnessEngine {
                         output: "tool execution failed unexpectedly (task panicked)".into(),
                         is_error: true,
                     };
+                    let completed_at = Utc::now();
                     on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
-                    *slot = Some(res);
+                    *slot = Some((res, completed_at));
                 }
             }
         }
@@ -1758,13 +1783,14 @@ mod tests {
         let streamed_done_cb = streamed_done.clone();
         let policy = SandboxPolicy::strict(PathBuf::from("/tmp"));
 
-        let (results, cancelled) = engine
+        let (results_with_ts, cancelled) = engine
             .execute_tool_batch(&calls, &policy, Some(&auth), None, &move |chunk| {
                 if matches!(chunk, TurnStreamChunk::ToolCompleted(_)) {
                     streamed_done_cb.fetch_add(1, Ordering::SeqCst);
                 }
             })
             .await;
+        let results: Vec<ToolResult> = results_with_ts.into_iter().map(|(r, _)| r).collect();
 
         assert!(!cancelled);
         assert_eq!(auth.0.load(Ordering::SeqCst), 6);
@@ -2034,9 +2060,10 @@ mod tests {
             },
         ];
 
-        let (results, cancelled) = engine
+        let (results_with_ts, cancelled) = engine
             .execute_tool_batch(&calls, &policy, None, None, &|_| {})
             .await;
+        let results: Vec<ToolResult> = results_with_ts.into_iter().map(|(r, _)| r).collect();
         assert!(!cancelled);
         assert_eq!(results.len(), 4);
         assert!(results.iter().all(|r| !r.is_error), "results={results:?}");
@@ -2045,6 +2072,252 @@ mod tests {
             std::fs::read_to_string(dir.join("b.txt")).unwrap(),
             "file_b"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_edit_applies_atomically_and_rolls_back_on_error() {
+        let dir = std::env::temp_dir().join(format!("dive-multi-edit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.rs"),
+            "fn alpha() -> i32 { 1 }\nfn beta() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("b.rs"), "const VALUE: i32 = 10;\n").unwrap();
+
+        let policy = SandboxPolicy::strict(dir.clone());
+        let sandbox = LocalProcessSandbox;
+        let ctx = ToolContext {
+            sandbox: &sandbox,
+            policy: &policy,
+        };
+        let tool = MultiEditTool;
+
+        // 1. Failing second edit must NOT modify a.rs (strict atomicity).
+        let err = tool
+            .execute(
+                &ctx,
+                serde_json::json!({
+                    "edits": [
+                        { "path": "a.rs", "old_string": "1", "new_string": "100" },
+                        { "path": "b.rs", "old_string": "DOES_NOT_EXIST", "new_string": "200" }
+                    ]
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("0 files modified"), "unexpected err: {err}");
+        assert!(
+            std::fs::read_to_string(dir.join("a.rs"))
+                .unwrap()
+                .contains("{ 1 }")
+        );
+
+        // 2. Valid multi-hunk + multi-file edits succeed together.
+        let ok = tool
+            .execute(
+                &ctx,
+                serde_json::json!({
+                    "edits": [
+                        { "path": "a.rs", "old_string": "{ 1 }", "new_string": "{ 10 }" },
+                        { "path": "a.rs", "old_string": "{ 2 }", "new_string": "{ 20 }" },
+                        { "path": "b.rs", "old_string": "10;", "new_string": "42;" }
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(ok.contains("3 replacement(s) across 2 file(s)"), "ok={ok}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.rs")).unwrap(),
+            "fn alpha() -> i32 { 10 }\nfn beta() -> i32 { 20 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.rs")).unwrap(),
+            "const VALUE: i32 = 42;\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_turn_compaction_respects_soft_cap_on_large_context_models() {
+        let tid = ThreadId::new();
+        let t1 = TurnId::new();
+        let mut events = vec![ThreadEvent::UserMessage {
+            thread_id: tid,
+            turn_id: t1,
+            author: WhaleId("u".into()),
+            content: "Build kernel".into(),
+            images: vec![],
+            timestamp: Utc::now(),
+        }];
+        // Push 10 steps (~400 tokens each -> ~4k tokens total)
+        let body = "x".repeat(1600);
+        for i in 0..10 {
+            events.push(ThreadEvent::ToolInvoked {
+                thread_id: tid,
+                turn_id: t1,
+                call: ToolCall {
+                    id: format!("c{i}"),
+                    name: "run_command".into(),
+                    arguments_json: r#"{"command":"echo hi"}"#.into(),
+                },
+                brief: None,
+                reasoning_content: None,
+                usage: None,
+                timestamp: Utc::now(),
+            });
+            events.push(ThreadEvent::ToolCompleted {
+                thread_id: tid,
+                turn_id: t1,
+                result: ToolResult {
+                    tool_call_id: format!("c{i}"),
+                    name: "run_command".into(),
+                    output: body.clone(),
+                    is_error: false,
+                },
+                timestamp: Utc::now(),
+            });
+        }
+        // Without soft cap on a 900K budget, ~4K tokens does not trigger compaction.
+        assert!(should_persist_mid_turn_compaction(&events, t1, 900_000, None).is_none());
+        // With a 3_000-token soft cap, mid-turn compaction triggers early.
+        assert!(should_persist_mid_turn_compaction(&events, t1, 900_000, Some(3_000)).is_some());
+    }
+
+    #[tokio::test]
+    async fn subagent_executes_isolated_read_only_task_and_supports_parallel_batch() {
+        struct QuickAnswerProvider;
+
+        #[async_trait]
+        impl ModelProvider for QuickAnswerProvider {
+            async fn complete(
+                &self,
+                req: &CompletionRequest,
+            ) -> Result<dive_proto::InferenceResponse, LlmError> {
+                let user_msg = req
+                    .messages
+                    .iter()
+                    .find(|m| m.role == ModelRole::User)
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                // Verify recursion guard: child registry must not expose `subagent`.
+                assert!(!req.tools.contains_key("subagent"));
+                assert!(req.tools.contains_key("read_file"));
+                assert!(!req.tools.contains_key("write_file"));
+                Ok(dive_proto::InferenceResponse {
+                    model: req.model.clone(),
+                    content: format!("summary for: {user_msg}"),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    prompt_cache_hit_tokens: None,
+                    usage: Some(dive_proto::TokenUsage {
+                        prompt_tokens: 100,
+                        completion_tokens: 25,
+                        cache_hit_tokens: 0,
+                        duration_ms: 10,
+                    }),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dive-subagent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let provider: Arc<dyn ModelProvider> = Arc::new(QuickAnswerProvider);
+        let sandbox: Arc<dyn SandboxRunner> = Arc::new(LocalProcessSandbox);
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let mut registry = ToolRegistry::new();
+        register_default_tools(&mut registry);
+        register_subagent_tool(
+            &mut registry,
+            provider.clone(),
+            sandbox.clone(),
+            "deepseek-flash",
+            ReasoningEffort::Medium,
+        );
+
+        let engine = HarnessEngine::new(
+            provider,
+            sandbox,
+            store.clone(),
+            registry,
+            "You are Dive.",
+            "deepseek-flash",
+        );
+        let policy = SandboxPolicy::strict(dir.clone());
+
+        let calls = vec![
+            ToolCall {
+                id: "s1".into(),
+                name: "subagent".into(),
+                arguments_json: r#"{"task":"inspect epoll ABI","mode":"read_only"}"#.into(),
+            },
+            ToolCall {
+                id: "s2".into(),
+                name: "subagent".into(),
+                arguments_json: r#"{"task":"inspect mmap flags","mode":"read_only"}"#.into(),
+            },
+        ];
+
+        let (results_with_ts, cancelled) = engine
+            .execute_tool_batch(&calls, &policy, None, None, &|_| {})
+            .await;
+        let results: Vec<ToolResult> = results_with_ts.into_iter().map(|(r, _)| r).collect();
+        assert!(!cancelled);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| !r.is_error), "results={results:?}");
+        assert!(results[0].output.contains("summary for: inspect epoll ABI"));
+        assert!(
+            results[1]
+                .output
+                .contains("summary for: inspect mmap flags")
+        );
+        // Background subagent launch returns immediately and can be collected via `subagent_output`.
+        let bg_launch = vec![ToolCall {
+            id: "s-bg".into(),
+            name: "subagent".into(),
+            arguments_json:
+                r#"{"task":"inspect virtio spec","mode":"read_only","run_in_background":true}"#
+                    .into(),
+        }];
+        let (bg_res, bg_cancelled) = engine
+            .execute_tool_batch(&bg_launch, &policy, None, None, &|_| {})
+            .await;
+        assert!(!bg_cancelled);
+        assert!(!bg_res[0].0.is_error);
+        assert!(bg_res[0].0.output.contains("sub-1"));
+
+        let wait_calls = vec![
+            ToolCall {
+                id: "s-wait".into(),
+                name: "subagent_output".into(),
+                arguments_json: r#"{"subagent_id":"sub-1","wait_secs":10}"#.into(),
+            },
+            ToolCall {
+                id: "s-list".into(),
+                name: "subagent_output".into(),
+                arguments_json: r#"{}"#.into(),
+            },
+        ];
+        let (wait_res, wait_cancelled) = engine
+            .execute_tool_batch(&wait_calls, &policy, None, None, &|_| {})
+            .await;
+        assert!(!wait_cancelled);
+        assert!(!wait_res[0].0.is_error, "wait={:?}", wait_res[0].0);
+        assert!(
+            wait_res[0]
+                .0
+                .output
+                .contains("summary for: inspect virtio spec")
+        );
+        assert!(wait_res[1].0.output.contains("sub-1"));
+
+        // Parent store must remain completely untouched by ephemeral subagent runs.
+        assert!(store.list_threads().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,11 +1,15 @@
 pub mod jobs;
 
-pub use jobs::{ForegroundOutcome, JobOutputSnapshot, JobRegistry, JobStatus, JobSummary};
+pub use jobs::{
+    ForegroundOutcome, JobOutputSnapshot, JobRegistry, JobStatus, JobSummary, PromoteReason,
+    RunOptions,
+};
 
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
@@ -262,13 +266,21 @@ impl SandboxRunner for LocalProcessSandbox {
         let wait_res = tokio::time::timeout(policy.timeout, child.wait()).await;
         match wait_res {
             Ok(Ok(status)) => {
-                pg_guard.disarm();
-                let stdout = collect_reader(stdout_task).await;
-                let stderr = collect_reader(stderr_task).await;
+                let (stdout_res, stderr_res) = tokio::join!(
+                    collect_reader_bounded(stdout_task, Duration::from_millis(400)),
+                    collect_reader_bounded(stderr_task, Duration::from_millis(400)),
+                );
+                if stdout_res.1 && stderr_res.1 {
+                    pg_guard.disarm();
+                } else {
+                    // An orphaned grandchild (e.g. background `sleep`) inherited stdio pipes;
+                    // terminate the process group so it neither hangs this call nor leaks.
+                    drop(pg_guard);
+                }
                 Ok(CommandOutput {
                     exit_code: status.code().unwrap_or(-1),
-                    stdout,
-                    stderr,
+                    stdout: stdout_res.0,
+                    stderr: stderr_res.0,
                 })
             }
             Ok(Err(io_err)) => {
@@ -279,72 +291,81 @@ impl SandboxRunner for LocalProcessSandbox {
                 // Terminate process group first so pipe writers close, then harvest partial output.
                 drop(pg_guard);
                 let _ = child.kill().await;
-                let stdout = collect_reader_bounded(stdout_task, Duration::from_millis(400)).await;
-                let stderr = collect_reader_bounded(stderr_task, Duration::from_millis(400)).await;
+                let (stdout_res, stderr_res) = tokio::join!(
+                    collect_reader_bounded(stdout_task, Duration::from_millis(400)),
+                    collect_reader_bounded(stderr_task, Duration::from_millis(400)),
+                );
                 Err(SandboxError::Timeout {
                     duration: policy.timeout,
-                    stdout,
-                    stderr,
+                    stdout: stdout_res.0,
+                    stderr: stderr_res.0,
                 })
             }
         }
     }
 }
 
+struct BoundedPipeReader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 fn spawn_bounded_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
-) -> tokio::task::JoinHandle<String> {
-    tokio::spawn(async move {
-        let mut buf = Vec::new();
+) -> BoundedPipeReader {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let shared = buf.clone();
+    let handle = tokio::spawn(async move {
         let mut chunk = [0u8; 8192];
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if buf.len() < MAX_CAPTURED_PIPE_BYTES {
-                        let take = n.min(MAX_CAPTURED_PIPE_BYTES - buf.len());
-                        buf.extend_from_slice(&chunk[..take]);
-                    } else if buf.len() >= MAX_CAPTURED_PIPE_BYTES {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() < MAX_CAPTURED_PIPE_BYTES {
+                        let take = n.min(MAX_CAPTURED_PIPE_BYTES - guard.len());
+                        guard.extend_from_slice(&chunk[..take]);
+                    } else if guard.len() >= MAX_CAPTURED_PIPE_BYTES {
                         // Keep draining pipe so child never blocks on a full OS pipe buffer,
                         // retaining the most recent tail if output exceeds cap.
                         let keep_tail = MAX_CAPTURED_PIPE_BYTES / 2;
                         if n >= keep_tail {
-                            buf.clear();
-                            buf.extend_from_slice(&chunk[n - keep_tail..n]);
+                            guard.clear();
+                            guard.extend_from_slice(&chunk[n - keep_tail..n]);
                         } else {
-                            let drop_n = (buf.len() + n).saturating_sub(MAX_CAPTURED_PIPE_BYTES);
+                            let drop_n = (guard.len() + n).saturating_sub(MAX_CAPTURED_PIPE_BYTES);
                             if drop_n > 0 {
-                                buf.drain(..drop_n);
+                                guard.drain(..drop_n);
                             }
-                            buf.extend_from_slice(&chunk[..n]);
+                            guard.extend_from_slice(&chunk[..n]);
                         }
                     }
                 }
             }
         }
-        String::from_utf8_lossy(&buf).into_owned()
-    })
-}
-
-async fn collect_reader(task: Option<tokio::task::JoinHandle<String>>) -> String {
-    match task {
-        Some(h) => h.await.unwrap_or_default(),
-        None => String::new(),
-    }
+    });
+    BoundedPipeReader { buf, handle }
 }
 
 async fn collect_reader_bounded(
-    task: Option<tokio::task::JoinHandle<String>>,
+    task: Option<BoundedPipeReader>,
     limit: Duration,
-) -> String {
-    match task {
-        Some(h) => tokio::time::timeout(limit, h)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default(),
-        None => String::new(),
-    }
+) -> (String, bool) {
+    let Some(BoundedPipeReader { buf, mut handle }) = task else {
+        return (String::new(), true);
+    };
+    let closed = match tokio::time::timeout(limit, &mut handle).await {
+        Ok(_) => true,
+        Err(_) => {
+            handle.abort();
+            false
+        }
+    };
+    let text = {
+        let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&guard).into_owned()
+    };
+    (text, closed)
 }
 
 /// Ensures the entire spawned Unix process group is terminated if the command times out
@@ -588,8 +609,8 @@ mod tests {
                 assert!(partial_stdout.contains("boot-ok"));
                 job_id
             }
-            ForegroundOutcome::Completed(out) => {
-                panic!("expected promotion on 250ms timeout, got completed: {out:?}");
+            other => {
+                panic!("expected promotion on 250ms timeout, got: {other:?}");
             }
         };
 
@@ -608,6 +629,139 @@ mod tests {
             }
         }
         assert!(saw_finish, "promoted job should finish and emit finish-ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_sandbox_does_not_hang_on_orphaned_pipe_inheriting_sleep() {
+        let dir = std::env::temp_dir().join(format!("dive-orphan-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let policy = SandboxPolicy::strict(dir.clone());
+        let spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo fast-exit; (sleep 30) &".into()],
+            cwd: PathBuf::from("."),
+            extra_env: BTreeMap::new(),
+        };
+        let started = std::time::Instant::now();
+        let out = LocalProcessSandbox.run(&policy, &spec).await.unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.contains("fast-exit"));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "expected fast return despite orphaned sleep, took {:?}",
+            started.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn early_stop_on_pattern_and_idle_timeout_avoid_dead_wait() {
+        let dir = std::env::temp_dir().join(format!("dive-early-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let registry = JobRegistry::new();
+        let mut policy = SandboxPolicy::strict(dir.clone());
+        policy.timeout = Duration::from_secs(20);
+
+        // 1. Pattern match with kill_on_stop: true terminates immediately instead of waiting 20s.
+        let trap_spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo booting; echo '[trap] page fault'; sleep 20".into(),
+            ],
+            cwd: PathBuf::from("."),
+            extra_env: BTreeMap::new(),
+        };
+        let started = std::time::Instant::now();
+        let outcome = registry
+            .run_or_promote_with_options(
+                &policy,
+                &trap_spec,
+                "qemu-trap".into(),
+                RunOptions {
+                    idle_timeout: None,
+                    stop_on_pattern: Some("[trap]".into()),
+                    kill_on_stop: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        match outcome {
+            ForegroundOutcome::StoppedEarly { reason, stdout, .. } => {
+                assert_eq!(reason, PromoteReason::PatternMatched("[trap]".into()));
+                assert!(stdout.contains("[trap] page fault"));
+            }
+            other => panic!("expected StoppedEarly, got {other:?}"),
+        }
+        assert!(
+            registry.list().is_empty(),
+            "killed job should be cleaned up"
+        );
+
+        // 2. Idle timeout promotes early when process goes silent (like QEMU wfi).
+        let wfi_spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo kernel-ready; sleep 20".into()],
+            cwd: PathBuf::from("."),
+            extra_env: BTreeMap::new(),
+        };
+        let started = std::time::Instant::now();
+        let outcome = registry
+            .run_or_promote_with_options(
+                &policy,
+                &wfi_spec,
+                "qemu-idle".into(),
+                RunOptions {
+                    idle_timeout: Some(Duration::from_millis(300)),
+                    stop_on_pattern: None,
+                    kill_on_stop: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let job_id = match outcome {
+            ForegroundOutcome::Promoted {
+                job_id,
+                reason,
+                partial_stdout,
+                ..
+            } => {
+                assert!(matches!(reason, PromoteReason::IdleTimeout(_)));
+                assert!(partial_stdout.contains("kernel-ready"));
+                job_id
+            }
+            other => panic!("expected Promoted on idle timeout, got {other:?}"),
+        };
+        let _ = registry.kill(&job_id).await.unwrap();
+
+        // 3. Background job_output with until_pattern waits until pattern arrives.
+        let bg_spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo init; sleep 0.15; echo listening:8080; sleep 20".into(),
+            ],
+            cwd: PathBuf::from("."),
+            extra_env: BTreeMap::new(),
+        };
+        let bg = registry.spawn(&policy, &bg_spec, "server".into()).unwrap();
+        let snap = registry
+            .read_output_with_options(&bg.id, Duration::from_secs(5), None, Some("listening:8080"))
+            .await
+            .unwrap();
+        assert!(snap.stdout_delta.contains("listening:8080"));
+        let _ = registry.kill(&bg.id).await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

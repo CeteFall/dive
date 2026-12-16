@@ -1085,6 +1085,34 @@ pub fn format_tool_input_preview(call: &ToolCall) -> Option<String> {
                 take_chars(new_s, 1200)
             ))
         }
+        "multi_edit" => {
+            let edits = v["edits"].as_array()?;
+            let mut lines = Vec::new();
+            for item in edits.iter().take(6) {
+                let path = item["path"].as_str().unwrap_or("");
+                let old_s = take_chars(item["old_string"].as_str().unwrap_or(""), 200);
+                let new_s = take_chars(item["new_string"].as_str().unwrap_or(""), 200);
+                lines.push(format!("{path}\n- {old_s}\n+ {new_s}"));
+            }
+            if edits.len() > 6 {
+                lines.push(format!("... (+{} more edits)", edits.len() - 6));
+            }
+            Some(lines.join("\n\n"))
+        }
+        "subagent" => {
+            let mode = v["mode"].as_str().unwrap_or("read_only");
+            let task = v["task"].as_str().unwrap_or("");
+            let bg = if v["run_in_background"].as_bool().unwrap_or(false) {
+                " · background"
+            } else {
+                ""
+            };
+            Some(format!("[{mode}{bg}]\n{}", take_chars(task, 1600)))
+        }
+        "subagent_output" => {
+            let id = v["subagent_id"].as_str().unwrap_or("list all");
+            Some(format!("subagent_id: {id}"))
+        }
         "write_file" => {
             let path = v["path"].as_str().unwrap_or("");
             let content = v["content"].as_str().unwrap_or("");
@@ -1131,6 +1159,34 @@ pub fn describe_tool_call(call: &ToolCall) -> (String, String) {
             "Edited".into(),
             clip_one_line(v["path"].as_str().unwrap_or(""), 72),
         ),
+        "multi_edit" => {
+            let count = v["edits"].as_array().map(Vec::len).unwrap_or(0);
+            let first = v["edits"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|e| e["path"].as_str())
+                .unwrap_or("");
+            let label = if count <= 1 {
+                first.to_string()
+            } else {
+                format!("{count} edits ({first}, ...)")
+            };
+            ("Multi-edited".into(), clip_one_line(&label, 72))
+        }
+        "subagent" => {
+            let mode = v["mode"].as_str().unwrap_or("read_only");
+            let task = v["task"].as_str().unwrap_or("");
+            let prefix = if v["run_in_background"].as_bool().unwrap_or(false) {
+                format!("Background subagent ({mode})")
+            } else {
+                format!("Subagent ({mode})")
+            };
+            (prefix, clip_one_line(task, 72))
+        }
+        "subagent_output" => {
+            let id = v["subagent_id"].as_str().unwrap_or("all");
+            ("Subagent output".into(), id.to_string())
+        }
         "web_search" => (
             "Searched web".into(),
             clip_one_line(v["query"].as_str().unwrap_or(""), 72),
@@ -1229,7 +1285,7 @@ where
         match call.name.as_str() {
             "run_command" | "job_output" | "job_list" | "job_kill" => commands += 1,
             "read_file" | "web_fetch" => reads += 1,
-            "write_file" | "edit_file" => writes += 1,
+            "write_file" | "edit_file" | "multi_edit" => writes += 1,
             "search_text" | "web_search" => searches += 1,
             "list_dir" | "find_files" => explores += 1,
             _ => others += 1,

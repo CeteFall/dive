@@ -162,8 +162,10 @@ pub struct DiveApp {
     message_style: MessageStyle,
     expand_reasoning_by_default: bool,
     expanded_items: HashSet<usize>,
+    /// Tracks which long work groups, tool outputs, thinking blocks, or diffs are expanded
+    /// beyond their inline preview cap (zero nested vertical scrollboxes).
+    expanded_full_items: HashSet<String>,
     scroll_handle: ScrollHandle,
-    nested_scroll_handles: std::cell::RefCell<HashMap<String, ScrollHandle>>,
     auto_scroll_pinned: bool,
     pending_scroll_to_bottom: bool,
     last_user_scroll_at: Option<Instant>,
@@ -307,6 +309,7 @@ impl DiveApp {
                 cx,
             )
             .borderless()
+            .multiline(10)
             .allow_empty_submit()
         });
         let sidebar_search_input = cx.new(|cx| {
@@ -566,8 +569,8 @@ impl DiveApp {
             message_style: MessageStyle::Subtle,
             expand_reasoning_by_default: false,
             expanded_items: HashSet::new(),
+            expanded_full_items: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
-            nested_scroll_handles: std::cell::RefCell::new(HashMap::new()),
             auto_scroll_pinned: true,
             pending_scroll_to_bottom: false,
             last_user_scroll_at: None,

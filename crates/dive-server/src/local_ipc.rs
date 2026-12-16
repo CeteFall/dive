@@ -1,6 +1,7 @@
 use crate::{WhaleDaemon, read_lock, write_lock};
 use dive_harness::{
-    CancelSignal, HarnessEngine, ToolRegistry, register_default_tools_with_jobs, register_web_tools,
+    CancelSignal, HarnessEngine, ToolRegistry, register_default_tools_with_jobs,
+    register_subagent_tool, register_web_tools,
 };
 use dive_llm::{CompletionRequest, ModelProvider};
 use dive_net::WhaleNetwork;
@@ -171,25 +172,30 @@ impl WhaleDaemon {
                 SandboxMode::WorktreeOnly => SandboxPolicy::strict(root.clone()),
                 SandboxMode::FullAccess => SandboxPolicy::full_access(root.clone()),
             };
-            let harness = if let Some(rules) = load_project_rules(&root) {
-                let llm: Arc<dyn ModelProvider> = read_lock(&self.llm).clone();
-                let mut registry = ToolRegistry::new();
-                register_default_tools_with_jobs(&mut registry, self.jobs.clone());
-                register_web_tools(&mut registry, llm.clone());
-                Arc::new(
-                    HarnessEngine::new(
-                        llm,
-                        Arc::new(LocalProcessSandbox),
-                        self.store.clone(),
-                        registry,
-                        crate::build_agent_system_prompt(Some(&rules)),
-                        active_model,
-                    )
-                    .with_reasoning_effort(effort),
+            let rules = load_project_rules(&root);
+            let llm: Arc<dyn ModelProvider> = read_lock(&self.llm).clone();
+            let sandbox: Arc<dyn dive_sandbox::SandboxRunner> = Arc::new(LocalProcessSandbox);
+            let mut registry = ToolRegistry::new();
+            register_default_tools_with_jobs(&mut registry, self.jobs.clone());
+            register_web_tools(&mut registry, llm.clone());
+            register_subagent_tool(
+                &mut registry,
+                llm.clone(),
+                sandbox.clone(),
+                active_model.clone(),
+                effort,
+            );
+            let harness = Arc::new(
+                HarnessEngine::new(
+                    llm,
+                    sandbox,
+                    self.store.clone(),
+                    registry,
+                    crate::build_agent_system_prompt(Some(&root), rules.as_deref()),
+                    active_model,
                 )
-            } else {
-                read_lock(&self.harness).clone()
-            };
+                .with_reasoning_effort(effort),
+            );
             (policy, harness)
         } else {
             let llm: Arc<dyn ModelProvider> = read_lock(&self.llm).clone();

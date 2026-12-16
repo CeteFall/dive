@@ -2144,7 +2144,46 @@ fn render_math_node(node: &MathNode, size_px: f32, palette: ThemePalette) -> Any
 // Lightweight Code Block Syntax Highlighting -> GPUI StyledText
 // ---------------------------------------------------------------------------
 
-fn highlight_code(code: &str, lang: &str, is_dark: bool) -> StyledText {
+pub fn lang_from_path(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    let filename = lower.rsplit('/').next().unwrap_or(&lower);
+    match filename {
+        "makefile" | "gnumakefile" => return "makefile",
+        "dockerfile" => return "dockerfile",
+        "cargo.lock" => return "toml",
+        _ => {}
+    }
+    match filename.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("rs") => "rust",
+        Some("py" | "pyi") => "python",
+        Some("sh" | "bash" | "zsh") => "bash",
+        Some("js" | "mjs" | "cjs") => "js",
+        Some("ts" | "mts" | "cts") => "ts",
+        Some("tsx") => "tsx",
+        Some("jsx") => "jsx",
+        Some("c" | "h") => "c",
+        Some("cc" | "cpp" | "cxx" | "hpp" | "hh") => "cpp",
+        Some("go") => "go",
+        Some("java") => "java",
+        Some("kt" | "kts") => "kotlin",
+        Some("swift") => "swift",
+        Some("rb") => "ruby",
+        Some("toml") => "toml",
+        Some("yaml" | "yml") => "yaml",
+        Some("json" | "jsonc") => "json",
+        Some("md" | "markdown") => "markdown",
+        Some("sql") => "sql",
+        Some("html" | "htm") => "html",
+        Some("css" | "scss") => "css",
+        Some("xml" | "svg") => "xml",
+        Some("s" | "asm") => "asm",
+        Some("ld") => "ld",
+        Some("diff" | "patch") => "diff",
+        _ => "",
+    }
+}
+
+pub fn highlight_code(code: &str, lang: &str, is_dark: bool) -> StyledText {
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let (comment_col, string_col, kw_col, num_col) = if is_dark {
         (0x6b7280, 0x86efac, 0xc084fc, 0xfbbf24)
@@ -2450,6 +2489,104 @@ pub fn stabilize_streaming_markdown(src: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn render_code_card<V: 'static>(
+    id_prefix: &str,
+    lang: &str,
+    header_label: Option<&str>,
+    code: &str,
+    palette: ThemePalette,
+    code_font: &str,
+    code_font_size: f32,
+    select_ctx: &TextSelectContext,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let copy_code = code.to_string();
+    let label = header_label
+        .map(ToOwned::to_owned)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if lang.is_empty() {
+                "code".to_string()
+            } else {
+                lang.to_string()
+            }
+        });
+    let code_plain = SharedString::from(code.to_string());
+    let code_styled = highlight_code(code, lang, palette.is_dark);
+    let code_font_ss = SharedString::from(code_font.to_string());
+    div()
+        .w_full()
+        .min_w_0()
+        .rounded_lg()
+        .overflow_hidden()
+        .bg(rgb(palette.code_bg))
+        .border_1()
+        .border_color(rgb(palette.border))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .px_3()
+                .py_1()
+                .bg(rgb(palette.code_header_bg))
+                .border_b_1()
+                .border_color(rgb(palette.border_subtle))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.text_muted))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-copy")))
+                        .flex_shrink_0()
+                        .size(px(22.0))
+                        .rounded_md()
+                        .hover(move |s| s.bg(rgb(palette.row_hover)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
+                            }),
+                        )
+                        .child(icon(Icon::Copy, 12.0, palette.text_muted)),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-body")))
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .px_3()
+                .py_2()
+                .font_family(code_font_ss)
+                .text_size(px(code_font_size))
+                .text_color(rgb(palette.code_fg))
+                .child(select_ctx.wrap_styled(
+                    SharedString::from(format!("{id_prefix}-txt")),
+                    code_styled,
+                    code_plain,
+                )),
+        )
+        .into_any_element()
+}
+
 pub fn render_markdown<V: 'static>(
     id_prefix: &str,
     src: &str,
@@ -2459,307 +2596,324 @@ pub fn render_markdown<V: 'static>(
     select_ctx: &TextSelectContext,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    render_markdown_inner(
+        id_prefix,
+        src,
+        palette,
+        code_font,
+        code_font_size,
+        false,
+        select_ctx,
+        cx,
+    )
+}
+
+pub fn render_markdown_compact<V: 'static>(
+    id_prefix: &str,
+    src: &str,
+    palette: ThemePalette,
+    code_font: &str,
+    code_font_size: f32,
+    select_ctx: &TextSelectContext,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    render_markdown_inner(
+        id_prefix,
+        src,
+        palette,
+        code_font,
+        code_font_size,
+        true,
+        select_ctx,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_markdown_inner<V: 'static>(
+    id_prefix: &str,
+    src: &str,
+    palette: ThemePalette,
+    code_font: &str,
+    code_font_size: f32,
+    compact: bool,
+    select_ctx: &TextSelectContext,
+    cx: &mut Context<V>,
+) -> AnyElement {
     let blocks = parse_blocks(src);
-    let mut root = div().w_full().min_w_0().flex().flex_col().gap_2();
-    let code_font_ss = SharedString::from(code_font.to_string());
+    let mut root =
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(if compact { px(6.0) } else { px(8.0) });
 
     for (b_idx, block) in blocks.into_iter().enumerate() {
-        let el: AnyElement = match block {
-            MdBlock::Heading { level, text } => {
-                let (sz, wt, col, pt) = match level {
-                    1 => (17.5, FontWeight::BOLD, palette.text, 6.0),
-                    2 => (15.5, FontWeight::SEMIBOLD, palette.text, 5.0),
-                    3 => (14.2, FontWeight::SEMIBOLD, palette.text_secondary, 3.0),
-                    _ => (13.5, FontWeight::MEDIUM, palette.text_secondary, 2.0),
-                };
-                let (styled, plain, links) =
-                    render_inline_styled(&text, col, palette, &select_ctx.url_titles);
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .pt(px(pt))
-                    .text_size(px(sz))
-                    .font_weight(wt)
-                    .text_color(rgb(col))
-                    .child(select_ctx.wrap_styled_with_links(
-                        SharedString::from(format!("{id_prefix}-h-{b_idx}")),
-                        styled,
-                        plain,
-                        links,
-                    ))
-                    .into_any_element()
-            }
-            MdBlock::Paragraph(text) => {
-                let (styled, plain, links) = render_inline_styled(
-                    &text,
-                    palette.text_secondary,
-                    palette,
-                    &select_ctx.url_titles,
-                );
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_sm()
-                    .text_color(rgb(palette.text_secondary))
-                    .child(select_ctx.wrap_styled_with_links(
-                        SharedString::from(format!("{id_prefix}-p-{b_idx}")),
-                        styled,
-                        plain,
-                        links,
-                    ))
-                    .into_any_element()
-            }
-            MdBlock::CodeBlock { lang, code } => {
-                let copy_code = code.clone();
-                let header_label = if lang.is_empty() {
-                    "code".to_string()
-                } else {
-                    lang.clone()
-                };
-                let code_plain = SharedString::from(code.clone());
-                let code_styled = highlight_code(&code, &lang, palette.is_dark);
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .bg(rgb(palette.code_bg))
-                    .border_1()
-                    .border_color(rgb(palette.border))
-                    .flex()
-                    .flex_col()
-                    .child(
+        let el: AnyElement =
+            match block {
+                MdBlock::Heading { level, text } => {
+                    let (sz, wt, col, pt) = if compact {
+                        match level {
+                            1 => (14.0, FontWeight::BOLD, palette.text, 3.0),
+                            2 => (13.2, FontWeight::SEMIBOLD, palette.text, 2.5),
+                            3 => (12.6, FontWeight::SEMIBOLD, palette.text_secondary, 2.0),
+                            _ => (12.0, FontWeight::MEDIUM, palette.text_secondary, 1.0),
+                        }
+                    } else {
+                        match level {
+                            1 => (17.5, FontWeight::BOLD, palette.text, 6.0),
+                            2 => (15.5, FontWeight::SEMIBOLD, palette.text, 5.0),
+                            3 => (14.2, FontWeight::SEMIBOLD, palette.text_secondary, 3.0),
+                            _ => (13.5, FontWeight::MEDIUM, palette.text_secondary, 2.0),
+                        }
+                    };
+                    let (styled, plain, links) =
+                        render_inline_styled(&text, col, palette, &select_ctx.url_titles);
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pt(px(pt))
+                        .text_size(px(sz))
+                        .font_weight(wt)
+                        .text_color(rgb(col))
+                        .child(select_ctx.wrap_styled_with_links(
+                            SharedString::from(format!("{id_prefix}-h-{b_idx}")),
+                            styled,
+                            plain,
+                            links,
+                        ))
+                        .into_any_element()
+                }
+                MdBlock::Paragraph(text) => {
+                    let (styled, plain, links) = render_inline_styled(
+                        &text,
+                        palette.text_secondary,
+                        palette,
+                        &select_ctx.url_titles,
+                    );
+                    let base = div()
+                        .w_full()
+                        .min_w_0()
+                        .text_color(rgb(palette.text_secondary))
+                        .child(select_ctx.wrap_styled_with_links(
+                            SharedString::from(format!("{id_prefix}-p-{b_idx}")),
+                            styled,
+                            plain,
+                            links,
+                        ));
+                    if compact {
+                        base.text_xs().into_any_element()
+                    } else {
+                        base.text_sm().into_any_element()
+                    }
+                }
+                MdBlock::CodeBlock { lang, code } => {
+                    if crate::diff::is_diff_language(&lang) {
+                        let parsed = crate::diff::parse_unified_diff(Some(lang.clone()), &code);
+                        crate::diff::render_diff_card(
+                            &format!("{id_prefix}-md-diff-{b_idx}"),
+                            &parsed,
+                            palette,
+                            code_font,
+                            code_font_size,
+                            None,
+                            true,
+                            Some(select_ctx),
+                            cx,
+                        )
+                    } else {
+                        render_code_card(
+                            &format!("{id_prefix}-code-{b_idx}"),
+                            &lang,
+                            None,
+                            &code,
+                            palette,
+                            code_font,
+                            code_font_size,
+                            select_ctx,
+                            cx,
+                        )
+                    }
+                }
+                MdBlock::DisplayMath { expr } => {
+                    let nodes = parse_math_nodes(&expr);
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_4()
+                        .py_3()
+                        .rounded_lg()
+                        .bg(rgb(palette.surface))
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(render_math_nodes(
+                            &nodes,
+                            if compact { 13.0 } else { 15.0 },
+                            palette,
+                        ))
+                        .into_any_element()
+                }
+                MdBlock::Blockquote { text } => {
+                    let (styled, plain, links) = render_inline_styled(
+                        &text,
+                        palette.text_muted,
+                        palette,
+                        &select_ctx.url_titles,
+                    );
+                    let base = div()
+                        .w_full()
+                        .min_w_0()
+                        .pl_3()
+                        .py_0p5()
+                        .border_l_2()
+                        .border_color(rgb(palette.accent))
+                        .text_color(rgb(palette.text_muted))
+                        .child(select_ctx.wrap_styled_with_links(
+                            SharedString::from(format!("{id_prefix}-q-{b_idx}")),
+                            styled,
+                            plain,
+                            links,
+                        ));
+                    if compact {
+                        base.text_xs().into_any_element()
+                    } else {
+                        base.text_sm().into_any_element()
+                    }
+                }
+                MdBlock::ListItem {
+                    indent,
+                    marker,
+                    text,
+                } => {
+                    let (styled, plain, links) = render_inline_styled(
+                        &text,
+                        palette.text_secondary,
+                        palette,
+                        &select_ctx.url_titles,
+                    );
+                    let base =
                         div()
                             .w_full()
-                            .px_3()
-                            .py_1()
-                            .bg(rgb(palette.code_header_bg))
-                            .border_b_1()
-                            .border_color(rgb(palette.border_subtle))
+                            .min_w_0()
+                            .pl(px((indent as f32) * 14.0))
                             .flex()
                             .flex_row()
-                            .items_center()
-                            .justify_between()
+                            .items_start()
+                            .gap_2()
+                            .text_color(rgb(palette.text_secondary))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .flex_shrink_0()
+                                    .min_w(px(14.0))
                                     .text_color(rgb(palette.text_muted))
-                                    .child(header_label),
+                                    .child(marker),
                             )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "{id_prefix}-code-copy-{b_idx}"
-                                    )))
-                                    .size(px(22.0))
-                                    .rounded_md()
-                                    .hover(move |s| s.bg(rgb(palette.row_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |_, _, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_code.clone(),
-                                            ));
-                                        }),
-                                    )
-                                    .child(icon(Icon::Copy, 12.0, palette.text_muted)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-code-body-{b_idx}")))
-                            .w_full()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .restrict_scroll_to_axis()
-                            .px_3()
-                            .py_2p5()
-                            .font_family(code_font_ss.clone())
-                            .text_size(px(code_font_size))
-                            .text_color(rgb(palette.code_fg))
-                            .child(select_ctx.wrap_styled(
-                                SharedString::from(format!("{id_prefix}-code-txt-{b_idx}")),
-                                code_styled,
-                                code_plain,
-                            )),
-                    )
-                    .into_any_element()
-            }
-            MdBlock::DisplayMath { expr } => {
-                let nodes = parse_math_nodes(&expr);
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px_4()
-                    .py_3()
-                    .rounded_lg()
-                    .bg(rgb(palette.surface))
-                    .border_1()
-                    .border_color(rgb(palette.border))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .child(render_math_nodes(&nodes, 15.0, palette))
-                    .into_any_element()
-            }
-            MdBlock::Blockquote { text } => {
-                let (styled, plain, links) = render_inline_styled(
-                    &text,
-                    palette.text_muted,
-                    palette,
-                    &select_ctx.url_titles,
-                );
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .pl_3()
-                    .py_0p5()
-                    .border_l_2()
-                    .border_color(rgb(palette.accent))
-                    .text_sm()
-                    .text_color(rgb(palette.text_muted))
-                    .child(select_ctx.wrap_styled_with_links(
-                        SharedString::from(format!("{id_prefix}-q-{b_idx}")),
-                        styled,
-                        plain,
-                        links,
-                    ))
-                    .into_any_element()
-            }
-            MdBlock::ListItem {
-                indent,
-                marker,
-                text,
-            } => {
-                let (styled, plain, links) = render_inline_styled(
-                    &text,
-                    palette.text_secondary,
-                    palette,
-                    &select_ctx.url_titles,
-                );
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .pl(px((indent as f32) * 14.0))
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(rgb(palette.text_secondary))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .min_w(px(14.0))
-                            .text_color(rgb(palette.text_muted))
-                            .child(marker),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(select_ctx.wrap_styled_with_links(
-                                SharedString::from(format!("{id_prefix}-li-{b_idx}")),
-                                styled,
-                                plain,
-                                links,
-                            )),
-                    )
-                    .into_any_element()
-            }
-            MdBlock::Table { headers, rows } => {
-                let mut tbl = div()
-                    .w_full()
-                    .min_w_0()
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgb(palette.border))
-                    .flex()
-                    .flex_col();
-                let mut hdr = div()
-                    .w_full()
-                    .bg(rgb(palette.surface_raised))
-                    .border_b_1()
-                    .border_color(rgb(palette.border))
-                    .flex()
-                    .flex_row();
-                for (c_idx, h) in headers.into_iter().enumerate() {
-                    let (styled, plain, links) =
-                        render_inline_styled(&h, palette.text, palette, &select_ctx.url_titles);
-                    hdr = hdr.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px_3()
-                            .py_1p5()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.text))
-                            .child(select_ctx.wrap_styled_with_links(
-                                SharedString::from(format!("{id_prefix}-th-{b_idx}-{c_idx}")),
-                                styled,
-                                plain,
-                                links,
-                            )),
-                    );
+                            .child(div().flex_1().min_w_0().child(
+                                select_ctx.wrap_styled_with_links(
+                                    SharedString::from(format!("{id_prefix}-li-{b_idx}")),
+                                    styled,
+                                    plain,
+                                    links,
+                                ),
+                            ));
+                    if compact {
+                        base.text_xs().into_any_element()
+                    } else {
+                        base.text_sm().into_any_element()
+                    }
                 }
-                tbl = tbl.child(hdr);
-                for (r_idx, r) in rows.into_iter().enumerate() {
-                    let mut r_el = div()
+                MdBlock::Table { headers, rows } => {
+                    let mut tbl = div()
                         .w_full()
-                        .when(r_idx > 0, |el| {
-                            el.border_t_1().border_color(rgb(palette.border_subtle))
-                        })
-                        .bg(if r_idx % 2 == 1 {
-                            rgb(palette.surface)
-                        } else {
-                            rgb(palette.canvas)
-                        })
+                        .min_w_0()
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .flex()
+                        .flex_col();
+                    let mut hdr = div()
+                        .w_full()
+                        .bg(rgb(palette.surface_raised))
+                        .border_b_1()
+                        .border_color(rgb(palette.border))
                         .flex()
                         .flex_row();
-                    for (c_idx, cell) in r.into_iter().enumerate() {
-                        let (styled, plain, links) = render_inline_styled(
-                            &cell,
-                            palette.text_secondary,
-                            palette,
-                            &select_ctx.url_titles,
-                        );
-                        r_el = r_el.child(
+                    for (c_idx, h) in headers.into_iter().enumerate() {
+                        let (styled, plain, links) =
+                            render_inline_styled(&h, palette.text, palette, &select_ctx.url_titles);
+                        hdr = hdr.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .px_3()
                                 .py_1p5()
                                 .text_xs()
-                                .text_color(rgb(palette.text_secondary))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text))
                                 .child(select_ctx.wrap_styled_with_links(
-                                    SharedString::from(format!(
-                                        "{id_prefix}-td-{b_idx}-{r_idx}-{c_idx}"
-                                    )),
+                                    SharedString::from(format!("{id_prefix}-th-{b_idx}-{c_idx}")),
                                     styled,
                                     plain,
                                     links,
                                 )),
                         );
                     }
-                    tbl = tbl.child(r_el);
+                    tbl = tbl.child(hdr);
+                    for (r_idx, r) in rows.into_iter().enumerate() {
+                        let mut r_el = div()
+                            .w_full()
+                            .when(r_idx > 0, |el| {
+                                el.border_t_1().border_color(rgb(palette.border_subtle))
+                            })
+                            .bg(if r_idx % 2 == 1 {
+                                rgb(palette.surface)
+                            } else {
+                                rgb(palette.canvas)
+                            })
+                            .flex()
+                            .flex_row();
+                        for (c_idx, cell) in r.into_iter().enumerate() {
+                            let (styled, plain, links) = render_inline_styled(
+                                &cell,
+                                palette.text_secondary,
+                                palette,
+                                &select_ctx.url_titles,
+                            );
+                            r_el = r_el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_1p5()
+                                    .text_xs()
+                                    .text_color(rgb(palette.text_secondary))
+                                    .child(select_ctx.wrap_styled_with_links(
+                                        SharedString::from(format!(
+                                            "{id_prefix}-td-{b_idx}-{r_idx}-{c_idx}"
+                                        )),
+                                        styled,
+                                        plain,
+                                        links,
+                                    )),
+                            );
+                        }
+                        tbl = tbl.child(r_el);
+                    }
+                    tbl.into_any_element()
                 }
-                tbl.into_any_element()
-            }
-            MdBlock::Rule => div()
-                .w_full()
-                .h(px(1.0))
-                .my_1()
-                .bg(rgb(palette.border))
-                .into_any_element(),
-        };
+                MdBlock::Rule => div()
+                    .w_full()
+                    .h(px(1.0))
+                    .my_1()
+                    .bg(rgb(palette.border))
+                    .into_any_element(),
+            };
         root = root.child(el);
     }
 
@@ -2886,5 +3040,23 @@ mod tests {
             smart_title_from_url("https://www.docs.rs/gpui/0.3.0/gpui/"),
             "docs.rs/gpui/0.3.0/gpui"
         );
+    }
+
+    #[test]
+    fn infers_languages_from_paths_and_closes_truncated_fences_in_work_markdown() {
+        assert_eq!(lang_from_path("crates/dive-ui/src/main.rs"), "rust");
+        assert_eq!(lang_from_path("scripts/raw_tcp_test.py"), "python");
+        assert_eq!(lang_from_path("scripts/run.sh"), "bash");
+        assert_eq!(lang_from_path("Cargo.toml"), "toml");
+        assert_eq!(lang_from_path("Dockerfile"), "dockerfile");
+
+        let truncated = "Check kernel code:\n```rust\nfn main() {\n    let x = 1;";
+        let stabilized = stabilize_streaming_markdown(truncated);
+        let blocks = parse_blocks(&stabilized);
+        assert!(matches!(blocks[0], MdBlock::Paragraph(_)));
+        assert!(matches!(
+            blocks[1],
+            MdBlock::CodeBlock { ref lang, ref code } if lang == "rust" && code.contains("let x = 1;")
+        ));
     }
 }

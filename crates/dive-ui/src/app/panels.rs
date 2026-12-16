@@ -1169,34 +1169,17 @@ impl DiveApp {
                     .child("Loading diff..."),
             );
         } else if self.selected_diff_file.is_some() {
-            for line in self.selected_diff_text.lines().take(320) {
-                let (bg, fg) = if line.starts_with("+++") || line.starts_with("---") {
-                    (rgba(0x00000000), rgb(theme.text_muted))
-                } else if line.starts_with('+') {
-                    (rgba(0x10b9811e), rgb(theme.success))
-                } else if line.starts_with('-') {
-                    (rgba(0xef44441e), rgb(theme.error))
-                } else if line.starts_with("@@") {
-                    (rgba(0x3b82f618), rgb(theme.accent))
-                } else {
-                    (rgba(0x00000000), rgb(theme.text_secondary))
-                };
-                diff_col = diff_col.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px_2()
-                        .py(px(0.5))
-                        .bg(bg)
-                        .text_size(px(code_size))
-                        .text_color(fg)
-                        .child(if line.is_empty() {
-                            " ".into()
-                        } else {
-                            line.to_string()
-                        }),
-                );
-            }
+            let parsed = crate::diff::parse_unified_diff(
+                self.selected_diff_file.clone(),
+                &self.selected_diff_text,
+            );
+            diff_col = diff_col.child(crate::diff::render_panel_diff_lines(
+                &parsed,
+                theme,
+                self.appearance.code_font(),
+                code_size,
+                600,
+            ));
         }
 
         div()

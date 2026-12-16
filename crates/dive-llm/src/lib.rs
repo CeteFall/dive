@@ -683,4 +683,25 @@ mod tests {
         let oa_resp = oa.finish();
         assert_eq!(oa_resp.usage.unwrap().completion_tokens, 9);
     }
+
+    #[test]
+    fn openai_sse_takes_max_standard_cache_field_and_preserves_usage_across_chunks() {
+        let mut acc = SseAccumulator::new("gpt-4.1");
+        // Chunk 1: gateway sets `prompt_cache_hit_tokens: 0` while populating standard `prompt_tokens_details.cached_tokens`.
+        acc.feed_sse_line(
+            r#"data: {"choices":[{"delta":{"content":"Hi"}}],"usage":{"prompt_tokens":10000,"completion_tokens":10,"prompt_cache_hit_tokens":0,"prompt_tokens_details":{"cached_tokens":8192}}}"#,
+        )
+        .unwrap();
+        // Chunk 2: trailing usage chunk omits cached_tokens; accumulator must not clobber earlier hit count.
+        acc.feed_sse_line(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10000,"completion_tokens":42}}"#,
+        )
+        .unwrap();
+        let resp = acc.finish();
+        assert_eq!(resp.prompt_cache_hit_tokens, Some(8192));
+        let usage = resp.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 10000);
+        assert_eq!(usage.completion_tokens, 42);
+        assert_eq!(usage.cache_hit_tokens, 8192);
+    }
 }

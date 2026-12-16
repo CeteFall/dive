@@ -2,9 +2,14 @@ use super::helpers::*;
 use super::ui_kit::icon_btn_hover;
 use super::*;
 use crate::composer_triggers::find_session_ref_spans;
+use crate::diff::{
+    compute_added_file_diff, compute_line_diff, looks_like_unified_diff, parse_unified_diff,
+    render_diff_card, summarize_tool_diff_stats,
+};
 use crate::icons::{Icon, context_ring, icon, icon_rotated};
 use crate::markdown::{
-    extract_url_titles_from_text, normalize_url_key, render_markdown, shimmer_text,
+    extract_url_titles_from_text, highlight_code, lang_from_path, normalize_url_key,
+    render_code_card, render_markdown, render_markdown_compact, shimmer_text,
     stabilize_streaming_markdown,
 };
 use crate::selectable_text::{InlineBadge, LinkSpan};
@@ -14,56 +19,52 @@ use dive_proto::{
     ImageAttachment, ReasoningEffort, SandboxMode, ThreadEvent, ToolCall, ToolResult, WhaleId,
 };
 use gpui::{
-    App, Context, FontWeight, HighlightStyle, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ScrollEvent, ScrollHandle, SharedString, StyledText, Window, div, img, point,
-    prelude::*, px, rgb, rgba,
+    Context, FontWeight, HighlightStyle, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ScrollEvent, SharedString, StyledText, Window, div, img, prelude::*, px, rgb, rgba,
 };
 use std::collections::HashSet;
 use std::time::Duration;
 
-/// Pure scroll-chaining math for a nested vertical scroll container in GPUI.
-///
-/// GPUI's built-in `paint_scroll_listener` adds `dy` directly to `scroll_offset.y` (unclamped)
-/// immediately before our `.on_scroll` handler runs in the Bubble phase.
-/// Given `cur_y` (the post-delta offset), `max_y` (`>= 0`, scrollable distance), and `dy`
-/// (`> 0` scrolling up toward `0`, `< 0` scrolling down toward `-max_y`):
-/// - Returns `(clamped_y, stop_propagation)`.
-/// - Consumes the event (`stop_propagation = true`) while the inner container had room to scroll
-///   in that direction; once already at top/bottom (or non-overflowing), lets it bubble to parent.
-fn decide_nested_scroll(cur_y: f32, max_y: f32, dy: f32) -> (f32, bool) {
-    if max_y <= 0.5 {
-        return (0.0, false);
+const WORK_GROUP_TAIL_PREVIEW: usize = 16;
+const THINKING_PREVIEW_LINES: usize = 24;
+const OUTPUT_HEAD_PREVIEW_LINES: usize = 14;
+const OUTPUT_TAIL_PREVIEW_LINES: usize = 12;
+const DIFF_PREVIEW_LINES: usize = 40;
+
+/// Produces a clean head+tail inline preview when `text` exceeds `head + tail + 2` lines,
+/// returning `(display_text, total_lines, hidden_lines)`.
+fn clip_text_head_tail(text: &str, head: usize, tail: usize) -> (String, usize, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total <= head + tail + 2 {
+        return (text.to_string(), total, 0);
     }
-    let clamped_y = cur_y.clamp(-max_y, 0.0);
-    if dy.abs() <= 0.001 {
-        return (clamped_y, false);
+    let hidden = total - head - tail;
+    let mut out = String::with_capacity(text.len().min(4096));
+    for l in &lines[..head] {
+        out.push_str(l);
+        out.push('\n');
     }
-    let old_y = (cur_y - dy).clamp(-max_y, 0.0);
-    let can_scroll = if dy > 0.0 {
-        old_y < -0.5
-    } else {
-        old_y > -max_y + 0.5
-    };
-    (clamped_y, can_scroll)
+    out.push_str(&format!("... ({hidden} lines omitted) ...\n"));
+    for (idx, l) in lines[total - tail..].iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(l);
+    }
+    (out, total, hidden)
 }
 
-fn handle_nested_scroll(handle: &ScrollHandle, event: &ScrollEvent, window: &Window, cx: &mut App) {
-    let delta = event.delta.pixel_delta(window.line_height());
-    // Horizontal-dominant scroll is ignored by vertical scroll containers.
-    if delta.x.abs() > delta.y.abs() {
-        return;
+/// Produces a first-N-lines inline preview for narrative blocks (like thinking traces),
+/// returning `(display_text, total_lines, hidden_lines)`.
+fn clip_text_head(text: &str, max_lines: usize) -> (String, usize, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total <= max_lines + 2 {
+        return (text.to_string(), total, 0);
     }
-    let max_y: f32 = handle.max_offset().y.into();
-    let cur = handle.offset();
-    let cur_y: f32 = cur.y.into();
-    let dy: f32 = delta.y.into();
-    let (clamped_y, should_stop) = decide_nested_scroll(cur_y, max_y, dy);
-    if (clamped_y - cur_y).abs() > 0.001 {
-        handle.set_offset(point(cur.x, px(clamped_y)));
-    }
-    if should_stop {
-        cx.stop_propagation();
-    }
+    let hidden = total - max_lines;
+    (lines[..max_lines].join("\n"), total, hidden)
 }
 
 enum WorkLogEntry<'a> {
@@ -79,14 +80,44 @@ enum WorkLogEntry<'a> {
 }
 
 impl DiveApp {
-    fn nested_scroll_handle(&self, id: &str) -> ScrollHandle {
-        let mut map = self.nested_scroll_handles.borrow_mut();
-        if let Some(h) = map.get(id) {
-            return h.clone();
+    fn toggle_full_item(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.expanded_full_items.remove(&key) {
+            self.expanded_full_items.insert(key);
         }
-        let h = ScrollHandle::new();
-        map.insert(id.to_string(), h.clone());
-        h
+        cx.notify();
+    }
+
+    fn render_disclosure_pill(
+        &self,
+        id: &str,
+        key: String,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme();
+        div()
+            .id(SharedString::from(id.to_string()))
+            .self_start()
+            .px_2()
+            .py(px(2.5))
+            .rounded_md()
+            .bg(rgb(theme.surface))
+            .border_1()
+            .border_color(rgb(theme.border_subtle))
+            .hover(move |s| s.bg(rgb(theme.row_hover)).text_color(rgb(theme.text)))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_full_item(key.clone(), cx);
+                }),
+            )
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(theme.text_muted))
+            .child(label)
+            .into_any_element()
     }
     pub(super) fn render_workspace_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_title_raw = self
@@ -104,6 +135,14 @@ impl DiveApp {
         let title_gen = self.active_thread.is_some() && self.generating_title == self.active_thread;
         let pulse = 0.45 + 0.55 * (self.anim_epoch.elapsed().as_secs_f32() * 5.0).sin().abs();
         let topbar_pl = 80.0 - 60.0 * (self.sidebar_width_px / SIDEBAR_FULL_WIDTH).clamp(0.0, 1.0);
+
+        let active_stream_elapsed = self
+            .streaming
+            .as_ref()
+            .filter(|s| self.active_thread == Some(s.thread_id))
+            .map(|s| s.started_at.elapsed().as_secs_f32());
+        let total_work_secs = compute_total_work_secs(&self.events, active_stream_elapsed);
+        let is_actively_working = active_stream_elapsed.is_some();
 
         let theme = self.theme();
         div()
@@ -125,6 +164,8 @@ impl DiveApp {
                 active_title,
                 title_caret,
                 title_typing,
+                is_actively_working,
+                total_work_secs,
                 cx,
             ))
             .when_some(self.renaming_thread, |el, _| {
@@ -151,6 +192,8 @@ impl DiveApp {
         active_title: String,
         title_caret: bool,
         title_typing: bool,
+        is_actively_working: bool,
+        total_work_secs: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
@@ -277,6 +320,54 @@ impl DiveApp {
                     .items_center()
                     .flex_shrink_0()
                     .gap_1()
+                    .when(is_actively_working || total_work_secs >= 1.0, |el| {
+                        let work_label = if is_actively_working {
+                            format!("Working {}", format_elapsed_compact(total_work_secs))
+                        } else {
+                            format!("Worked {}", format_elapsed_compact(total_work_secs))
+                        };
+                        el.child(
+                            div()
+                                .id("topbar-total-work-badge")
+                                .mr_1()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(if is_actively_working {
+                                    rgb(theme.accent_surface)
+                                } else {
+                                    rgb(theme.surface)
+                                })
+                                .border_1()
+                                .border_color(if is_actively_working {
+                                    rgb(theme.border_strong)
+                                } else {
+                                    rgb(theme.border_subtle)
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .whitespace_nowrap()
+                                .text_color(if is_actively_working {
+                                    rgb(theme.accent)
+                                } else {
+                                    rgb(theme.text_muted)
+                                })
+                                .when(is_actively_working, |b| {
+                                    b.child(
+                                        div()
+                                            .size(px(6.0))
+                                            .rounded_full()
+                                            .opacity(pulse)
+                                            .bg(rgb(theme.accent)),
+                                    )
+                                })
+                                .child(work_label),
+                        )
+                    })
                     .child({
                         let can_dock = self.workspace_card_can_dock();
                         let card_active = if can_dock {
@@ -1012,18 +1103,17 @@ impl DiveApp {
             .track_scroll(&self.scroll_handle)
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, w, _| {
                 let dy = ev.delta.pixel_delta(w.line_height()).y;
-                if dy > px(0.0) {
+                if dy > px(0.5) {
                     this.last_user_scroll_at = Some(Instant::now());
                     if this.scroll_handle.max_offset().y > px(0.5) {
                         this.auto_scroll_pinned = false;
                         this.pending_scroll_to_bottom = false;
                     }
-                } else if dy < px(0.0) {
+                } else if dy < px(-0.5) {
                     this.last_user_scroll_at = Some(Instant::now());
                     let max_y = this.scroll_handle.max_offset().y;
-                    // GPUI's built-in scroll listener already applied `dy` to `offset.y` before ours.
                     let scroll_top = (-this.scroll_handle.offset().y).clamp(px(0.0), max_y);
-                    if max_y > px(1.0) && dy < px(-1.0) && scroll_top >= max_y - px(8.0) {
+                    if max_y > px(1.0) && dy < px(-1.5) && scroll_top >= max_y - px(4.0) {
                         this.auto_scroll_pinned = true;
                     }
                 }
@@ -1266,9 +1356,34 @@ impl DiveApp {
                 },
             }
 
+            let is_streaming_here = self
+                .streaming
+                .as_ref()
+                .is_some_and(|s| self.active_thread == Some(s.thread_id));
+            let skip_in_flight_tools_from =
+                compute_active_turn_skip_from(&self.events, is_streaming_here);
+            let mut turn_started_ts: Option<DateTime<Utc>> = None;
+
             let mut feed: Vec<FeedItem<'_>> = Vec::new();
             for (idx, ev) in self.events.iter().enumerate() {
+                if let Some(skip_from) = skip_in_flight_tools_from
+                    && idx >= skip_from
+                    && matches!(
+                        ev,
+                        ThreadEvent::ToolInvoked { .. } | ThreadEvent::ToolCompleted { .. }
+                    )
+                {
+                    continue;
+                }
                 match ev {
+                    ThreadEvent::UserMessage { timestamp, .. } => {
+                        turn_started_ts = Some(*timestamp);
+                        feed.push(FeedItem::Single(idx, ev));
+                    }
+                    ThreadEvent::AssistantMessage { .. } => {
+                        turn_started_ts = None;
+                        feed.push(FeedItem::Single(idx, ev));
+                    }
                     ThreadEvent::ToolInvoked {
                         call,
                         brief,
@@ -1280,7 +1395,7 @@ impl DiveApp {
                             feed.push(FeedItem::ToolGroup {
                                 key_idx: idx,
                                 entries: Vec::new(),
-                                first_ts: *timestamp,
+                                first_ts: turn_started_ts.unwrap_or(*timestamp),
                                 last_ts: *timestamp,
                                 last_brief: None,
                             });
@@ -1736,14 +1851,73 @@ impl DiveApp {
     fn tool_action_icon(name: &str) -> Icon {
         match name {
             "read_file" => Icon::Eye,
-            "write_file" | "edit_file" => Icon::Pencil,
+            "write_file" | "edit_file" | "multi_edit" => Icon::Pencil,
             "search_text" => Icon::Search,
             "web_search" | "web_fetch" => Icon::Globe,
             "list_dir" | "find_files" => Icon::Folder,
             "run_command" | "job_output" | "job_list" | "job_kill" => Icon::Terminal,
             "todo_write" => Icon::Check,
+            "subagent" | "subagent_output" => Icon::Sparkles,
             _ => Icon::Hammer,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_reasoning_markdown_body(
+        &self,
+        id_prefix: &str,
+        full_key: String,
+        text: &str,
+        select_ctx: &TextSelectContext,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme();
+        let show_full = self.expanded_full_items.contains(&full_key);
+        let (shown, total_lines, hidden) = if show_full {
+            (text.to_string(), text.lines().count(), 0)
+        } else {
+            clip_text_head(text, THINKING_PREVIEW_LINES)
+        };
+        let stabilized = stabilize_streaming_markdown(&shown);
+        let code_size = (self.appearance.config.code_font_size as f32 - 0.5).max(10.5);
+        let md_el = render_markdown_compact(
+            &format!("{id_prefix}-md"),
+            &stabilized,
+            theme,
+            self.appearance.code_font(),
+            code_size,
+            select_ctx,
+            cx,
+        );
+        let mut body = div()
+            .w_full()
+            .min_w_0()
+            .ml(px(11.0))
+            .pl_3()
+            .pr_2()
+            .py_1()
+            .border_l_2()
+            .border_color(rgb(theme.border_subtle))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(md_el);
+        if hidden > 0 {
+            body = body.child(self.render_disclosure_pill(
+                &format!("{id_prefix}-more"),
+                full_key,
+                format!("Show all {total_lines} lines (+{hidden} more)"),
+                cx,
+            ));
+        } else if show_full && total_lines > THINKING_PREVIEW_LINES + 2 {
+            body = body.child(self.render_disclosure_pill(
+                &format!("{id_prefix}-less"),
+                full_key,
+                "Show less".into(),
+                cx,
+            ));
+        }
+        body.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1816,31 +1990,9 @@ impl DiveApp {
                 )),
         );
         if expanded {
-            let scroll_id = format!("{row_id}-scroll");
-            let scroll_handle = self.nested_scroll_handle(&scroll_id);
-            let scroll_handle_cb = scroll_handle.clone();
-            row = row.child(
-                div()
-                    .id(SharedString::from(scroll_id))
-                    .w_full()
-                    .min_w_0()
-                    .max_h(px(240.0))
-                    .overflow_y_scroll()
-                    .restrict_scroll_to_axis()
-                    .track_scroll(&scroll_handle)
-                    .on_scroll(move |ev, window, cx| {
-                        handle_nested_scroll(&scroll_handle_cb, ev, window, cx);
-                    })
-                    .pl_6()
-                    .pr_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgb(theme.text_secondary))
-                    .child(select_ctx.wrap_plain(
-                        SharedString::from(format!("{row_id}-txt")),
-                        text.to_string(),
-                    )),
-            );
+            let full_key = format!("full-think:{row_id}");
+            row = row
+                .child(self.render_reasoning_markdown_body(row_id, full_key, text, select_ctx, cx));
         }
         row.into_any_element()
     }
@@ -1944,6 +2096,31 @@ impl DiveApp {
                         .child(target),
                 );
         }
+        let diff_stats = summarize_tool_diff_stats(&call.name, &call.arguments_json);
+        let add_badge_fg = if theme.is_dark { 0x86efac } else { 0x166534 };
+        let rem_badge_fg = if theme.is_dark { 0xfca5a5 } else { 0x991b1b };
+        if let Some((added, removed)) = diff_stats {
+            if added > 0 {
+                hdr = hdr.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(add_badge_fg))
+                        .child(format!("+{added}")),
+                );
+            }
+            if removed > 0 {
+                hdr = hdr.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(rem_badge_fg))
+                        .child(format!("-{removed}")),
+                );
+            }
+        }
         hdr = hdr.child(icon(
             if expanded {
                 Icon::ChevronDown
@@ -1956,57 +2133,374 @@ impl DiveApp {
         row = row.child(hdr);
 
         if expanded {
-            let input_preview = format_tool_input_preview(call);
-            let scroll_id = format!("{row_id}-scroll");
-            let scroll_handle = self.nested_scroll_handle(&scroll_id);
-            let scroll_handle_cb = scroll_handle.clone();
+            let full_key = format!("full-tool:{row_id}");
+            let show_full = self.expanded_full_items.contains(&full_key);
             let mut detail_body = div()
-                .id(SharedString::from(scroll_id))
                 .w_full()
                 .min_w_0()
-                .max_h(px(260.0))
-                .overflow_y_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&scroll_handle)
-                .on_scroll(move |ev, window, cx| {
-                    handle_nested_scroll(&scroll_handle_cb, ev, window, cx);
-                })
-                .pl_6()
-                .pr_2()
+                .ml(px(11.0))
+                .pl_3()
+                .pr_1()
                 .py_1()
-                .font_family(code_font)
-                .text_size(px(code_size))
+                .border_l_2()
+                .border_color(rgb(theme.border_subtle))
                 .flex()
                 .flex_col()
-                .gap_1p5();
+                .gap_2();
 
-            if let Some(cmd_text) = input_preview {
-                detail_body = detail_body.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .text_color(if is_cmd {
-                            rgb(theme.accent)
+            // Render native red/green diff cards for edit_file, multi_edit, and write_file.
+            let mut rendered_diff_input = false;
+            let parsed_args: serde_json::Value =
+                serde_json::from_str(&call.arguments_json).unwrap_or(serde_json::Value::Null);
+            match call.name.as_str() {
+                "edit_file" => {
+                    if let (Some(old_s), Some(new_s)) = (
+                        parsed_args["old_string"].as_str(),
+                        parsed_args["new_string"].as_str(),
+                    ) {
+                        let path = parsed_args["path"].as_str().map(ToOwned::to_owned);
+                        let diff = compute_line_diff(path, old_s, new_s);
+                        let total = diff.lines.len();
+                        let cap = if show_full || total <= DIFF_PREVIEW_LINES + 4 {
+                            None
                         } else {
-                            rgb(theme.text_muted)
-                        })
-                        .child(
-                            select_ctx
-                                .wrap_plain(SharedString::from(format!("{row_id}-in")), cmd_text),
-                        ),
-                );
+                            Some(DIFF_PREVIEW_LINES)
+                        };
+                        detail_body = detail_body.child(render_diff_card(
+                            &format!("{row_id}-edit"),
+                            &diff,
+                            theme,
+                            self.appearance.code_font(),
+                            code_size,
+                            cap,
+                            true,
+                            Some(select_ctx),
+                            cx,
+                        ));
+                        if let Some(shown) = cap {
+                            detail_body = detail_body.child(self.render_disclosure_pill(
+                                &format!("{row_id}-diff-more"),
+                                full_key.clone(),
+                                format!("Show all {total} diff lines (+{} more)", total - shown),
+                                cx,
+                            ));
+                        } else if show_full && total > DIFF_PREVIEW_LINES + 4 {
+                            detail_body = detail_body.child(self.render_disclosure_pill(
+                                &format!("{row_id}-diff-less"),
+                                full_key.clone(),
+                                "Show less".into(),
+                                cx,
+                            ));
+                        }
+                        rendered_diff_input = true;
+                    }
+                }
+                "multi_edit" => {
+                    if let Some(edits) = parsed_args["edits"].as_array() {
+                        let mut total_lines = 0usize;
+                        for (e_idx, item) in edits.iter().enumerate() {
+                            if let (Some(old_s), Some(new_s)) =
+                                (item["old_string"].as_str(), item["new_string"].as_str())
+                            {
+                                let path = item["path"].as_str().map(ToOwned::to_owned);
+                                let diff = compute_line_diff(path, old_s, new_s);
+                                total_lines += diff.lines.len();
+                                let cap = if show_full || diff.lines.len() <= 24 {
+                                    None
+                                } else {
+                                    Some(20)
+                                };
+                                detail_body = detail_body.child(render_diff_card(
+                                    &format!("{row_id}-me-{e_idx}"),
+                                    &diff,
+                                    theme,
+                                    self.appearance.code_font(),
+                                    code_size,
+                                    cap,
+                                    true,
+                                    Some(select_ctx),
+                                    cx,
+                                ));
+                            }
+                        }
+                        if !show_full && total_lines > 24 {
+                            detail_body = detail_body.child(self.render_disclosure_pill(
+                                &format!("{row_id}-me-more"),
+                                full_key.clone(),
+                                format!("Expand all {total_lines} diff lines"),
+                                cx,
+                            ));
+                        } else if show_full && total_lines > 24 {
+                            detail_body = detail_body.child(self.render_disclosure_pill(
+                                &format!("{row_id}-me-less"),
+                                full_key.clone(),
+                                "Show less".into(),
+                                cx,
+                            ));
+                        }
+                        rendered_diff_input = true;
+                    }
+                }
+                "write_file" => {
+                    if let Some(content) = parsed_args["content"].as_str() {
+                        let path = parsed_args["path"].as_str().map(ToOwned::to_owned);
+                        let diff = compute_added_file_diff(path, content);
+                        let total = diff.lines.len();
+                        let cap = if show_full || total <= DIFF_PREVIEW_LINES + 4 {
+                            None
+                        } else {
+                            Some(DIFF_PREVIEW_LINES)
+                        };
+                        detail_body = detail_body.child(render_diff_card(
+                            &format!("{row_id}-write"),
+                            &diff,
+                            theme,
+                            self.appearance.code_font(),
+                            code_size,
+                            cap,
+                            true,
+                            Some(select_ctx),
+                            cx,
+                        ));
+                        if let Some(shown) = cap {
+                            detail_body = detail_body.child(self.render_disclosure_pill(
+                                &format!("{row_id}-w-more"),
+                                full_key.clone(),
+                                format!("Show all {total} lines (+{} more)", total - shown),
+                                cx,
+                            ));
+                        } else if show_full && total > DIFF_PREVIEW_LINES + 4 {
+                            detail_body = detail_body.child(self.render_disclosure_pill(
+                                &format!("{row_id}-w-less"),
+                                full_key.clone(),
+                                "Show less".into(),
+                                cx,
+                            ));
+                        }
+                        rendered_diff_input = true;
+                    }
+                }
+                _ => {}
             }
+
+            if !rendered_diff_input && let Some(cmd_text) = format_tool_input_preview(call) {
+                let (shown_cmd, total_cmd, hidden_cmd) = if show_full {
+                    (cmd_text.clone(), cmd_text.lines().count(), 0)
+                } else {
+                    clip_text_head(&cmd_text, 12)
+                };
+                if is_cmd {
+                    let cmd_plain = SharedString::from(shown_cmd.clone());
+                    let cmd_styled = highlight_code(&shown_cmd, "bash", theme.is_dark);
+                    detail_body = detail_body.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgb(theme.code_bg))
+                            .border_1()
+                            .border_color(rgb(theme.border_subtle))
+                            .font_family(code_font.clone())
+                            .text_size(px(code_size))
+                            .text_color(rgb(theme.code_fg))
+                            .child(select_ctx.wrap_styled(
+                                SharedString::from(format!("{row_id}-in")),
+                                cmd_styled,
+                                cmd_plain,
+                            )),
+                    );
+                } else {
+                    detail_body =
+                        detail_body.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(theme.code_bg))
+                                .border_1()
+                                .border_color(rgb(theme.border_subtle))
+                                .font_family(code_font.clone())
+                                .text_size(px(code_size))
+                                .text_color(rgb(theme.text_muted))
+                                .child(select_ctx.wrap_plain(
+                                    SharedString::from(format!("{row_id}-in")),
+                                    shown_cmd,
+                                )),
+                        );
+                }
+                if hidden_cmd > 0 {
+                    detail_body = detail_body.child(self.render_disclosure_pill(
+                        &format!("{row_id}-in-more"),
+                        full_key.clone(),
+                        format!("Show full input ({total_cmd} lines)"),
+                        cx,
+                    ));
+                }
+            }
+
             if let Some(r) = res {
                 let output_text = if r.output.trim().is_empty() {
                     "(no output)".to_string()
                 } else {
                     r.output.clone()
                 };
-                detail_body =
-                    detail_body.child(
+                if !r.is_error && looks_like_unified_diff(&output_text) {
+                    let diff = parse_unified_diff(None, &output_text);
+                    let total = diff.lines.len();
+                    let cap = if show_full || total <= DIFF_PREVIEW_LINES + 4 {
+                        None
+                    } else {
+                        Some(DIFF_PREVIEW_LINES)
+                    };
+                    detail_body = detail_body.child(render_diff_card(
+                        &format!("{row_id}-outdiff"),
+                        &diff,
+                        theme,
+                        self.appearance.code_font(),
+                        code_size,
+                        cap,
+                        true,
+                        Some(select_ctx),
+                        cx,
+                    ));
+                    if let Some(shown) = cap {
+                        detail_body = detail_body.child(self.render_disclosure_pill(
+                            &format!("{row_id}-od-more"),
+                            full_key.clone(),
+                            format!("Show all {total} diff lines (+{} more)", total - shown),
+                            cx,
+                        ));
+                    } else if show_full && total > DIFF_PREVIEW_LINES + 4 {
+                        detail_body = detail_body.child(self.render_disclosure_pill(
+                            &format!("{row_id}-od-less"),
+                            full_key.clone(),
+                            "Show less".into(),
+                            cx,
+                        ));
+                    }
+                } else if !r.is_error
+                    && (matches!(call.name.as_str(), "subagent" | "subagent_output")
+                        || (call.name != "run_command"
+                            && call.name != "read_file"
+                            && output_text.contains("```")))
+                {
+                    let (shown_out, total_out, hidden_out) = if show_full {
+                        (output_text.clone(), output_text.lines().count(), 0)
+                    } else {
+                        clip_text_head(&output_text, THINKING_PREVIEW_LINES)
+                    };
+                    let stabilized = stabilize_streaming_markdown(&shown_out);
+                    let md_el = render_markdown_compact(
+                        &format!("{row_id}-outmd"),
+                        &stabilized,
+                        theme,
+                        self.appearance.code_font(),
+                        code_size,
+                        select_ctx,
+                        cx,
+                    );
+                    detail_body = detail_body.child(
                         div()
                             .w_full()
                             .min_w_0()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(theme.surface))
+                            .border_1()
+                            .border_color(rgb(theme.border_subtle))
+                            .child(md_el),
+                    );
+                    if hidden_out > 0 {
+                        detail_body = detail_body.child(self.render_disclosure_pill(
+                            &format!("{row_id}-out-more"),
+                            full_key.clone(),
+                            format!("Show all {total_out} lines (+{hidden_out} more)"),
+                            cx,
+                        ));
+                    } else if show_full && total_out > THINKING_PREVIEW_LINES + 2 {
+                        detail_body = detail_body.child(self.render_disclosure_pill(
+                            &format!("{row_id}-out-less"),
+                            full_key.clone(),
+                            "Show less".into(),
+                            cx,
+                        ));
+                    }
+                } else if !r.is_error && call.name == "read_file" {
+                    let file_path = parsed_args["path"].as_str().unwrap_or("");
+                    let lang = lang_from_path(file_path);
+                    let (shown_out, total_out, hidden_out) = if show_full {
+                        (output_text.clone(), output_text.lines().count(), 0)
+                    } else {
+                        clip_text_head_tail(
+                            &output_text,
+                            OUTPUT_HEAD_PREVIEW_LINES,
+                            OUTPUT_TAIL_PREVIEW_LINES,
+                        )
+                    };
+                    let header = if file_path.is_empty() {
+                        None
+                    } else {
+                        Some(file_path)
+                    };
+                    detail_body = detail_body.child(render_code_card(
+                        &format!("{row_id}-read"),
+                        lang,
+                        header,
+                        &shown_out,
+                        theme,
+                        self.appearance.code_font(),
+                        code_size,
+                        select_ctx,
+                        cx,
+                    ));
+                    if hidden_out > 0 {
+                        detail_body = detail_body.child(self.render_disclosure_pill(
+                            &format!("{row_id}-out-more"),
+                            full_key.clone(),
+                            format!("Show full file ({total_out} lines, +{hidden_out} hidden)"),
+                            cx,
+                        ));
+                    } else if show_full
+                        && total_out > OUTPUT_HEAD_PREVIEW_LINES + OUTPUT_TAIL_PREVIEW_LINES + 2
+                    {
+                        detail_body = detail_body.child(self.render_disclosure_pill(
+                            &format!("{row_id}-out-less"),
+                            full_key.clone(),
+                            "Show less".into(),
+                            cx,
+                        ));
+                    }
+                } else if !rendered_diff_input || r.is_error {
+                    let (shown_out, total_out, hidden_out) = if show_full {
+                        (output_text.clone(), output_text.lines().count(), 0)
+                    } else {
+                        clip_text_head_tail(
+                            &output_text,
+                            OUTPUT_HEAD_PREVIEW_LINES,
+                            OUTPUT_TAIL_PREVIEW_LINES,
+                        )
+                    };
+                    detail_body = detail_body.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgb(theme.surface))
+                            .border_1()
+                            .border_color(if r.is_error {
+                                rgb(theme.error)
+                            } else {
+                                rgb(theme.border_subtle)
+                            })
+                            .font_family(code_font)
+                            .text_size(px(code_size))
                             .text_color(if r.is_error {
                                 rgb(theme.error)
                             } else {
@@ -2014,9 +2508,35 @@ impl DiveApp {
                             })
                             .child(select_ctx.wrap_plain(
                                 SharedString::from(format!("{row_id}-out")),
-                                output_text,
+                                shown_out,
                             )),
                     );
+                    if hidden_out > 0 {
+                        detail_body = detail_body.child(self.render_disclosure_pill(
+                            &format!("{row_id}-out-more"),
+                            full_key.clone(),
+                            format!("Show full output ({total_out} lines, +{hidden_out} hidden)"),
+                            cx,
+                        ));
+                    } else if show_full
+                        && total_out > OUTPUT_HEAD_PREVIEW_LINES + OUTPUT_TAIL_PREVIEW_LINES + 2
+                    {
+                        detail_body = detail_body.child(self.render_disclosure_pill(
+                            &format!("{row_id}-out-less"),
+                            full_key.clone(),
+                            "Show less".into(),
+                            cx,
+                        ));
+                    }
+                } else {
+                    // For successful diff edits, show the terse confirmation line beneath the diff card.
+                    detail_body = detail_body.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_faint))
+                            .child(output_text),
+                    );
+                }
             } else {
                 detail_body = detail_body.child(
                     div()
@@ -2128,26 +2648,42 @@ impl DiveApp {
         );
 
         if expanded {
-            let list_id = format!("tool-group-list-{key_idx}");
-            let list_scroll = self.nested_scroll_handle(&list_id);
-            let list_scroll_cb = list_scroll.clone();
+            let full_key = format!("full-wg:{key_idx}");
+            let show_all = self.expanded_full_items.contains(&full_key);
+            let total = entries.len();
+            let hidden_head = if !show_all && total > WORK_GROUP_TAIL_PREVIEW + 2 {
+                total - WORK_GROUP_TAIL_PREVIEW
+            } else {
+                0
+            };
             let mut list = div()
-                .id(SharedString::from(list_id))
                 .w_full()
                 .min_w_0()
-                .max_h(px(520.0))
-                .overflow_y_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&list_scroll)
-                .on_scroll(move |ev, window, cx| {
-                    handle_nested_scroll(&list_scroll_cb, ev, window, cx);
-                })
+                .ml(px(6.0))
                 .pl_3()
+                .border_l_2()
+                .border_color(rgb(theme.border_subtle))
                 .flex()
                 .flex_col()
                 .gap_1();
 
-            for (pos, entry) in entries.iter().enumerate() {
+            if hidden_head > 0 {
+                list = list.child(self.render_disclosure_pill(
+                    &format!("wg-earlier-{key_idx}"),
+                    full_key.clone(),
+                    format!("Show {hidden_head} earlier steps ({total} total)"),
+                    cx,
+                ));
+            } else if show_all && total > WORK_GROUP_TAIL_PREVIEW + 2 {
+                list = list.child(self.render_disclosure_pill(
+                    &format!("wg-compact-{key_idx}"),
+                    full_key.clone(),
+                    format!("Show latest {WORK_GROUP_TAIL_PREVIEW} steps"),
+                    cx,
+                ));
+            }
+
+            for (pos, entry) in entries.iter().enumerate().skip(hidden_head) {
                 match entry {
                     WorkLogEntry::Thinking { ev_idx, text } => {
                         let thinking_key = 2_000_000 + ev_idx;
@@ -2294,26 +2830,45 @@ impl DiveApp {
                     }),
             );
 
-            // Chronological interleaved thinking & command rows (each independently expandable with max_h scroll).
+            // Chronological interleaved thinking & command rows rendered directly in the single
+            // outer conversation scroll flow (zero nested vertical scroll traps).
             if work_open && !stream.live_entries.is_empty() {
-                let entries_scroll = self.nested_scroll_handle("live-work-entries-scroll");
-                let entries_scroll_cb = entries_scroll.clone();
+                let full_key = "full-live-work".to_string();
+                let show_all = self.expanded_full_items.contains(&full_key);
+                let total = stream.live_entries.len();
+                let hidden_head = if !show_all && total > WORK_GROUP_TAIL_PREVIEW + 2 {
+                    total - WORK_GROUP_TAIL_PREVIEW
+                } else {
+                    0
+                };
                 let mut entries_list = div()
-                    .id("live-work-entries-scroll")
                     .w_full()
                     .min_w_0()
-                    .max_h(px(440.0))
-                    .overflow_y_scroll()
-                    .restrict_scroll_to_axis()
-                    .track_scroll(&entries_scroll)
-                    .on_scroll(move |ev, window, cx| {
-                        handle_nested_scroll(&entries_scroll_cb, ev, window, cx);
-                    })
+                    .ml(px(6.0))
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(rgb(theme.border_subtle))
                     .flex()
                     .flex_col()
                     .gap_1();
 
-                for entry in &stream.live_entries {
+                if hidden_head > 0 {
+                    entries_list = entries_list.child(self.render_disclosure_pill(
+                        "live-work-earlier",
+                        full_key.clone(),
+                        format!("Show {hidden_head} earlier steps ({total} total)"),
+                        cx,
+                    ));
+                } else if show_all && total > WORK_GROUP_TAIL_PREVIEW + 2 {
+                    entries_list = entries_list.child(self.render_disclosure_pill(
+                        "live-work-compact",
+                        full_key.clone(),
+                        format!("Show latest {WORK_GROUP_TAIL_PREVIEW} steps"),
+                        cx,
+                    ));
+                }
+
+                for entry in stream.live_entries.iter().skip(hidden_head) {
                     match entry {
                         LiveWorkEntry::Thinking { id, text } => {
                             let entry_id = *id;
@@ -2427,6 +2982,22 @@ impl DiveApp {
                         .whitespace_nowrap()
                         .text_color(rgb(theme.text_muted))
                         .child(icon(Icon::Hammer, 12.5, theme.text_faint))
+                        .when(elapsed_s >= 1.0, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text_secondary))
+                                    .child(format!("Worked for {elapsed_fmt}")),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(theme.text_faint))
+                                    .child("·"),
+                            )
+                        })
                         .child(div().flex_shrink_0().whitespace_nowrap().child(summary))
                         .when(failed > 0, |el| {
                             el.child(
@@ -2481,30 +3052,13 @@ impl DiveApp {
                                 .child(format!("Thought for {elapsed_fmt}")),
                         )
                         .when(expanded, |el| {
-                            let reason_scroll =
-                                self.nested_scroll_handle("stream-reason-ans-scroll");
-                            let reason_scroll_cb = reason_scroll.clone();
-                            el.child(
-                                div()
-                                    .id("stream-reason-ans-scroll")
-                                    .w_full()
-                                    .min_w_0()
-                                    .max_h(px(240.0))
-                                    .overflow_y_scroll()
-                                    .restrict_scroll_to_axis()
-                                    .track_scroll(&reason_scroll)
-                                    .on_scroll(move |ev, window, cx| {
-                                        handle_nested_scroll(&reason_scroll_cb, ev, window, cx);
-                                    })
-                                    .pl_6()
-                                    .pr_2()
-                                    .py_1()
-                                    .text_xs()
-                                    .text_color(rgb(theme.text_secondary))
-                                    .child(
-                                        select_ctx.wrap_plain("stream-reason-ans", reasoning_shown),
-                                    ),
-                            )
+                            el.child(self.render_reasoning_markdown_body(
+                                "stream-reason-ans",
+                                "full-stream-reason".to_string(),
+                                &reasoning_shown,
+                                select_ctx,
+                                cx,
+                            ))
                         }),
                 );
             }
@@ -2970,36 +3524,13 @@ impl DiveApp {
                                         }),
                                 )
                                 .when(expanded, |el| {
-                                    let scroll_id = format!("std-reason-scroll-{idx}");
-                                    let reason_scroll = self.nested_scroll_handle(&scroll_id);
-                                    let reason_scroll_cb = reason_scroll.clone();
-                                    el.child(
-                                        div()
-                                            .id(SharedString::from(scroll_id))
-                                            .w_full()
-                                            .min_w_0()
-                                            .max_h(px(240.0))
-                                            .overflow_y_scroll()
-                                            .restrict_scroll_to_axis()
-                                            .track_scroll(&reason_scroll)
-                                            .on_scroll(move |ev, window, cx| {
-                                                handle_nested_scroll(
-                                                    &reason_scroll_cb,
-                                                    ev,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })
-                                            .pl_6()
-                                            .pr_2()
-                                            .py_1()
-                                            .text_xs()
-                                            .text_color(rgb(theme.text_secondary))
-                                            .child(select_ctx.wrap_plain(
-                                                SharedString::from(format!("reason-txt-{idx}")),
-                                                reasoning.clone(),
-                                            )),
-                                    )
+                                    el.child(self.render_reasoning_markdown_body(
+                                        &format!("std-reason-{idx}"),
+                                        format!("full-std-reason:{idx}"),
+                                        reasoning,
+                                        select_ctx,
+                                        cx,
+                                    ))
                                 })
                                 .into_any_element()
                         } else {
@@ -3077,36 +3608,13 @@ impl DiveApp {
                                         }),
                                 )
                                 .when(expanded, |el| {
-                                    let scroll_id = format!("reason-scroll-{idx}");
-                                    let reason_scroll = self.nested_scroll_handle(&scroll_id);
-                                    let reason_scroll_cb = reason_scroll.clone();
-                                    el.child(
-                                        div()
-                                            .id(SharedString::from(scroll_id))
-                                            .w_full()
-                                            .min_w_0()
-                                            .max_h(px(240.0))
-                                            .overflow_y_scroll()
-                                            .restrict_scroll_to_axis()
-                                            .track_scroll(&reason_scroll)
-                                            .on_scroll(move |ev, window, cx| {
-                                                handle_nested_scroll(
-                                                    &reason_scroll_cb,
-                                                    ev,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })
-                                            .pl_6()
-                                            .pr_2()
-                                            .py_1()
-                                            .text_xs()
-                                            .text_color(rgb(theme.text_secondary))
-                                            .child(select_ctx.wrap_plain(
-                                                SharedString::from(format!("reason-txt-{idx}")),
-                                                reasoning.clone(),
-                                            )),
-                                    )
+                                    el.child(self.render_reasoning_markdown_body(
+                                        &format!("reason-{idx}"),
+                                        format!("full-reason:{idx}"),
+                                        reasoning,
+                                        select_ctx,
+                                        cx,
+                                    ))
                                 })
                                 .into_any_element()
                         }
@@ -3259,31 +3767,183 @@ impl DiveApp {
     }
 }
 
+/// When the active thread has a live stream, any persisted `ToolInvoked` / `ToolCompleted` events
+/// after the latest `UserMessage` (with no subsequent `AssistantMessage`) are already rendered in
+/// `render_streaming_block`. Skip them from the historical feed so a duplicate collapsed tool
+/// group never appears above the live `Working for ...` header.
+fn compute_active_turn_skip_from(
+    events: &[ThreadEvent],
+    is_streaming_active_thread: bool,
+) -> Option<usize> {
+    if !is_streaming_active_thread {
+        return None;
+    }
+    let last_user_idx = events
+        .iter()
+        .rposition(|e| matches!(e, ThreadEvent::UserMessage { .. }))?;
+    let has_assistant_after = events[last_user_idx + 1..]
+        .iter()
+        .any(|e| matches!(e, ThreadEvent::AssistantMessage { .. }));
+    (!has_assistant_after).then_some(last_user_idx + 1)
+}
+
+/// Computes cumulative work duration (in seconds) across all turns in a session so the topbar
+/// can display total elapsed work time persistently above the conversation feed.
+fn compute_total_work_secs(events: &[ThreadEvent], active_stream_elapsed: Option<f32>) -> f32 {
+    let skip_from = compute_active_turn_skip_from(events, active_stream_elapsed.is_some());
+    let mut total_secs = 0.0f32;
+    let mut turn_start: Option<DateTime<Utc>> = None;
+    let mut turn_last_work: Option<DateTime<Utc>> = None;
+
+    let flush_turn =
+        |start: &mut Option<DateTime<Utc>>, last: &mut Option<DateTime<Utc>>, acc: &mut f32| {
+            if let (Some(s), Some(e)) = (start.take(), last.take()) {
+                *acc += (e - s).num_milliseconds().max(0) as f32 / 1000.0;
+            } else {
+                *start = None;
+                *last = None;
+            }
+        };
+
+    for (idx, ev) in events.iter().enumerate() {
+        if let Some(sf) = skip_from
+            && idx >= sf
+        {
+            break;
+        }
+        match ev {
+            ThreadEvent::UserMessage { timestamp, .. } => {
+                flush_turn(&mut turn_start, &mut turn_last_work, &mut total_secs);
+                turn_start = Some(*timestamp);
+            }
+            ThreadEvent::ToolInvoked { timestamp, .. }
+            | ThreadEvent::ToolCompleted { timestamp, .. } => {
+                if turn_start.is_none() {
+                    turn_start = Some(*timestamp);
+                }
+                turn_last_work = Some(*timestamp);
+            }
+            ThreadEvent::AssistantMessage { timestamp, .. } => {
+                if turn_start.is_some() {
+                    turn_last_work = Some(*timestamp);
+                    flush_turn(&mut turn_start, &mut turn_last_work, &mut total_secs);
+                }
+            }
+            ThreadEvent::Compacted { .. } => {}
+        }
+    }
+    flush_turn(&mut turn_start, &mut turn_last_work, &mut total_secs);
+    total_secs + active_stream_elapsed.unwrap_or(0.0).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::decide_nested_scroll;
+    use super::{
+        clip_text_head, clip_text_head_tail, compute_active_turn_skip_from, compute_total_work_secs,
+    };
+    use chrono::{Duration, Utc};
+    use dive_proto::{ThreadEvent, ThreadId, ToolCall, ToolResult, TurnId, WhaleId};
 
     #[test]
-    fn nested_scroll_consumes_inside_bounds_and_chains_at_edges() {
-        // Non-overflowing container always lets parent scroll.
-        assert_eq!(decide_nested_scroll(0.0, 0.0, -20.0), (0.0, false));
+    fn inline_preview_clipping_keeps_head_and_tail_without_nested_scroll() {
+        let short = "a\nb\nc";
+        assert_eq!(clip_text_head(short, 10), ("a\nb\nc".into(), 3, 0));
+        assert_eq!(clip_text_head_tail(short, 4, 4), ("a\nb\nc".into(), 3, 0));
 
-        // Middle of container (max_y=200, old_y=-80): both up and down stay inside inner.
-        assert_eq!(decide_nested_scroll(-100.0, 200.0, -20.0), (-100.0, true));
-        assert_eq!(decide_nested_scroll(-60.0, 200.0, 20.0), (-60.0, true));
+        let long = (1..=40)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (preview, total, hidden) = clip_text_head_tail(&long, 5, 4);
+        assert_eq!(total, 40);
+        assert_eq!(hidden, 31);
+        assert!(preview.contains("line-1"));
+        assert!(preview.contains("line-5"));
+        assert!(preview.contains("31 lines omitted"));
+        assert!(preview.contains("line-40"));
+    }
 
-        // Reaching top from -10 with dy=+25 -> clamps to 0.0 and still consumes this event.
-        assert_eq!(decide_nested_scroll(15.0, 200.0, 25.0), (0.0, true));
-        // Already at top (old_y=0.0) and scrolling up (dy=+25) -> clamps to 0.0 and chains to parent!
-        assert_eq!(decide_nested_scroll(25.0, 200.0, 25.0), (0.0, false));
-        // At top (old_y=0.0) and scrolling down (dy=-25) -> consumes inside inner!
-        assert_eq!(decide_nested_scroll(-25.0, 200.0, -25.0), (-25.0, true));
+    #[test]
+    fn skips_in_flight_persisted_tools_and_sums_total_work_secs() {
+        let tid = ThreadId::new();
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        let t0 = Utc::now();
+        let events = vec![
+            // Finished turn 1: 45s total
+            ThreadEvent::UserMessage {
+                thread_id: tid,
+                turn_id: t1,
+                author: WhaleId("u".into()),
+                content: "first".into(),
+                images: vec![],
+                timestamp: t0,
+            },
+            ThreadEvent::ToolInvoked {
+                thread_id: tid,
+                turn_id: t1,
+                call: ToolCall {
+                    id: "c1".into(),
+                    name: "run_command".into(),
+                    arguments_json: "{}".into(),
+                },
+                brief: None,
+                reasoning_content: None,
+                usage: None,
+                timestamp: t0 + Duration::seconds(10),
+            },
+            ThreadEvent::ToolCompleted {
+                thread_id: tid,
+                turn_id: t1,
+                result: ToolResult {
+                    tool_call_id: "c1".into(),
+                    name: "run_command".into(),
+                    output: "ok".into(),
+                    is_error: false,
+                },
+                timestamp: t0 + Duration::seconds(30),
+            },
+            ThreadEvent::AssistantMessage {
+                thread_id: tid,
+                turn_id: t1,
+                content: "done".into(),
+                reasoning_summary: None,
+                usage: None,
+                timestamp: t0 + Duration::seconds(45),
+            },
+            // Active streaming turn 2 (with 1 already-persisted tool call)
+            ThreadEvent::UserMessage {
+                thread_id: tid,
+                turn_id: t2,
+                author: WhaleId("u".into()),
+                content: "second".into(),
+                images: vec![],
+                timestamp: t0 + Duration::seconds(60),
+            },
+            ThreadEvent::ToolInvoked {
+                thread_id: tid,
+                turn_id: t2,
+                call: ToolCall {
+                    id: "c2".into(),
+                    name: "run_command".into(),
+                    arguments_json: "{}".into(),
+                },
+                brief: None,
+                reasoning_content: None,
+                usage: None,
+                timestamp: t0 + Duration::seconds(65),
+            },
+        ];
 
-        // Reaching bottom from -190 with dy=-25 -> clamps to -200.0 and still consumes this event.
-        assert_eq!(decide_nested_scroll(-215.0, 200.0, -25.0), (-200.0, true));
-        // Already at bottom (old_y=-200.0) and scrolling down (dy=-25) -> clamps and chains to parent!
-        assert_eq!(decide_nested_scroll(-225.0, 200.0, -25.0), (-200.0, false));
-        // At bottom (old_y=-200.0) and scrolling up (dy=+25) -> consumes inside inner!
-        assert_eq!(decide_nested_scroll(-175.0, 200.0, 25.0), (-175.0, true));
+        assert_eq!(compute_active_turn_skip_from(&events, true), Some(5));
+        assert_eq!(compute_active_turn_skip_from(&events, false), None);
+
+        // Finished turn 1 (45s) + active stream (137s) = 182s (no double-counting c2).
+        let total = compute_total_work_secs(&events, Some(137.0));
+        assert!((total - 182.0).abs() < 0.01, "total={total}");
+
+        // Without active stream: turn 1 (45s) + persisted turn 2 work (5s) = 50s.
+        let idle_total = compute_total_work_secs(&events, None);
+        assert!((idle_total - 50.0).abs() < 0.01, "idle_total={idle_total}");
     }
 }
