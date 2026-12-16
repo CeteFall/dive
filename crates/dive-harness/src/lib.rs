@@ -222,6 +222,78 @@ impl DoomLoopTracker {
     }
 }
 
+const TODO_STALE_STEP_INTERVAL: usize = 10;
+
+fn parse_todo_counts(args_json: &str) -> Option<(usize, usize)> {
+    let v: Value = serde_json::from_str(args_json).ok()?;
+    let items = v["items"].as_array()?;
+    let total = items.len();
+    let done = items
+        .iter()
+        .filter(|i| i["status"].as_str() == Some("completed"))
+        .count();
+    Some((done, total))
+}
+
+#[derive(Default)]
+struct TodoStalenessTracker {
+    active_counts: Option<(usize, usize)>,
+    steps_since_update: usize,
+}
+
+impl TodoStalenessTracker {
+    fn from_history(events: &[ThreadEvent]) -> Self {
+        let mut tracker = Self::default();
+        let mut errored_ids = std::collections::HashSet::new();
+        for ev in events {
+            if let ThreadEvent::ToolCompleted { result, .. } = ev
+                && result.is_error
+            {
+                errored_ids.insert(result.tool_call_id.as_str());
+            }
+        }
+        for ev in events {
+            if let ThreadEvent::ToolInvoked { call, .. } = ev
+                && call.name == "todo_write"
+                && !errored_ids.contains(call.id.as_str())
+                && let Some(counts) = parse_todo_counts(&call.arguments_json)
+            {
+                tracker.active_counts = Some(counts);
+            }
+        }
+        tracker
+    }
+
+    fn observe(&mut self, calls: &[ToolCall], results: &[PrefetchedResult]) -> Option<String> {
+        let mut updated = false;
+        for (call, (res, _)) in calls.iter().zip(results.iter()) {
+            if call.name == "todo_write"
+                && !res.is_error
+                && let Some(counts) = parse_todo_counts(&call.arguments_json)
+            {
+                self.active_counts = Some(counts);
+                self.steps_since_update = 0;
+                updated = true;
+            }
+        }
+        if updated {
+            return None;
+        }
+        let (done, total) = self.active_counts?;
+        if total == 0 || done >= total {
+            return None;
+        }
+        self.steps_since_update += 1;
+        if self.steps_since_update >= TODO_STALE_STEP_INTERVAL {
+            self.steps_since_update = 0;
+            return Some(format!(
+                "[todo notice] Active checklist ({done}/{total} completed) has not been updated for {TODO_STALE_STEP_INTERVAL} steps. If any milestone finished or shifted, call `todo_write` in parallel with your next tool call to sync progress."
+            ));
+        }
+        None
+    }
+}
+
 /// Pure, trait-injected Agent orchestration engine (Layer 2).
 /// Never directly spawns OS processes or opens network sockets.
 pub struct HarnessEngine {
@@ -449,6 +521,7 @@ impl HarnessEngine {
         let mut step = 0usize;
         let mut last_mid_turn_compact_step: Option<usize> = None;
         let mut loop_guard = DoomLoopTracker::default();
+        let mut todo_tracker = TodoStalenessTracker::from_history(&history);
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
                 return Err(HarnessError::Cancelled);
@@ -681,6 +754,11 @@ impl HarnessEngine {
                     && let Some((tail_res, _)) = results.last_mut()
                 {
                     tail_res.output.push_str(&format!("\n\n{nudge}"));
+                }
+                if let Some(todo_nudge) = todo_tracker.observe(&resp.tool_calls, &results)
+                    && let Some((tail_res, _)) = results.last_mut()
+                {
+                    tail_res.output.push_str(&format!("\n\n{todo_nudge}"));
                 }
             }
 
@@ -2868,6 +2946,145 @@ mod tests {
         // w1 inherits parent High effort; w2 uses model-selected Low effort.
         assert_eq!(saw_env_and_high.load(Ordering::SeqCst), 1);
         assert_eq!(saw_env_and_low.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn todo_staleness_tracker_nudges_resets_and_stops_when_complete() {
+        let mut tracker = TodoStalenessTracker::default();
+        let todo_call = |done_all: bool| {
+            let s2 = if done_all { "completed" } else { "pending" };
+            let call = ToolCall {
+                id: "t1".into(),
+                name: "todo_write".into(),
+                arguments_json: format!(
+                    r#"{{"items":[{{"content":"A","status":"completed"}},{{"content":"B","status":"{s2}"}}]}}"#
+                ),
+            };
+            let res = (
+                ToolResult {
+                    tool_call_id: "t1".into(),
+                    name: "todo_write".into(),
+                    output: "ok".into(),
+                    is_error: false,
+                },
+                Utc::now(),
+            );
+            (vec![call], vec![res])
+        };
+        let other_step = || {
+            let call = ToolCall {
+                id: "c1".into(),
+                name: "run_command".into(),
+                arguments_json: r#"{"command":"echo ok"}"#.into(),
+            };
+            let res = (
+                ToolResult {
+                    tool_call_id: "c1".into(),
+                    name: "run_command".into(),
+                    output: "exit_code: 0".into(),
+                    is_error: false,
+                },
+                Utc::now(),
+            );
+            (vec![call], vec![res])
+        };
+
+        // No checklist yet -> never nudges.
+        for _ in 0..12 {
+            let (c, r) = other_step();
+            assert!(tracker.observe(&c, &r).is_none());
+        }
+
+        // Create 1/2 incomplete checklist.
+        let (c, r) = todo_call(false);
+        assert!(tracker.observe(&c, &r).is_none());
+
+        // 9 steps without update -> silent; 10th step -> emits [todo notice].
+        for _ in 0..9 {
+            let (c, r) = other_step();
+            assert!(tracker.observe(&c, &r).is_none());
+        }
+        let (c, r) = other_step();
+        let nudge = tracker.observe(&c, &r).expect("should emit todo notice");
+        assert!(nudge.contains("[todo notice]"));
+        assert!(nudge.contains("1/2 completed"));
+
+        // Mark all completed -> never nudges again.
+        let (c, r) = todo_call(true);
+        assert!(tracker.observe(&c, &r).is_none());
+        for _ in 0..15 {
+            let (c, r) = other_step();
+            assert!(tracker.observe(&c, &r).is_none());
+        }
+
+        // TodoWriteTool supports parallel batch execution.
+        let tool = TodoWriteTool::default();
+        assert!(tool.supports_parallel_batch(&serde_json::json!({})));
+    }
+
+    #[tokio::test]
+    async fn subagent_injects_owned_files_into_child_prompt() {
+        struct CapturePromptProvider {
+            captured_sys: Arc<std::sync::Mutex<Option<String>>>,
+        }
+        #[async_trait]
+        impl ModelProvider for CapturePromptProvider {
+            async fn complete(
+                &self,
+                req: &CompletionRequest,
+            ) -> Result<InferenceResponse, dive_llm::LlmError> {
+                *self.captured_sys.lock().unwrap() = Some(req.system_prompt.clone());
+                Ok(InferenceResponse {
+                    model: req.model.clone(),
+                    content: "done".into(),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    prompt_cache_hit_tokens: None,
+                    usage: None,
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dive-sub-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let provider: Arc<dyn ModelProvider> = Arc::new(CapturePromptProvider {
+            captured_sys: captured.clone(),
+        });
+        let sandbox: Arc<dyn SandboxRunner> = Arc::new(LocalProcessSandbox);
+        let sub = SubagentTool::new(provider, sandbox, "deepseek-flash", ReasoningEffort::High);
+        let schema = sub.schema();
+        assert!(schema.parameters["properties"]["files"].is_object());
+        assert!(
+            schema.parameters["properties"]["max_steps"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("1..=80, default 36")
+        );
+
+        let policy = SandboxPolicy::strict(dir.clone());
+        let ctx = ToolContext {
+            sandbox: &LocalProcessSandbox,
+            policy: &policy,
+        };
+        let out = sub
+            .execute(
+                &ctx,
+                serde_json::json!({
+                    "task": "Write net stack",
+                    "mode": "workspace",
+                    "files": ["src/net/mod.rs", "src/net/tcp.rs"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("done"));
+        let sys = captured.lock().unwrap().clone().unwrap();
+        assert!(sys.contains("Assigned File Ownership"));
+        assert!(sys.contains("- `src/net/mod.rs`"));
+        assert!(sys.contains("- `src/net/tcp.rs`"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

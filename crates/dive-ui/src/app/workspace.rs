@@ -1106,7 +1106,16 @@ impl DiveApp {
             )
     }
 
+    pub(super) fn is_active_thread_running(&self) -> bool {
+        self.streaming
+            .as_ref()
+            .is_some_and(|s| self.active_thread == Some(s.thread_id))
+    }
+
     fn render_docked_plan_strip(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.is_active_thread_running() {
+            return None;
+        }
         let tasks = self.active_session_tasks();
         if tasks.is_empty() {
             return None;

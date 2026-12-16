@@ -1449,10 +1449,16 @@ pub struct TodoWriteTool {
 
 #[async_trait]
 impl Tool for TodoWriteTool {
+    fn supports_parallel_batch(&self, _args: &Value) -> bool {
+        // Updating the session checklist never touches workspace files and should always run
+        // alongside other tools in the same step with zero extra round-trips.
+        true
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "todo_write".into(),
-            description: "Create or update a structured checklist to track multi-step progress on complex tasks. Pass the complete ordered list of items.".into(),
+            description: "Create or update a structured checklist to track multi-step progress on complex tasks. Pass the complete ordered list of items. Keep it current: whenever a milestone completes or focus shifts, call `todo_write` in parallel with your next tool call (zero extra round-trips), and mark every completed item as `completed` before your final answer.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

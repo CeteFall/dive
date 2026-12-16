@@ -290,6 +290,7 @@ impl SubagentTool {
         mode: &str,
         max_steps: usize,
         effort: ReasoningEffort,
+        owned_files: &[String],
     ) -> Result<(HarnessEngine, ThreadId, SandboxPolicy), String> {
         let mut child_registry = ToolRegistry::new();
         let child_policy = if mode == "read_only" {
@@ -341,12 +342,28 @@ impl SubagentTool {
             .host_env()
             .map(|e| format!("\n## Host Environment\n{e}\n"))
             .unwrap_or_default();
+        let ownership_block = if owned_files.is_empty() {
+            String::new()
+        } else {
+            let list = owned_files
+                .iter()
+                .map(|p| format!("- `{p}`"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "\n## Assigned File Ownership\n\
+                 You own and may create/modify ONLY these workspace paths (sibling workers may run concurrently on other files):\n\
+                 {list}\n\
+                 Do not edit files outside this list; report any needed cross-file interface adjustments to the coordinator.\n"
+            )
+        };
         let system_prompt = format!(
             "You are a focused Dive subagent running in `{mode}` mode.\n\
              - Active working directory (default cwd for all tools): `{}`\n\
              {env_block}\
+             {ownership_block}\
              - Complete ONLY the delegated subtask autonomously within {max_steps} steps and stay strictly within the files/scope assigned by the coordinator.\n\
-             - Batch independent read-only calls and disjoint `write_file`/`edit_file` calls in parallel. Keep reasoning concise and return a high-signal report with exact file paths, public interfaces/symbols written, command results, and any caveats.",
+             - Keep per-step reasoning concise and action-oriented. Batch independent read-only calls and disjoint `write_file`/`edit_file` calls in parallel. Return a high-signal report with exact file paths, public interfaces/symbols written, command results, and any caveats.",
             policy.worktree_root.display()
         );
 
@@ -427,13 +444,18 @@ impl Tool for SubagentTool {
                         "enum": ["read_only", "workspace"],
                         "description": "`read_only` (default, parallelizable) for codebase/log/web research; `workspace` for scoped builds/downloads/edits on disjoint files"
                     },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of disjoint workspace file paths this worker owns (for `mode: \"workspace\"`). Injected into the worker's prompt so concurrent workspace subagents never overwrite each other's files."
+                    },
                     "run_in_background": {
                         "type": "boolean",
                         "description": "If true, spawn the subagent asynchronously and return immediately with a `subagent_id` so you can continue working in parallel and later call `subagent_output`"
                     },
                     "max_steps": {
                         "type": "integer",
-                        "description": "Maximum tool-loop steps for the child agent (1..=60, default 24)"
+                        "description": "Maximum tool-loop steps for the child agent (1..=80, default 36)"
                     },
                     "reasoning_effort": {
                         "type": "string",
@@ -490,8 +512,18 @@ impl Tool for SubagentTool {
             None => self.default_reasoning_effort,
         };
 
+        let owned_files: Vec<String> = args["files"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let (child_engine, thread_id, child_policy) =
-            self.build_child_engine(ctx.policy, mode, max_steps, effort)?;
+            self.build_child_engine(ctx.policy, mode, max_steps, effort, &owned_files)?;
 
         let id = self.registry.alloc_id();
         let steps_seen = Arc::new(AtomicUsize::new(0));
