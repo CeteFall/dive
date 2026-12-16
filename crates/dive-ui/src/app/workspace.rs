@@ -3,7 +3,10 @@ use super::ui_kit::icon_btn_hover;
 use super::*;
 use crate::composer_triggers::find_session_ref_spans;
 use crate::icons::{Icon, context_ring, icon, icon_rotated};
-use crate::markdown::{render_markdown, shimmer_text, stabilize_streaming_markdown};
+use crate::markdown::{
+    extract_url_titles_from_text, normalize_url_key, render_markdown, shimmer_text,
+    stabilize_streaming_markdown,
+};
 use crate::selectable_text::{InlineBadge, LinkSpan};
 use crate::text_input::INLINE_BADGE_SPACER;
 use chrono::{DateTime, Utc};
@@ -11,13 +14,80 @@ use dive_proto::{
     ImageAttachment, ReasoningEffort, SandboxMode, ThreadEvent, ToolCall, ToolResult, WhaleId,
 };
 use gpui::{
-    Context, FontWeight, HighlightStyle, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ScrollEvent, SharedString, StyledText, div, img, prelude::*, px, rgb, rgba,
+    App, Context, FontWeight, HighlightStyle, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ScrollEvent, ScrollHandle, SharedString, StyledText, Window, div, img, point,
+    prelude::*, px, rgb, rgba,
 };
 use std::collections::HashSet;
 use std::time::Duration;
 
+/// Pure scroll-chaining math for a nested vertical scroll container in GPUI.
+///
+/// GPUI's built-in `paint_scroll_listener` adds `dy` directly to `scroll_offset.y` (unclamped)
+/// immediately before our `.on_scroll` handler runs in the Bubble phase.
+/// Given `cur_y` (the post-delta offset), `max_y` (`>= 0`, scrollable distance), and `dy`
+/// (`> 0` scrolling up toward `0`, `< 0` scrolling down toward `-max_y`):
+/// - Returns `(clamped_y, stop_propagation)`.
+/// - Consumes the event (`stop_propagation = true`) while the inner container had room to scroll
+///   in that direction; once already at top/bottom (or non-overflowing), lets it bubble to parent.
+fn decide_nested_scroll(cur_y: f32, max_y: f32, dy: f32) -> (f32, bool) {
+    if max_y <= 0.5 {
+        return (0.0, false);
+    }
+    let clamped_y = cur_y.clamp(-max_y, 0.0);
+    if dy.abs() <= 0.001 {
+        return (clamped_y, false);
+    }
+    let old_y = (cur_y - dy).clamp(-max_y, 0.0);
+    let can_scroll = if dy > 0.0 {
+        old_y < -0.5
+    } else {
+        old_y > -max_y + 0.5
+    };
+    (clamped_y, can_scroll)
+}
+
+fn handle_nested_scroll(handle: &ScrollHandle, event: &ScrollEvent, window: &Window, cx: &mut App) {
+    let delta = event.delta.pixel_delta(window.line_height());
+    // Horizontal-dominant scroll is ignored by vertical scroll containers.
+    if delta.x.abs() > delta.y.abs() {
+        return;
+    }
+    let max_y: f32 = handle.max_offset().y.into();
+    let cur = handle.offset();
+    let cur_y: f32 = cur.y.into();
+    let dy: f32 = delta.y.into();
+    let (clamped_y, should_stop) = decide_nested_scroll(cur_y, max_y, dy);
+    if (clamped_y - cur_y).abs() > 0.001 {
+        handle.set_offset(point(cur.x, px(clamped_y)));
+    }
+    if should_stop {
+        cx.stop_propagation();
+    }
+}
+
+enum WorkLogEntry<'a> {
+    Thinking {
+        ev_idx: usize,
+        text: String,
+    },
+    Tool {
+        ev_idx: usize,
+        call: &'a ToolCall,
+        result: Option<&'a ToolResult>,
+    },
+}
+
 impl DiveApp {
+    fn nested_scroll_handle(&self, id: &str) -> ScrollHandle {
+        let mut map = self.nested_scroll_handles.borrow_mut();
+        if let Some(h) = map.get(id) {
+            return h.clone();
+        }
+        let h = ScrollHandle::new();
+        map.insert(id.to_string(), h.clone());
+        h
+    }
     pub(super) fn render_workspace_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_title_raw = self
             .active_thread
@@ -854,11 +924,48 @@ impl DiveApp {
             )
     }
 
+    fn collect_url_titles(&self) -> HashMap<String, String> {
+        let mut map = self.url_title_cache.clone();
+        let mut fetch_urls: HashMap<String, String> = HashMap::new();
+        for ev in &self.events {
+            match ev {
+                ThreadEvent::ToolInvoked { call, .. } if call.name == "web_fetch" => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&call.arguments_json)
+                        && let Some(u) = val.get("url").and_then(|v| v.as_str())
+                    {
+                        fetch_urls.insert(call.id.clone(), u.to_string());
+                    }
+                }
+                ThreadEvent::ToolCompleted { result, .. } if !result.is_error => {
+                    if result.name == "web_search" {
+                        extract_url_titles_from_text(&result.output, &mut map);
+                    } else if result.name == "web_fetch" {
+                        if let Some(url) = fetch_urls.get(&result.tool_call_id)
+                            && let Some(first) = result.output.lines().next()
+                            && let Some(title) = first.trim().strip_prefix("# ")
+                        {
+                            let t = title.trim();
+                            if !t.is_empty() {
+                                map.entry(normalize_url_key(url))
+                                    .or_insert_with(|| t.to_string());
+                            }
+                        }
+                        extract_url_titles_from_text(&result.output, &mut map);
+                    }
+                }
+                _ => {}
+            }
+        }
+        map
+    }
+
     fn text_select_context(&self, cx: &mut Context<Self>) -> TextSelectContext {
         let theme = self.theme();
         let mut bg: Hsla = rgb(theme.accent).into();
         bg.a = if theme.is_dark { 0.32 } else { 0.24 };
-        let weak = cx.entity().downgrade();
+        let weak_session = cx.entity().downgrade();
+        let weak_link = cx.entity().downgrade();
+        let url_titles = std::rc::Rc::new(self.collect_url_titles());
         TextSelectContext {
             selection: self.text_selection.clone(),
             scroll_handle: self.scroll_handle.clone(),
@@ -866,8 +973,17 @@ impl DiveApp {
             selection_bg: bg,
             is_dark: theme.is_dark,
             on_session_click: Some(std::rc::Rc::new(move |tid, app_cx| {
-                let _ = weak.update(app_cx, |app, cx| app.select_thread(tid, cx));
+                let _ = weak_session.update(app_cx, |app, cx| app.select_thread(tid, cx));
             })),
+            on_link_click: Some(std::rc::Rc::new(
+                move |target, modifiers, window, app_cx| {
+                    let target_owned = target.to_string();
+                    let _ = weak_link.update(app_cx, |app, cx| {
+                        app.open_link_with_modifiers(&target_owned, modifiers, window, cx);
+                    });
+                },
+            )),
+            url_titles,
         }
     }
 
@@ -918,18 +1034,30 @@ impl DiveApp {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if !this.text_selection.is_dragging() {
-                    return;
-                }
-                if ev.pressed_button == Some(MouseButton::Left) {
-                    if this
-                        .text_selection
-                        .update_drag(ev.position, this.scroll_handle.offset())
-                    {
-                        cx.notify();
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, w, cx| {
+                let mut changed = false;
+                if this.text_selection.is_dragging() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        if this
+                            .text_selection
+                            .update_drag(ev.position, this.scroll_handle.offset())
+                        {
+                            changed = true;
+                        }
+                    } else if this.text_selection.end_drag() {
+                        changed = true;
                     }
-                } else if this.text_selection.end_drag() {
+                }
+                let next_hover = if this.text_selection.is_dragging() {
+                    None
+                } else {
+                    this.text_selection.hovered_link(w)
+                };
+                if next_hover != this.hovered_link {
+                    this.hovered_link = next_hover;
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             }))
@@ -1114,18 +1242,25 @@ impl DiveApp {
                 );
             }
         } else {
-            struct GroupedTool<'a> {
-                ev_idx: usize,
-                call: &'a ToolCall,
-                result: Option<&'a ToolResult>,
+            enum WorkEntry<'a> {
+                Thinking {
+                    ev_idx: usize,
+                    text: String,
+                },
+                Tool {
+                    ev_idx: usize,
+                    call: &'a ToolCall,
+                    result: Option<&'a ToolResult>,
+                },
             }
             enum FeedItem<'a> {
                 Single(usize, &'a ThreadEvent),
                 ToolGroup {
                     key_idx: usize,
-                    calls: Vec<GroupedTool<'a>>,
-                    briefs: Vec<String>,
-                    fallback_brief: Option<String>,
+                    entries: Vec<WorkEntry<'a>>,
+                    first_ts: DateTime<Utc>,
+                    last_ts: DateTime<Utc>,
+                    last_brief: Option<String>,
                 },
             }
 
@@ -1136,47 +1271,71 @@ impl DiveApp {
                         call,
                         brief,
                         reasoning_content,
+                        timestamp,
                         ..
                     } => {
                         if !matches!(feed.last(), Some(FeedItem::ToolGroup { .. })) {
                             feed.push(FeedItem::ToolGroup {
                                 key_idx: idx,
-                                calls: Vec::new(),
-                                briefs: Vec::new(),
-                                fallback_brief: None,
+                                entries: Vec::new(),
+                                first_ts: *timestamp,
+                                last_ts: *timestamp,
+                                last_brief: None,
                             });
                         }
                         if let Some(FeedItem::ToolGroup {
-                            calls,
-                            briefs,
-                            fallback_brief,
+                            entries,
+                            last_ts,
+                            last_brief,
                             ..
                         }) = feed.last_mut()
                         {
-                            if let Some(b) =
-                                brief.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            *last_ts = *timestamp;
+                            let rc = reasoning_content
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let br = brief.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                            if let Some(b) = br {
+                                *last_brief = Some(clip_one_line(b, 120));
+                            } else if let Some(r) = rc
+                                && let Some(h) = extract_thinking_headline(r, 120)
                             {
-                                briefs.push(b.to_string());
-                            } else if let Some(rc) = reasoning_content.as_deref()
-                                && let Some(snip) = extract_brief_snippet(rc, 120)
-                            {
-                                *fallback_brief = Some(snip);
+                                *last_brief = Some(h);
                             }
-                            calls.push(GroupedTool {
+                            let thought_text = match (rc, br) {
+                                (Some(r), Some(b)) if r != b => Some(format!("{b}\n\n{r}")),
+                                (Some(r), _) => Some(r.to_string()),
+                                (None, Some(b)) => Some(b.to_string()),
+                                (None, None) => None,
+                            };
+                            if let Some(text) = thought_text {
+                                entries.push(WorkEntry::Thinking { ev_idx: idx, text });
+                            }
+                            entries.push(WorkEntry::Tool {
                                 ev_idx: idx,
                                 call,
                                 result: None,
                             });
                         }
                     }
-                    ThreadEvent::ToolCompleted { result, .. } => {
-                        if let Some(FeedItem::ToolGroup { calls, .. }) = feed.last_mut()
-                            && let Some(slot) = calls
-                                .iter_mut()
-                                .rev()
-                                .find(|c| c.call.id == result.tool_call_id && c.result.is_none())
+                    ThreadEvent::ToolCompleted {
+                        result, timestamp, ..
+                    } => {
+                        if let Some(FeedItem::ToolGroup {
+                            entries, last_ts, ..
+                        }) = feed.last_mut()
+                            && let Some(WorkEntry::Tool { result: slot, .. }) =
+                                entries.iter_mut().rev().find(|e| {
+                                    matches!(
+                                        e,
+                                        WorkEntry::Tool { call, result: None, .. }
+                                            if call.id == result.tool_call_id
+                                    )
+                                })
                         {
-                            slot.result = Some(result);
+                            *slot = Some(result);
+                            *last_ts = *timestamp;
                             continue;
                         }
                         feed.push(FeedItem::Single(idx, ev));
@@ -1223,14 +1382,30 @@ impl DiveApp {
                     }
                     FeedItem::ToolGroup {
                         key_idx,
-                        calls,
-                        briefs,
-                        fallback_brief,
+                        entries,
+                        first_ts,
+                        last_ts,
+                        last_brief,
                     } => {
-                        let pairs: Vec<(usize, &ToolCall, Option<&ToolResult>)> = calls
+                        let work_items: Vec<WorkLogEntry<'_>> = entries
                             .into_iter()
-                            .map(|c| (c.ev_idx, c.call, c.result))
+                            .map(|e| match e {
+                                WorkEntry::Thinking { ev_idx, text } => {
+                                    WorkLogEntry::Thinking { ev_idx, text }
+                                }
+                                WorkEntry::Tool {
+                                    ev_idx,
+                                    call,
+                                    result,
+                                } => WorkLogEntry::Tool {
+                                    ev_idx,
+                                    call,
+                                    result,
+                                },
+                            })
                             .collect();
+                        let elapsed_secs =
+                            (last_ts - first_ts).num_milliseconds().max(0) as f32 / 1000.0;
                         scroll_col = scroll_col.child(
                             div()
                                 .w_full()
@@ -1239,9 +1414,10 @@ impl DiveApp {
                                 .flex_shrink_0()
                                 .child(self.render_tool_group(
                                     key_idx,
-                                    &pairs,
-                                    &briefs,
-                                    fallback_brief.as_deref(),
+                                    &work_items,
+                                    elapsed_secs,
+                                    last_brief.as_deref(),
+                                    &select_ctx,
                                     cx,
                                 )),
                         );
@@ -1342,6 +1518,81 @@ impl DiveApp {
                 )
             })
             .when_some(minimap, |el, rail| el.child(rail))
+            .when_some(
+                self.hovered_link
+                    .as_ref()
+                    .filter(|t| !t.starts_with("session:"))
+                    .cloned(),
+                |el, target| {
+                    let is_web = target.starts_with("http://") || target.starts_with("https://");
+                    let display_target = if is_web {
+                        target
+                            .strip_prefix("https://")
+                            .or_else(|| target.strip_prefix("http://"))
+                            .unwrap_or(&target)
+                            .to_string()
+                    } else {
+                        shorten_home_path(target.strip_prefix("file://").unwrap_or(&target))
+                    };
+                    let hint = if is_web {
+                        match (
+                            self.appearance.link_open_target(),
+                            self.appearance.cmd_click_inverts_link_target(),
+                        ) {
+                            (LinkOpenTarget::SidePanel, true) => {
+                                Some("Side Panel · ⌘Click: Browser")
+                            }
+                            (LinkOpenTarget::SidePanel, false) => Some("Side Panel"),
+                            (LinkOpenTarget::DefaultBrowser, true) => {
+                                Some("Browser · ⌘Click: Side Panel")
+                            }
+                            (LinkOpenTarget::DefaultBrowser, false) => Some("Browser"),
+                        }
+                    } else {
+                        None
+                    };
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(10.0))
+                            .left(px(16.0))
+                            .max_w(px(520.0))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(theme.surface_overlay))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .shadow_md()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(
+                                if is_web { Icon::Globe } else { Icon::FileCode },
+                                11.5,
+                                theme.text_muted,
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(theme.text_secondary))
+                                    .child(display_target),
+                            )
+                            .when_some(hint, |e, h| {
+                                e.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(theme.text_faint))
+                                        .child(h),
+                                )
+                            }),
+                    )
+                },
+            )
     }
 
     fn render_turn_minimap(
@@ -1487,37 +1738,329 @@ impl DiveApp {
             "search_text" => Icon::Search,
             "web_search" | "web_fetch" => Icon::Globe,
             "list_dir" | "find_files" => Icon::Folder,
-            "run_command" => Icon::Terminal,
+            "run_command" | "job_output" | "job_list" | "job_kill" => Icon::Terminal,
+            "todo_write" => Icon::Check,
             _ => Icon::Hammer,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_thinking_work_row(
+        &self,
+        row_id: &str,
+        text: &str,
+        expanded: bool,
+        on_toggle: impl Fn(&mut Self, &gpui::MouseDownEvent, &mut Window, &mut Context<Self>) + 'static,
+        select_ctx: &TextSelectContext,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme();
+        let headline = extract_thinking_headline(text, 128).unwrap_or_else(|| "Thinking".into());
+        let mut row = div().w_full().min_w_0().flex().flex_col().gap_1();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("{row_id}-hdr")))
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(theme.row_hover)).text_color(rgb(theme.text)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev, w, cx| {
+                        cx.stop_propagation();
+                        on_toggle(this, ev, w, cx);
+                    }),
+                )
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .whitespace_nowrap()
+                .text_color(if expanded {
+                    rgb(theme.text)
+                } else {
+                    rgb(theme.text_muted)
+                })
+                .child(icon(
+                    Icon::Brain,
+                    12.5,
+                    if expanded {
+                        theme.accent
+                    } else {
+                        theme.text_faint
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .whitespace_nowrap()
+                        .child(headline),
+                )
+                .child(icon(
+                    if expanded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    11.0,
+                    theme.text_faint,
+                )),
+        );
+        if expanded {
+            let scroll_id = format!("{row_id}-scroll");
+            let scroll_handle = self.nested_scroll_handle(&scroll_id);
+            let scroll_handle_cb = scroll_handle.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(scroll_id))
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(240.0))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&scroll_handle)
+                    .on_scroll(move |ev, window, cx| {
+                        handle_nested_scroll(&scroll_handle_cb, ev, window, cx);
+                    })
+                    .pl_6()
+                    .pr_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(theme.text_secondary))
+                    .child(select_ctx.wrap_plain(
+                        SharedString::from(format!("{row_id}-txt")),
+                        text.to_string(),
+                    )),
+            );
+        }
+        row.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_tool_work_row(
+        &self,
+        row_id: &str,
+        call: &ToolCall,
+        res: Option<&ToolResult>,
+        expanded: bool,
+        on_toggle: impl Fn(&mut Self, &gpui::MouseDownEvent, &mut Window, &mut Context<Self>) + 'static,
+        select_ctx: &TextSelectContext,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme();
+        let (verb, target) = describe_tool_call(call);
+        let is_err = res.is_some_and(|r| r.is_error);
+        let is_cmd = call.name == "run_command";
+        let act_icon = if is_err {
+            Icon::AlertTriangle
+        } else {
+            Self::tool_action_icon(&call.name)
+        };
+        let act_col = if is_err {
+            theme.error
+        } else if expanded {
+            theme.accent
+        } else {
+            theme.text_faint
+        };
+        let code_font = SharedString::from(self.appearance.code_font().to_string());
+        let code_size = (self.appearance.config.code_font_size as f32 - 0.5).max(10.5);
+
+        let mut row = div().w_full().min_w_0().flex().flex_col().gap_1();
+        let mut hdr = div()
+            .id(SharedString::from(format!("{row_id}-hdr")))
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .px_1p5()
+            .py_0p5()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(theme.row_hover)).text_color(rgb(theme.text)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev, w, cx| {
+                    cx.stop_propagation();
+                    on_toggle(this, ev, w, cx);
+                }),
+            )
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .whitespace_nowrap()
+            .child(icon(act_icon, 12.5, act_col));
+
+        if is_cmd && !target.is_empty() {
+            // T3 style: `>_ ls -la ~/.dive ...` directly on the row.
+            hdr = hdr.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .whitespace_nowrap()
+                    .text_color(if is_err {
+                        rgb(theme.error)
+                    } else if expanded {
+                        rgb(theme.text)
+                    } else {
+                        rgb(theme.text_muted)
+                    })
+                    .child(target),
+            );
+        } else {
+            hdr = hdr
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_err {
+                            rgb(theme.error)
+                        } else if expanded {
+                            rgb(theme.text)
+                        } else {
+                            rgb(theme.text_secondary)
+                        })
+                        .child(verb),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .whitespace_nowrap()
+                        .text_color(rgb(theme.text_muted))
+                        .child(target),
+                );
+        }
+        hdr = hdr.child(icon(
+            if expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            11.0,
+            theme.text_faint,
+        ));
+        row = row.child(hdr);
+
+        if expanded {
+            let input_preview = format_tool_input_preview(call);
+            let scroll_id = format!("{row_id}-scroll");
+            let scroll_handle = self.nested_scroll_handle(&scroll_id);
+            let scroll_handle_cb = scroll_handle.clone();
+            let mut detail_body = div()
+                .id(SharedString::from(scroll_id))
+                .w_full()
+                .min_w_0()
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&scroll_handle)
+                .on_scroll(move |ev, window, cx| {
+                    handle_nested_scroll(&scroll_handle_cb, ev, window, cx);
+                })
+                .pl_6()
+                .pr_2()
+                .py_1()
+                .font_family(code_font)
+                .text_size(px(code_size))
+                .flex()
+                .flex_col()
+                .gap_1p5();
+
+            if let Some(cmd_text) = input_preview {
+                detail_body = detail_body.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_color(if is_cmd {
+                            rgb(theme.accent)
+                        } else {
+                            rgb(theme.text_muted)
+                        })
+                        .child(
+                            select_ctx
+                                .wrap_plain(SharedString::from(format!("{row_id}-in")), cmd_text),
+                        ),
+                );
+            }
+            if let Some(r) = res {
+                let output_text = if r.output.trim().is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    r.output.clone()
+                };
+                detail_body =
+                    detail_body.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_color(if r.is_error {
+                                rgb(theme.error)
+                            } else {
+                                rgb(theme.text_secondary)
+                            })
+                            .child(select_ctx.wrap_plain(
+                                SharedString::from(format!("{row_id}-out")),
+                                output_text,
+                            )),
+                    );
+            } else {
+                detail_body = detail_body.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme.text_faint))
+                        .child("Running..."),
+                );
+            }
+            row = row.child(detail_body);
+        }
+        row.into_any_element()
     }
 
     fn render_tool_group(
         &self,
         key_idx: usize,
-        items: &[(usize, &ToolCall, Option<&ToolResult>)],
-        briefs: &[String],
-        fallback_brief: Option<&str>,
+        entries: &[WorkLogEntry<'_>],
+        elapsed_secs: f32,
+        last_brief: Option<&str>,
+        select_ctx: &TextSelectContext,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = self.theme();
-        let expanded = self.is_item_expanded(key_idx);
-        let (summary, failed) =
-            summarize_tool_calls(items.iter().map(|&(_, call, res)| (call, res)));
-        let inline_brief = briefs
-            .last()
-            .map(|s| clip_one_line(s, 120))
-            .or_else(|| fallback_brief.map(|s| clip_one_line(s, 120)));
+        // Finished work groups stay collapsed until explicitly opened; inner entries also toggle independently.
+        let expanded = self.expanded_items.contains(&key_idx);
+        let (summary, failed) = summarize_tool_calls(entries.iter().filter_map(|e| match e {
+            WorkLogEntry::Tool { call, result, .. } => Some((*call, *result)),
+            WorkLogEntry::Thinking { .. } => None,
+        }));
+        let worked_prefix = (elapsed_secs >= 1.0)
+            .then(|| format!("Worked for {}", format_elapsed_compact(elapsed_secs)));
 
         let mut col = div().w_full().min_w_0().px_1().flex().flex_col().gap_1p5();
 
-        // Single-line T3-style summary row: [▸] [🔨] Ran 5 commands and read 2 files [· N failed] [· brief…]
+        // Single-line T3-style work group header: [▸/▾] [🔨] Worked for 1m 36s · Ran 5 commands...
         col = col.child(
             div()
                 .id(SharedString::from(format!("tool-group-{key_idx}")))
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
+                .when(expanded, |el| {
+                    el.pb_1p5()
+                        .border_b_1()
+                        .border_color(rgb(theme.border_subtle))
+                })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1541,6 +2084,22 @@ impl DiveApp {
                     theme.text_faint,
                 ))
                 .child(icon(Icon::Hammer, 12.5, theme.text_faint))
+                .when_some(worked_prefix, |el, w| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_secondary))
+                            .child(w),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(theme.text_faint))
+                            .child("·"),
+                    )
+                })
                 .child(div().flex_shrink_0().whitespace_nowrap().child(summary))
                 .when(failed > 0, |el| {
                     el.child(
@@ -1551,162 +2110,73 @@ impl DiveApp {
                             .child(format!("· {failed} failed")),
                     )
                 })
-                .when_some(inline_brief, |el, brief_text| {
-                    el.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .whitespace_nowrap()
-                            .text_color(rgb(theme.text_faint))
-                            .child(format!("· {brief_text}")),
-                    )
-                }),
-        );
-
-        if expanded {
-            let mut list = div()
-                .w_full()
-                .min_w_0()
-                .pl_3()
-                .ml_1p5()
-                .border_l_1()
-                .border_color(rgb(theme.border))
-                .flex()
-                .flex_col()
-                .gap_1();
-            if briefs.len() > 1 {
-                for b in briefs {
-                    list = list.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(rgb(theme.text_muted))
-                            .child(icon(Icon::Brain, 11.5, theme.text_faint))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .whitespace_nowrap()
-                                    .child(clip_one_line(b, 140)),
-                            ),
-                    );
-                }
-            }
-            for &(ev_idx, call, res) in items {
-                let detail_key = 1_000_000 + ev_idx;
-                let detail_open = self.is_item_expanded(detail_key);
-                let (verb, target) = describe_tool_call(call);
-                let is_err = res.is_some_and(|r| r.is_error);
-                let act_icon = if is_err {
-                    Icon::AlertTriangle
-                } else {
-                    Self::tool_action_icon(&call.name)
-                };
-                let act_col = if is_err {
-                    theme.error
-                } else {
-                    theme.text_faint
-                };
-                let mut row_box = div().w_full().min_w_0().flex().flex_col().gap_1();
-                row_box = row_box.child(
-                    div()
-                        .id(SharedString::from(format!("tool-item-{ev_idx}")))
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .py_0p5()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.toggle_item_expanded(detail_key, cx)
-                            }),
-                        )
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .hover(move |s| s.text_color(rgb(theme.text)))
-                        .child(icon(act_icon, 12.0, act_col))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_err {
-                                    rgb(theme.error)
-                                } else {
-                                    rgb(theme.text_secondary)
-                                })
-                                .child(verb),
-                        )
-                        .child(
+                .when(!expanded, |el| {
+                    el.when_some(last_brief, |e, brief_text| {
+                        e.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .whitespace_nowrap()
-                                .text_color(rgb(theme.text_muted))
-                                .child(target),
-                        ),
-                );
-                if detail_open {
-                    let mut detail = div()
-                        .w_full()
-                        .min_w_0()
-                        .pl_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(theme.code_bg))
-                        .border_1()
-                        .border_color(if is_err {
-                            rgb(theme.error)
-                        } else {
-                            rgb(theme.border)
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap_1();
-                    if !call.arguments_json.trim().is_empty() && call.arguments_json.trim() != "{}"
-                    {
-                        detail = detail.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(px(11.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child(call.arguments_json.clone()),
-                        );
+                                .text_color(rgb(theme.text_faint))
+                                .child(format!("· {brief_text}")),
+                        )
+                    })
+                }),
+        );
+
+        if expanded {
+            let list_id = format!("tool-group-list-{key_idx}");
+            let list_scroll = self.nested_scroll_handle(&list_id);
+            let list_scroll_cb = list_scroll.clone();
+            let mut list = div()
+                .id(SharedString::from(list_id))
+                .w_full()
+                .min_w_0()
+                .max_h(px(520.0))
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&list_scroll)
+                .on_scroll(move |ev, window, cx| {
+                    handle_nested_scroll(&list_scroll_cb, ev, window, cx);
+                })
+                .pl_3()
+                .flex()
+                .flex_col()
+                .gap_1();
+
+            for (pos, entry) in entries.iter().enumerate() {
+                match entry {
+                    WorkLogEntry::Thinking { ev_idx, text } => {
+                        let thinking_key = 2_000_000 + ev_idx;
+                        let item_open = self.expanded_items.contains(&thinking_key);
+                        list = list.child(self.render_thinking_work_row(
+                            &format!("wg-{key_idx}-think-{ev_idx}-{pos}"),
+                            text,
+                            item_open,
+                            move |this, _, _, cx| this.toggle_item_expanded(thinking_key, cx),
+                            select_ctx,
+                            cx,
+                        ));
                     }
-                    if let Some(r) = res {
-                        detail = detail.child(
-                            div()
-                                .id(SharedString::from(format!("tool-out-{ev_idx}")))
-                                .w_full()
-                                .min_w_0()
-                                .max_h(px(200.0))
-                                .overflow_y_scroll()
-                                .text_size(px(11.0))
-                                .text_color(if r.is_error {
-                                    rgb(theme.error)
-                                } else {
-                                    rgb(theme.text_secondary)
-                                })
-                                .child(r.output.clone()),
-                        );
+                    WorkLogEntry::Tool {
+                        ev_idx,
+                        call,
+                        result,
+                    } => {
+                        let detail_key = 1_000_000 + ev_idx;
+                        let item_open = self.expanded_items.contains(&detail_key);
+                        list = list.child(self.render_tool_work_row(
+                            &format!("wg-{key_idx}-tool-{ev_idx}-{pos}"),
+                            call,
+                            *result,
+                            item_open,
+                            move |this, _, _, cx| this.toggle_item_expanded(detail_key, cx),
+                            select_ctx,
+                            cx,
+                        ));
                     }
-                    row_box = row_box.child(detail);
                 }
-                list = list.child(row_box);
             }
             col = col.child(list);
         }
@@ -1745,158 +2215,164 @@ impl DiveApp {
             .iter()
             .rev()
             .find(|lt| lt.result.is_none());
-        let completed_tools: Vec<(&ToolCall, Option<&ToolResult>)> = stream
-            .live_tools
-            .iter()
-            .filter(|lt| lt.result.is_some())
-            .map(|lt| (&lt.call, lt.result.as_ref()))
-            .collect();
         let elapsed_fmt = format_elapsed_compact(elapsed_s);
 
         let mut col = div().w_full().min_w_0().flex().flex_col().gap_2().px_1();
 
         if !is_answering {
-            // T3-style calm working stack: header + hairline divider + completed summary + brief + shimmering active line.
+            let work_open = stream.live_work_expanded;
+            let (summary_opt, failed_count) = if !stream.live_tools.is_empty() {
+                let (s, f) = summarize_tool_calls(
+                    stream
+                        .live_tools
+                        .iter()
+                        .map(|lt| (&lt.call, lt.result.as_ref())),
+                );
+                (Some(s), f)
+            } else {
+                (None, 0)
+            };
+
+            // T3-style live working header (`Working for 1m 36s`).
             col = col.child(
                 div()
+                    .id("live-working-header")
                     .w_full()
-                    .pb_1p5()
-                    .border_b_1()
-                    .border_color(rgb(theme.border_subtle))
+                    .when(work_open, |el| {
+                        el.pb_1p5()
+                            .border_b_1()
+                            .border_color(rgb(theme.border_subtle))
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            let next = if let Some(s) = &mut this.streaming {
+                                s.live_work_expanded = !s.live_work_expanded;
+                                s.live_work_expanded
+                            } else {
+                                !this.appearance.working_expanded()
+                            };
+                            this.appearance.set_working_expanded(next);
+                            cx.notify();
+                        }),
+                    )
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
                     .text_xs()
                     .text_color(rgb(theme.text_muted))
-                    .child(format!("Working for {elapsed_fmt}")),
-            );
-
-            // Completed tools summary line (calm, non-expanding while actively running)
-            if !completed_tools.is_empty() {
-                let (summary, failed) = summarize_tool_calls(completed_tools.iter().copied());
-                let inline_brief = if holding_brief {
-                    Some(clip_one_line(&content_shown, 120))
-                } else {
-                    stream.step_briefs.last().map(|b| clip_one_line(b, 120))
-                };
-                col = col.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .text_color(rgb(theme.text_muted))
-                        .child(icon(Icon::Hammer, 13.0, theme.text_faint))
-                        .child(div().flex_shrink_0().whitespace_nowrap().child(summary))
-                        .when(failed > 0, |el| {
-                            el.child(
+                    .hover(move |s| s.text_color(rgb(theme.text)))
+                    .child(icon(
+                        if work_open {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        },
+                        12.0,
+                        theme.text_faint,
+                    ))
+                    .child(format!("Working for {elapsed_fmt}"))
+                    .when(!work_open, |el| {
+                        el.when_some(summary_opt, |e, s| {
+                            e.child(
                                 div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(theme.error))
-                                    .child(format!("· {failed} failed")),
+                                    .text_color(rgb(theme.text_faint))
+                                    .child(format!("· {s}")),
                             )
                         })
-                        .when_some(inline_brief, |el, b| {
-                            el.child(
+                        .when(failed_count > 0, |e| {
+                            e.child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(theme.text_faint))
-                                    .child(format!("· {b}")),
+                                    .text_color(rgb(theme.error))
+                                    .child(format!("· {failed_count} failed")),
                             )
-                        }),
-                );
+                        })
+                    }),
+            );
+
+            // Chronological interleaved thinking & command rows (each independently expandable with max_h scroll).
+            if work_open && !stream.live_entries.is_empty() {
+                let entries_scroll = self.nested_scroll_handle("live-work-entries-scroll");
+                let entries_scroll_cb = entries_scroll.clone();
+                let mut entries_list = div()
+                    .id("live-work-entries-scroll")
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(440.0))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&entries_scroll)
+                    .on_scroll(move |ev, window, cx| {
+                        handle_nested_scroll(&entries_scroll_cb, ev, window, cx);
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+
+                for entry in &stream.live_entries {
+                    match entry {
+                        LiveWorkEntry::Thinking { id, text } => {
+                            let entry_id = *id;
+                            let open = stream.expanded_live_entries.contains(&entry_id);
+                            entries_list = entries_list.child(self.render_thinking_work_row(
+                                &format!("live-think-{entry_id}"),
+                                text,
+                                open,
+                                move |this, _, _, cx| {
+                                    if let Some(s) = &mut this.streaming
+                                        && !s.expanded_live_entries.remove(&entry_id)
+                                    {
+                                        s.expanded_live_entries.insert(entry_id);
+                                    }
+                                    cx.notify();
+                                },
+                                select_ctx,
+                                cx,
+                            ));
+                        }
+                        LiveWorkEntry::Tool { id, tool_idx } => {
+                            let Some(lt) = stream.live_tools.get(*tool_idx) else {
+                                continue;
+                            };
+                            let entry_id = *id;
+                            let open = stream.expanded_live_entries.contains(&entry_id);
+                            entries_list = entries_list.child(self.render_tool_work_row(
+                                &format!("live-tool-{entry_id}"),
+                                &lt.call,
+                                lt.result.as_ref(),
+                                open,
+                                move |this, _, _, cx| {
+                                    if let Some(s) = &mut this.streaming
+                                        && !s.expanded_live_entries.remove(&entry_id)
+                                    {
+                                        s.expanded_live_entries.insert(entry_id);
+                                    }
+                                    cx.notify();
+                                },
+                                select_ctx,
+                                cx,
+                            ));
+                        }
+                    }
+                }
+                col = col.child(entries_list);
             }
 
-            // Single-line reasoning / brief headline with Brain icon (T3-style)
-            let brain_line = if completed_tools.is_empty() && holding_brief {
-                Some(clip_one_line(&content_shown, 120))
-            } else {
-                extract_brief_snippet(&reasoning_shown, 120).or_else(|| {
-                    completed_tools
-                        .is_empty()
-                        .then(|| stream.step_briefs.last().map(|b| clip_one_line(b, 120)))
-                        .flatten()
-                })
-            };
-            if let Some(line) = brain_line {
-                col = col.child(
-                    div()
-                        .id("live-reasoning-toggle")
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(s) = &mut this.streaming {
-                                    s.reasoning_expanded = !s.reasoning_expanded;
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .text_xs()
-                                .whitespace_nowrap()
-                                .text_color(rgb(theme.text_muted))
-                                .child(icon(Icon::Brain, 13.5, theme.text_faint))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .whitespace_nowrap()
-                                        .child(line),
-                                ),
-                        )
-                        .when(
-                            stream.reasoning_expanded && !reasoning_shown.is_empty(),
-                            |el| {
-                                el.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .pl_3()
-                                        .border_l_1()
-                                        .border_color(rgb(theme.border))
-                                        .text_xs()
-                                        .text_color(rgb(theme.text_muted))
-                                        .child(select_ctx.wrap_plain(
-                                            "stream-reason-work",
-                                            reasoning_shown.clone(),
-                                        )),
-                                )
-                            },
-                        ),
-                );
-            }
-
-            // Active shimmering current operation row (`👁 Read crates/...` or `🧠 Thinking`)
+            // Active shimmering current operation row (`>_ cmd...` or `🧠 Thinking`)
             let (act_icon, shimmer_label) = if let Some(rt) = running_tool {
                 let (verb, target) = describe_tool_call(&rt.call);
                 let label = if target.is_empty() {
                     verb
+                } else if rt.call.name == "run_command" {
+                    clip_one_line(&target, 84)
                 } else {
                     clip_one_line(&format!("{verb} {target}"), 84)
                 };
                 (Self::tool_action_icon(&rt.call.name), label)
+            } else if holding_brief {
+                (Icon::Brain, clip_one_line(&content_shown, 84))
             } else {
                 (Icon::Brain, "Thinking".to_string())
             };
@@ -1905,13 +2381,14 @@ impl DiveApp {
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
+                    .px_1p5()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
                     .text_xs()
                     .whitespace_nowrap()
-                    .child(icon(act_icon, 13.5, theme.text_muted))
+                    .child(icon(act_icon, 13.0, theme.text_muted))
                     .child(
                         div()
                             .flex_1()
@@ -1927,7 +2404,7 @@ impl DiveApp {
                     ),
             );
         } else {
-            // Final answer streaming: compact summary above + dynamic streaming Markdown/LaTeX body.
+            // Final answer streaming: compact summary above + bounded scrollable reasoning + streaming Markdown.
             if !stream.live_tools.is_empty() {
                 let (summary, failed) = summarize_tool_calls(
                     stream
@@ -1964,24 +2441,24 @@ impl DiveApp {
                 let expanded = stream.reasoning_expanded;
                 col = col.child(
                     div()
-                        .id("live-reasoning-toggle")
                         .w_full()
                         .min_w_0()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(s) = &mut this.streaming {
-                                    s.reasoning_expanded = !s.reasoning_expanded;
-                                }
-                                cx.notify();
-                            }),
-                        )
                         .flex()
                         .flex_col()
                         .gap_1()
                         .child(
                             div()
+                                .id("live-reasoning-toggle")
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(s) = &mut this.streaming {
+                                            s.reasoning_expanded = !s.reasoning_expanded;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -2002,15 +2479,26 @@ impl DiveApp {
                                 .child(format!("Thought for {elapsed_fmt}")),
                         )
                         .when(expanded, |el| {
+                            let reason_scroll =
+                                self.nested_scroll_handle("stream-reason-ans-scroll");
+                            let reason_scroll_cb = reason_scroll.clone();
                             el.child(
                                 div()
+                                    .id("stream-reason-ans-scroll")
                                     .w_full()
                                     .min_w_0()
-                                    .pl_3()
-                                    .border_l_1()
-                                    .border_color(rgb(theme.border))
+                                    .max_h(px(240.0))
+                                    .overflow_y_scroll()
+                                    .restrict_scroll_to_axis()
+                                    .track_scroll(&reason_scroll)
+                                    .on_scroll(move |ev, window, cx| {
+                                        handle_nested_scroll(&reason_scroll_cb, ev, window, cx);
+                                    })
+                                    .pl_6()
+                                    .pr_2()
+                                    .py_1()
                                     .text_xs()
-                                    .text_color(rgb(theme.text_muted))
+                                    .text_color(rgb(theme.text_secondary))
                                     .child(
                                         select_ctx.wrap_plain("stream-reason-ans", reasoning_shown),
                                     ),
@@ -2227,7 +2715,7 @@ impl DiveApp {
             links.push(LinkSpan {
                 byte_range: start..end,
                 target,
-                file_icon: None,
+                icon: None,
                 badge: Some(InlineBadge {
                     text: badge_text,
                     bg: badge_bg,
@@ -2418,108 +2906,209 @@ impl DiveApp {
                 ..
             } => {
                 let expanded = self.is_item_expanded(idx);
-                let reasoning_el = reasoning_summary.as_ref().map(|reasoning| {
-                    if standard {
-                        div()
-                            .id(SharedString::from(format!("std-reason-{idx}")))
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .bg(rgb(theme.accent_surface))
-                            .border_1()
-                            .border_color(rgb(theme.border_strong))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_item_expanded(idx, cx)
-                                }),
-                            )
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme.accent))
-                                    .child(if expanded {
-                                        "Reasoning  (hide)"
-                                    } else {
-                                        "Reasoning  (show)"
-                                    }),
-                            )
-                            .when(expanded, |el| {
-                                el.child(
+                let reasoning_el = reasoning_summary
+                    .as_ref()
+                    .filter(|r| !r.trim().is_empty())
+                    .map(|reasoning| {
+                        let headline = extract_thinking_headline(reasoning, 110);
+                        if standard {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(rgb(theme.accent_surface))
+                                .border_1()
+                                .border_color(rgb(theme.border_strong))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
                                     div()
+                                        .id(SharedString::from(format!("std-reason-{idx}")))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_item_expanded(idx, cx)
+                                            }),
+                                        )
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme.accent))
+                                        .child(icon(
+                                            if expanded {
+                                                Icon::ChevronDown
+                                            } else {
+                                                Icon::ChevronRight
+                                            },
+                                            12.0,
+                                            theme.accent,
+                                        ))
+                                        .child(icon(Icon::Brain, 12.0, theme.accent))
+                                        .child("Thought process")
+                                        .when(!expanded, |el| {
+                                            el.when_some(headline.clone(), |e, h| {
+                                                e.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_weight(FontWeight::NORMAL)
+                                                        .text_color(rgb(theme.text_muted))
+                                                        .child(format!("· {h}")),
+                                                )
+                                            })
+                                        }),
+                                )
+                                .when(expanded, |el| {
+                                    let scroll_id = format!("std-reason-scroll-{idx}");
+                                    let reason_scroll = self.nested_scroll_handle(&scroll_id);
+                                    let reason_scroll_cb = reason_scroll.clone();
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(scroll_id))
+                                            .w_full()
+                                            .min_w_0()
+                                            .max_h(px(240.0))
+                                            .overflow_y_scroll()
+                                            .restrict_scroll_to_axis()
+                                            .track_scroll(&reason_scroll)
+                                            .on_scroll(move |ev, window, cx| {
+                                                handle_nested_scroll(
+                                                    &reason_scroll_cb,
+                                                    ev,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .pl_6()
+                                            .pr_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(rgb(theme.text_secondary))
+                                            .child(select_ctx.wrap_plain(
+                                                SharedString::from(format!("reason-txt-{idx}")),
+                                                reasoning.clone(),
+                                            )),
+                                    )
+                                })
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("subtle-reason-{idx}")))
                                         .w_full()
                                         .min_w_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(rgb(theme.row_hover)).text_color(rgb(theme.text))
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_item_expanded(idx, cx)
+                                            }),
+                                        )
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
                                         .text_xs()
-                                        .text_color(rgb(theme.text_secondary))
-                                        .child(select_ctx.wrap_plain(
-                                            SharedString::from(format!("reason-txt-{idx}")),
-                                            reasoning.clone(),
-                                        )),
-                                )
-                            })
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id(SharedString::from(format!("subtle-reason-{idx}")))
-                            .w_full()
-                            .min_w_0()
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_item_expanded(idx, cx)
-                                }),
-                            )
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .text_color(rgb(theme.text_faint))
-                                    .hover(move |s| s.text_color(rgb(theme.text_muted)))
-                                    .child(icon(
-                                        if expanded {
-                                            Icon::ChevronDown
+                                        .whitespace_nowrap()
+                                        .text_color(if expanded {
+                                            rgb(theme.text_secondary)
                                         } else {
-                                            Icon::ChevronRight
-                                        },
-                                        12.0,
-                                        theme.text_faint,
-                                    ))
-                                    .child("Thought process"),
-                            )
-                            .when(expanded, |el| {
-                                el.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .pl_3()
-                                        .border_l_1()
-                                        .border_color(rgb(theme.border))
-                                        .text_xs()
-                                        .text_color(rgb(theme.text_muted))
-                                        .child(select_ctx.wrap_plain(
-                                            SharedString::from(format!("reason-txt-{idx}")),
-                                            reasoning.clone(),
-                                        )),
+                                            rgb(theme.text_faint)
+                                        })
+                                        .child(icon(
+                                            if expanded {
+                                                Icon::ChevronDown
+                                            } else {
+                                                Icon::ChevronRight
+                                            },
+                                            12.0,
+                                            theme.text_faint,
+                                        ))
+                                        .child(icon(
+                                            Icon::Brain,
+                                            12.0,
+                                            if expanded {
+                                                theme.accent
+                                            } else {
+                                                theme.text_faint
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .child("Thought process"),
+                                        )
+                                        .when(!expanded, |el| {
+                                            el.when_some(headline, |e, h| {
+                                                e.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .whitespace_nowrap()
+                                                        .text_color(rgb(theme.text_muted))
+                                                        .child(format!("· {h}")),
+                                                )
+                                            })
+                                        }),
                                 )
-                            })
-                            .into_any_element()
-                    }
-                });
+                                .when(expanded, |el| {
+                                    let scroll_id = format!("reason-scroll-{idx}");
+                                    let reason_scroll = self.nested_scroll_handle(&scroll_id);
+                                    let reason_scroll_cb = reason_scroll.clone();
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(scroll_id))
+                                            .w_full()
+                                            .min_w_0()
+                                            .max_h(px(240.0))
+                                            .overflow_y_scroll()
+                                            .restrict_scroll_to_axis()
+                                            .track_scroll(&reason_scroll)
+                                            .on_scroll(move |ev, window, cx| {
+                                                handle_nested_scroll(
+                                                    &reason_scroll_cb,
+                                                    ev,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .pl_6()
+                                            .pr_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(rgb(theme.text_secondary))
+                                            .child(select_ctx.wrap_plain(
+                                                SharedString::from(format!("reason-txt-{idx}")),
+                                                reasoning.clone(),
+                                            )),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                    });
 
                 let text_el = render_markdown(
                     &format!("asst-md-{idx}"),
@@ -2665,5 +3254,34 @@ impl DiveApp {
                     .into_any_element()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decide_nested_scroll;
+
+    #[test]
+    fn nested_scroll_consumes_inside_bounds_and_chains_at_edges() {
+        // Non-overflowing container always lets parent scroll.
+        assert_eq!(decide_nested_scroll(0.0, 0.0, -20.0), (0.0, false));
+
+        // Middle of container (max_y=200, old_y=-80): both up and down stay inside inner.
+        assert_eq!(decide_nested_scroll(-100.0, 200.0, -20.0), (-100.0, true));
+        assert_eq!(decide_nested_scroll(-60.0, 200.0, 20.0), (-60.0, true));
+
+        // Reaching top from -10 with dy=+25 -> clamps to 0.0 and still consumes this event.
+        assert_eq!(decide_nested_scroll(15.0, 200.0, 25.0), (0.0, true));
+        // Already at top (old_y=0.0) and scrolling up (dy=+25) -> clamps to 0.0 and chains to parent!
+        assert_eq!(decide_nested_scroll(25.0, 200.0, 25.0), (0.0, false));
+        // At top (old_y=0.0) and scrolling down (dy=-25) -> consumes inside inner!
+        assert_eq!(decide_nested_scroll(-25.0, 200.0, -25.0), (-25.0, true));
+
+        // Reaching bottom from -190 with dy=-25 -> clamps to -200.0 and still consumes this event.
+        assert_eq!(decide_nested_scroll(-215.0, 200.0, -25.0), (-200.0, true));
+        // Already at bottom (old_y=-200.0) and scrolling down (dy=-25) -> clamps and chains to parent!
+        assert_eq!(decide_nested_scroll(-225.0, 200.0, -25.0), (-200.0, false));
+        // At bottom (old_y=-200.0) and scrolling up (dy=+25) -> consumes inside inner!
+        assert_eq!(decide_nested_scroll(-175.0, 200.0, 25.0), (-175.0, true));
     }
 }

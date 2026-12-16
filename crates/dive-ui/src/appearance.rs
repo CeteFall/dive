@@ -703,6 +703,27 @@ impl ThemePalette {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkOpenTarget {
+    #[default]
+    SidePanel,
+    DefaultBrowser,
+}
+
+impl LinkOpenTarget {
+    pub fn inverted(self) -> Self {
+        match self {
+            Self::SidePanel => Self::DefaultBrowser,
+            Self::DefaultBrowser => Self::SidePanel,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
@@ -716,6 +737,12 @@ pub struct AppearanceConfig {
     pub terminal_font_size: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorite_models: Vec<String>,
+    #[serde(default)]
+    pub link_open_target: LinkOpenTarget,
+    #[serde(default = "default_true")]
+    pub cmd_click_inverts_link_target: bool,
+    #[serde(default)]
+    pub working_expanded: bool,
 }
 
 impl Default for AppearanceConfig {
@@ -730,6 +757,9 @@ impl Default for AppearanceConfig {
             terminal_font: String::new(),
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             favorite_models: Vec::new(),
+            link_open_target: LinkOpenTarget::SidePanel,
+            cmd_click_inverts_link_target: true,
+            working_expanded: false,
         }
     }
 }
@@ -893,5 +923,83 @@ impl AppearanceStore {
         self.config.terminal_font.clear();
         self.config.terminal_font_size = DEFAULT_TERMINAL_FONT_SIZE;
         self.save();
+    }
+
+    pub fn link_open_target(&self) -> LinkOpenTarget {
+        self.config.link_open_target
+    }
+
+    pub fn set_link_open_target(&mut self, target: LinkOpenTarget) {
+        self.config.link_open_target = target;
+        self.save();
+    }
+
+    pub fn cmd_click_inverts_link_target(&self) -> bool {
+        self.config.cmd_click_inverts_link_target
+    }
+
+    pub fn set_cmd_click_inverts_link_target(&mut self, enabled: bool) {
+        self.config.cmd_click_inverts_link_target = enabled;
+        self.save();
+    }
+
+    /// Resolve whether a web link click should open in the Side Panel or Default Browser,
+    /// taking into account the user's preferred default and optional ⌘/Ctrl modifier inversion.
+    pub fn resolve_link_target(&self, modifier_held: bool) -> LinkOpenTarget {
+        let base = self.config.link_open_target;
+        if modifier_held && self.config.cmd_click_inverts_link_target {
+            base.inverted()
+        } else {
+            base
+        }
+    }
+
+    pub fn working_expanded(&self) -> bool {
+        self.config.working_expanded
+    }
+
+    pub fn set_working_expanded(&mut self, expanded: bool) {
+        if self.config.working_expanded != expanded {
+            self.config.working_expanded = expanded;
+            self.save();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_open_target_defaults_and_modifier_inversion() {
+        // Legacy appearance.json without link fields must default to SidePanel + Cmd-invert ON.
+        let legacy: AppearanceConfig =
+            serde_json::from_str(r#"{"theme":"dive","mode":"dark"}"#).unwrap();
+        assert_eq!(legacy.link_open_target, LinkOpenTarget::SidePanel);
+        assert!(legacy.cmd_click_inverts_link_target);
+        assert!(!legacy.working_expanded);
+
+        let mut store = AppearanceStore {
+            path: PathBuf::from("/tmp/dive-test-appearance-unused.json"),
+            config: legacy,
+        };
+        assert_eq!(store.resolve_link_target(false), LinkOpenTarget::SidePanel);
+        assert_eq!(
+            store.resolve_link_target(true),
+            LinkOpenTarget::DefaultBrowser
+        );
+
+        store.config.link_open_target = LinkOpenTarget::DefaultBrowser;
+        assert_eq!(
+            store.resolve_link_target(false),
+            LinkOpenTarget::DefaultBrowser
+        );
+        assert_eq!(store.resolve_link_target(true), LinkOpenTarget::SidePanel);
+
+        store.config.cmd_click_inverts_link_target = false;
+        assert_eq!(
+            store.resolve_link_target(true),
+            LinkOpenTarget::DefaultBrowser
+        );
     }
 }

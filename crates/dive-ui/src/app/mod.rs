@@ -7,7 +7,8 @@ mod sidebar;
 mod ui_kit;
 mod workspace;
 
-use crate::appearance::{AppearanceStore, FontTarget, ThemePalette};
+use crate::appearance::{AppearanceStore, FontTarget, LinkOpenTarget, ThemePalette};
+use crate::browser::{BrowserNavState, SideBrowser};
 use crate::composer_triggers::{ActiveTrigger, CompletionCandidate, SkillEntry, discover_skills};
 use crate::ipc_client::IpcClient;
 use crate::keybindings::{KeybindingAction, KeybindingStore};
@@ -21,8 +22,9 @@ use dive_proto::{
     ProviderProtocol, RuntimeSettingsSnapshot, ThreadEvent, ThreadId, ThreadSummary, WhaleProfile,
 };
 use gpui::{
-    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, KeyBinding, ScrollHandle,
-    SharedString, Window, actions, div, prelude::*, px, rgb,
+    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, KeyBinding, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ScrollHandle, SharedString, Window, actions, div, prelude::*, px,
+    rgb,
 };
 use helpers::*;
 use std::collections::{HashMap, HashSet};
@@ -153,6 +155,7 @@ pub struct DiveApp {
     expand_reasoning_by_default: bool,
     expanded_items: HashSet<usize>,
     scroll_handle: ScrollHandle,
+    nested_scroll_handles: std::cell::RefCell<HashMap<String, ScrollHandle>>,
     auto_scroll_pinned: bool,
     pending_scroll_to_bottom: bool,
     last_user_scroll_at: Option<Instant>,
@@ -228,9 +231,20 @@ pub struct DiveApp {
     terminals: Vec<Entity<TerminalView>>,
     active_terminal_idx: usize,
 
-    // Right Side Panel (Changes & Activity) & Responsive Workspace Context Card
+    // Right Side Panel (Browser, Changes, Activity) & Responsive Workspace Context Card
     side_panel_open: bool,
     side_panel_tab: SidePanelTab,
+    side_panel_width_px: f32,
+    side_panel_custom_width: Option<f32>,
+    side_panel_resizing: bool,
+    side_browser: Option<SideBrowser>,
+    browser_url_input: Entity<TextInput>,
+    browser_state: BrowserNavState,
+    browser_requested_url: Option<String>,
+    browser_last_synced_url: Option<String>,
+    browser_error: Option<String>,
+    hovered_link: Option<String>,
+    url_title_cache: HashMap<String, String>,
     git_branch: Option<String>,
     git_changes: Vec<GitChangedFile>,
     selected_diff_file: Option<String>,
@@ -314,6 +328,11 @@ impl DiveApp {
             let mut i = TextInput::new("deepseek-reasoner, deepseek-chat", cx);
             i.set_text("deepseek-reasoner, deepseek-chat", window, cx);
             i
+        });
+        let browser_url_input = cx.new(|cx| {
+            TextInput::new("Enter URL or click a link...", cx)
+                .borderless()
+                .compact()
         });
 
         cx.subscribe_in(
@@ -426,6 +445,14 @@ impl DiveApp {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &browser_url_input,
+            window,
+            |this, _, ev: &InputSubmitEvent, w, cx| {
+                this.navigate_side_browser(&ev.text, w, cx);
+            },
+        )
+        .detach();
 
         let appearance = AppearanceStore::load_default();
         let system_fonts = Vec::new();
@@ -494,6 +521,7 @@ impl DiveApp {
             expand_reasoning_by_default: false,
             expanded_items: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
+            nested_scroll_handles: std::cell::RefCell::new(HashMap::new()),
             auto_scroll_pinned: true,
             pending_scroll_to_bottom: false,
             last_user_scroll_at: None,
@@ -558,6 +586,17 @@ impl DiveApp {
             active_terminal_idx: 0,
             side_panel_open: false,
             side_panel_tab: SidePanelTab::Changes,
+            side_panel_width_px: 360.0,
+            side_panel_custom_width: None,
+            side_panel_resizing: false,
+            side_browser: None,
+            browser_url_input,
+            browser_state: BrowserNavState::default(),
+            browser_requested_url: None,
+            browser_last_synced_url: None,
+            browser_error: None,
+            hovered_link: None,
+            url_title_cache: HashMap::new(),
             git_branch: None,
             git_changes: Vec::new(),
             selected_diff_file: None,
@@ -619,6 +658,7 @@ impl Render for DiveApp {
                 self.workspace_card_popover_open = false;
             }
         }
+        self.sync_side_browser_state(window, cx);
         let bg_opacity = if self.settings_open.is_some() {
             1.0 - 0.55 * anim_progress(self.modal_opened_at, 150.0)
         } else {
@@ -635,6 +675,31 @@ impl Render for DiveApp {
             .text_color(rgb(theme.text))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if !this.side_panel_resizing {
+                    return;
+                }
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let mouse_x: f32 = ev.position.x.into();
+                    let max_w = (this.window_width_px - this.sidebar_width_px - 380.0).max(320.0);
+                    let next_w = (this.window_width_px - mouse_x).clamp(300.0, max_w);
+                    this.side_panel_width_px = next_w;
+                    this.side_panel_custom_width = Some(next_w);
+                    cx.notify();
+                } else {
+                    this.side_panel_resizing = false;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.side_panel_resizing {
+                        this.side_panel_resizing = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.attach_image_paths(paths.0.iter().cloned().collect(), cx);
             }))

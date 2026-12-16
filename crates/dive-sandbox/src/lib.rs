@@ -1,3 +1,7 @@
+pub mod jobs;
+
+pub use jobs::{ForegroundOutcome, JobOutputSnapshot, JobRegistry, JobStatus, JobSummary};
+
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -7,7 +11,7 @@ use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-const MAX_CAPTURED_PIPE_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_CAPTURED_PIPE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum SandboxError {
@@ -61,7 +65,7 @@ impl SandboxPolicy {
             worktree_root,
             read_only: false,
             full_access: false,
-            timeout: Duration::from_secs(120),
+            timeout: Duration::from_secs(300),
             scrub_env_prefixes: vec![
                 "DEEPSEEK_API_KEY".into(),
                 "OPENAI_API_KEY".into(),
@@ -512,5 +516,99 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_jobs_support_incremental_output_kill_and_timeout_promotion() {
+        let dir = std::env::temp_dir().join(format!("dive-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let registry = JobRegistry::new();
+        let mut policy = SandboxPolicy::strict(dir.clone());
+        policy.timeout = Duration::from_millis(250);
+
+        // 1. Explicit background spawn + incremental read + kill
+        let spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo start-line; sleep 0.15; echo second-line; sleep 30".into(),
+            ],
+            cwd: PathBuf::from("."),
+            extra_env: BTreeMap::new(),
+        };
+        let summary = registry
+            .spawn(&policy, &spec, "bg-test".into())
+            .expect("spawn bg job");
+        assert_eq!(summary.status, JobStatus::Running);
+        assert_eq!(registry.list().len(), 1);
+
+        let snap1 = registry
+            .read_output(&summary.id, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(snap1.stdout_delta.contains("start-line"));
+
+        // Wait for second line
+        let mut got_second = snap1.stdout_delta.contains("second-line");
+        if !got_second {
+            let snap2 = registry
+                .read_output(&summary.id, Duration::from_secs(2))
+                .await
+                .unwrap();
+            got_second = snap2.stdout_delta.contains("second-line");
+        }
+        assert!(got_second, "expected incremental second-line output");
+
+        let killed = registry.kill(&summary.id).await.unwrap();
+        assert_eq!(killed.status, JobStatus::Killed);
+
+        // 2. Foreground command exceeding timeout auto-promotes to background job
+        let slow_spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo boot-ok; sleep 0.45; echo finish-ok".into(),
+            ],
+            cwd: PathBuf::from("."),
+            extra_env: BTreeMap::new(),
+        };
+        let outcome = registry
+            .run_or_promote(&policy, &slow_spec, "slow-build".into())
+            .await
+            .unwrap();
+        let promoted_id = match outcome {
+            ForegroundOutcome::Promoted {
+                job_id,
+                partial_stdout,
+                ..
+            } => {
+                assert!(partial_stdout.contains("boot-ok"));
+                job_id
+            }
+            ForegroundOutcome::Completed(out) => {
+                panic!("expected promotion on 250ms timeout, got completed: {out:?}");
+            }
+        };
+
+        // Wait for the promoted background job to finish naturally and read its remaining output.
+        let mut saw_finish = false;
+        for _ in 0..10 {
+            let snap = registry
+                .read_output(&promoted_id, Duration::from_millis(500))
+                .await
+                .unwrap();
+            if snap.stdout_delta.contains("finish-ok") {
+                saw_finish = true;
+            }
+            if matches!(snap.status, JobStatus::Exited(0)) {
+                break;
+            }
+        }
+        assert!(saw_finish, "promoted job should finish and emit finish-ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

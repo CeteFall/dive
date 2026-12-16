@@ -11,13 +11,32 @@ struct PartialToolCall {
     arguments: String,
 }
 
-pub(crate) fn parse_openai_usage(val: &Value) -> Option<TokenUsage> {
-    let prompt_tokens = val["prompt_tokens"].as_u64().unwrap_or(0);
-    let completion_tokens = val["completion_tokens"].as_u64().unwrap_or(0);
-    let cache_hit_tokens = val["prompt_cache_hit_tokens"]
+pub(crate) fn extract_openai_cache_hit_tokens(val: &Value) -> Option<u64> {
+    val["prompt_cache_hit_tokens"]
         .as_u64()
         .or_else(|| val["prompt_tokens_details"]["cached_tokens"].as_u64())
+        .or_else(|| val["input_tokens_details"]["cached_tokens"].as_u64())
+        .or_else(|| val["cache_read_input_tokens"].as_u64())
+}
+
+pub(crate) fn parse_openai_usage(val: &Value) -> Option<TokenUsage> {
+    let prompt_tokens = val["prompt_tokens"]
+        .as_u64()
+        .or_else(|| val["input_tokens"].as_u64())
         .unwrap_or(0);
+    let raw_completion = val["completion_tokens"]
+        .as_u64()
+        .or_else(|| val["output_tokens"].as_u64())
+        .unwrap_or(0);
+    let reasoning_tokens = val["completion_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .or_else(|| val["output_tokens_details"]["reasoning_tokens"].as_u64())
+        .unwrap_or(0);
+    // Some OpenAI-compatible streaming gateways report `completion_tokens` excluding reasoning
+    // tokens (e.g. completion_tokens=1, reasoning_tokens=9); take max to avoid under-reporting
+    // while never double-counting gateways that already include reasoning in completion_tokens.
+    let completion_tokens = raw_completion.max(reasoning_tokens);
+    let cache_hit_tokens = extract_openai_cache_hit_tokens(val).unwrap_or(0);
     (prompt_tokens > 0 || completion_tokens > 0 || cache_hit_tokens > 0).then_some(TokenUsage {
         prompt_tokens,
         completion_tokens,
@@ -113,9 +132,7 @@ impl SseAccumulator {
         }
 
         let mut deltas = Vec::new();
-        let cache_hit = chunk["usage"]["prompt_cache_hit_tokens"]
-            .as_u64()
-            .or_else(|| chunk["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64());
+        let cache_hit = extract_openai_cache_hit_tokens(&chunk["usage"]);
         if let Some(hit) = cache_hit {
             let hit_u32 = hit as u32;
             self.prompt_cache_hit_tokens = Some(hit_u32);
@@ -227,11 +244,38 @@ impl AnthropicSseAccumulator {
                 }
             }
             Some("message_delta") => {
-                if let Some(out) = event["usage"]["output_tokens"].as_u64() {
+                let usage_val = &event["usage"];
+                if usage_val.is_object() {
+                    if let Some(hit) = usage_val["cache_read_input_tokens"].as_u64() {
+                        let hit_u32 = hit as u32;
+                        if hit_u32 > 0 || self.prompt_cache_hit_tokens.is_none() {
+                            self.prompt_cache_hit_tokens = Some(hit_u32);
+                            deltas.push(StreamDelta::CacheHitTokens(hit_u32));
+                        }
+                    }
                     let mut u = self.usage.unwrap_or_default();
-                    u.completion_tokens = u.completion_tokens.max(out);
-                    self.usage = Some(u);
-                    deltas.push(StreamDelta::Usage(u));
+                    let mut changed = false;
+                    if let Some(parsed) = parse_anthropic_usage(usage_val) {
+                        if parsed.prompt_tokens > u.prompt_tokens {
+                            u.prompt_tokens = parsed.prompt_tokens;
+                            changed = true;
+                        }
+                        if parsed.cache_hit_tokens > u.cache_hit_tokens {
+                            u.cache_hit_tokens = parsed.cache_hit_tokens;
+                            changed = true;
+                        }
+                        if parsed.completion_tokens > u.completion_tokens {
+                            u.completion_tokens = parsed.completion_tokens;
+                            changed = true;
+                        }
+                    } else if let Some(out) = usage_val["output_tokens"].as_u64() {
+                        u.completion_tokens = u.completion_tokens.max(out);
+                        changed = true;
+                    }
+                    if changed {
+                        self.usage = Some(u);
+                        deltas.push(StreamDelta::Usage(u));
+                    }
                 }
             }
             Some("content_block_start") => {

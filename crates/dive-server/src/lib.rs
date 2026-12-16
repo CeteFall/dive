@@ -9,7 +9,9 @@ pub use dive_llm::DeepSeekConfig;
 use chrono::Utc;
 use config::{expand_tilde, slugify_id};
 use dive_auth::{AuthError, PolicyGate, WhaleKeypair};
-use dive_harness::{HarnessEngine, ToolRegistry, register_default_tools, register_web_tools};
+use dive_harness::{
+    HarnessEngine, ToolRegistry, register_default_tools_with_jobs, register_web_tools,
+};
 use dive_llm::{DeepSeekProvider, ModelProvider};
 use dive_net::{NetError, NetworkConfig, WhaleNetwork};
 use dive_proto::{
@@ -17,7 +19,7 @@ use dive_proto::{
     ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, ThreadId, ThreadSummary, WhaleActivity,
     WhaleId, WhaleProfile, find_provider_preset,
 };
-use dive_sandbox::LocalProcessSandbox;
+use dive_sandbox::{JobRegistry, LocalProcessSandbox};
 use dive_store::{EventStore, SqliteStore, StoreError};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -75,6 +77,7 @@ pub struct WhaleDaemon {
     pub(crate) llm_config: RwLock<DeepSeekConfig>,
     pub(crate) llm: RwLock<Arc<DeepSeekProvider>>,
     pub(crate) harness: RwLock<Arc<HarnessEngine>>,
+    pub(crate) jobs: Arc<JobRegistry>,
     pub(crate) thread_locks:
         std::sync::Mutex<std::collections::HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) worktree_root: PathBuf,
@@ -99,10 +102,13 @@ pub(crate) fn build_agent_system_prompt(project_rules: Option<&str>) -> String {
     };
     let mut prompt = format!(
         "You are Dive, a coding agent running on {os_note}.\n\
-         - Use `find_files`, `search_text`, `read_file`, and `list_dir` for exploring the repository, `edit_file` for targeted file changes (prefer `edit_file` over `write_file` on existing files), and `run_command` (prefer the `command` shell parameter) for git/build/test commands.\n\
+         - Use `find_files`, `search_text` (supports `regex` and `context_lines`), `read_file`, and `list_dir` to explore the repository; use `edit_file` for targeted changes on existing files (prefer `edit_file` over `write_file`) and `run_command` (prefer the `command` parameter) for git/build/test commands.\n\
+         - For long-running servers, QEMU/emulators, watchers, or slow builds, pass `run_in_background: true` to `run_command` and manage them with `job_output`, `job_list`, and `job_kill` (foreground commands that exceed their timeout automatically promote to a tracked background job instead of being killed).\n\
+         - For complex multi-stage tasks, use `todo_write` to track your milestones and compile/verify iteratively.\n\
          - Use `web_search` and `web_fetch` when the user asks about external projects, libraries, APIs, documentation, or current facts not present in the local repository.\n\
+         - When citing web pages or search results, format them as concise Markdown links using descriptive page titles (`[Page Title](https://...)`) instead of raw URLs; when referencing local files, use `[filename.ext](file:///abs/path#L10-L20)`.\n\
          - Before calling tools, output a brief 1-sentence progress note (in the user's language) stating what you are about to check or do.\n\
-         - Batch independent read-only tool calls together when helpful (they execute in parallel), and deliver a clear, structured final answer."
+         - Batch independent read-only calls—and independent `write_file`/`edit_file` calls targeting different files—together in the same step (they execute in parallel), then deliver a clear, structured final answer."
     );
     if let Some(rules) = project_rules {
         prompt.push_str("\n\n## Project Instructions\n");
@@ -116,12 +122,13 @@ impl WhaleDaemon {
         deepseek: &DeepSeekConfig,
         reasoning_effort: ReasoningEffort,
         store: Arc<dyn EventStore>,
+        jobs: Arc<JobRegistry>,
     ) -> (Arc<DeepSeekProvider>, Arc<HarnessEngine>) {
         let llm = Arc::new(DeepSeekProvider::new(deepseek.clone()));
         let provider: Arc<dyn ModelProvider> = llm.clone();
         let sandbox = Arc::new(LocalProcessSandbox);
         let mut registry = ToolRegistry::new();
-        register_default_tools(&mut registry);
+        register_default_tools_with_jobs(&mut registry, jobs);
         register_web_tools(&mut registry, provider.clone());
 
         let harness = Arc::new(
@@ -133,8 +140,7 @@ impl WhaleDaemon {
                 build_agent_system_prompt(None),
                 deepseek.default_model.clone(),
             )
-            .with_reasoning_effort(reasoning_effort)
-            .with_max_steps(Some(100)),
+            .with_reasoning_effort(reasoning_effort),
         );
         (llm, harness)
     }
@@ -182,10 +188,12 @@ impl WhaleDaemon {
             models: vec![effective_deepseek.default_model.clone()],
         };
 
+        let jobs = Arc::new(JobRegistry::new());
         let (llm, harness) = Self::build_llm_and_harness(
             &effective_deepseek,
             runtime_state.reasoning_effort,
             store.clone(),
+            jobs.clone(),
         );
 
         let ocean_id = OceanId::new();
@@ -216,6 +224,7 @@ impl WhaleDaemon {
             llm_config: RwLock::new(effective_deepseek),
             llm: RwLock::new(llm),
             harness: RwLock::new(harness),
+            jobs,
             thread_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             worktree_root: config.worktree_root,
         }
@@ -244,8 +253,12 @@ impl WhaleDaemon {
 
     fn apply_runtime_state(&self, state: &PersistedRuntimeConfig) -> RuntimeSettingsSnapshot {
         let cfg = state.active_deepseek_config();
-        let (llm, harness) =
-            Self::build_llm_and_harness(&cfg, state.reasoning_effort, self.store.clone());
+        let (llm, harness) = Self::build_llm_and_harness(
+            &cfg,
+            state.reasoning_effort,
+            self.store.clone(),
+            self.jobs.clone(),
+        );
         *write_lock(&self.llm_config) = cfg;
         *write_lock(&self.llm) = llm;
         *write_lock(&self.harness) = harness;
@@ -859,7 +872,7 @@ mod tests {
             .unwrap();
 
         let mut registry = ToolRegistry::new();
-        register_default_tools(&mut registry);
+        register_default_tools_with_jobs(&mut registry, daemon.jobs.clone());
         let mock_harness = Arc::new(HarnessEngine::new(
             Arc::new(OneToolProvider(AtomicUsize::new(0))),
             Arc::new(LocalProcessSandbox),

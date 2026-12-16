@@ -2,12 +2,12 @@ use crate::text_input::{INLINE_BADGE_SPACER, paint_inline_monogram_badge};
 use dive_proto::ThreadId;
 use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, FocusHandle, GlobalElementId,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle, SharedString, StyledText, TextLayout,
-    TransformationMatrix, Window, fill, point, px, rgb, size,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle, SharedString, StyledText,
+    TextLayout, TransformationMatrix, Window, fill, point, px, rgb, size,
 };
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -31,6 +31,8 @@ struct TextSelectionInner {
     dragging: bool,
     next_order: usize,
     chunks: BTreeMap<usize, String>,
+    pending_link: Option<(Point<Pixels>, String)>,
+    frame_link_hitboxes: Vec<(Hitbox, String)>,
 }
 
 /// Shared selection controller for all [`SelectableText`] blocks inside a conversation.
@@ -51,6 +53,36 @@ impl TextSelection {
         let mut st = self.inner.borrow_mut();
         st.next_order = 0;
         st.chunks.clear();
+        st.frame_link_hitboxes.clear();
+    }
+
+    pub fn register_link_hitboxes(&self, hitboxes: &[(Hitbox, String)]) {
+        if hitboxes.is_empty() {
+            return;
+        }
+        let mut st = self.inner.borrow_mut();
+        st.frame_link_hitboxes.extend(hitboxes.iter().cloned());
+    }
+
+    /// Returns the link target currently under the mouse pointer, if any.
+    pub fn hovered_link(&self, window: &Window) -> Option<String> {
+        let st = self.inner.borrow();
+        st.frame_link_hitboxes
+            .iter()
+            .find(|(hb, _)| hb.is_hovered(window))
+            .map(|(_, target)| target.clone())
+    }
+
+    fn set_pending_link(&self, pos: Point<Pixels>, target: String) {
+        self.inner.borrow_mut().pending_link = Some((pos, target));
+    }
+
+    fn clear_pending_link(&self) {
+        self.inner.borrow_mut().pending_link = None;
+    }
+
+    fn take_pending_link(&self) -> Option<(Point<Pixels>, String)> {
+        self.inner.borrow_mut().pending_link.take()
     }
 
     pub fn next_order(&self) -> usize {
@@ -75,6 +107,7 @@ impl TextSelection {
         st.mode = SelectionMode::None;
         st.dragging = false;
         st.chunks.clear();
+        st.pending_link = None;
         had
     }
 
@@ -259,6 +292,50 @@ impl FileIconKind {
     }
 }
 
+/// Inline vector icon painted at the start of a file or web link span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkIcon {
+    File(FileIconKind),
+    Web,
+    GitHub,
+}
+
+impl LinkIcon {
+    fn color(self, is_dark: bool) -> u32 {
+        match self {
+            Self::File(kind) => kind.color(is_dark),
+            Self::Web => {
+                if is_dark {
+                    0x62a9bd
+                } else {
+                    0x2a6f82
+                }
+            }
+            Self::GitHub => {
+                if is_dark {
+                    0x9aa4b2
+                } else {
+                    0x4b5563
+                }
+            }
+        }
+    }
+
+    fn svg_bytes(self) -> (&'static str, &'static [u8]) {
+        match self {
+            Self::File(kind) => kind.svg_bytes(),
+            Self::Web => (
+                "link-icon/globe.svg",
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M12 2.5a14 14 0 0 0 0 19 14 14 0 0 0 0-19"/><path d="M2.5 12h19"/></svg>"##,
+            ),
+            Self::GitHub => (
+                "link-icon/github.svg",
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></svg>"##,
+            ),
+        }
+    }
+}
+
 /// Compact rounded monogram badge painted inline at the start of a session mention.
 #[derive(Clone, Debug)]
 pub struct InlineBadge {
@@ -272,11 +349,12 @@ pub struct InlineBadge {
 pub struct LinkSpan {
     pub byte_range: Range<usize>,
     pub target: String,
-    pub file_icon: Option<FileIconKind>,
+    pub icon: Option<LinkIcon>,
     pub badge: Option<InlineBadge>,
 }
 
 type SessionClickCallback = Rc<dyn Fn(ThreadId, &mut App)>;
+pub type LinkClickCallback = Rc<dyn Fn(&str, Modifiers, &mut Window, &mut App)>;
 
 /// Shared rendering context passed into markdown/message builders so every text run
 /// gets I-beam hover cursor, drag/click selection, clickable links, and Cmd+C copy automatically.
@@ -288,6 +366,8 @@ pub struct TextSelectContext {
     pub selection_bg: Hsla,
     pub is_dark: bool,
     pub on_session_click: Option<SessionClickCallback>,
+    pub on_link_click: Option<LinkClickCallback>,
+    pub url_titles: Rc<HashMap<String, String>>,
 }
 
 impl TextSelectContext {
@@ -309,6 +389,7 @@ impl TextSelectContext {
             is_dark: self.is_dark,
             links: Vec::new(),
             on_session_click: self.on_session_click.clone(),
+            on_link_click: self.on_link_click.clone(),
         }
     }
 
@@ -346,6 +427,7 @@ pub struct SelectableText {
     is_dark: bool,
     links: Vec<LinkSpan>,
     on_session_click: Option<SessionClickCallback>,
+    on_link_click: Option<LinkClickCallback>,
 }
 
 pub struct SelectablePrepaint {
@@ -391,19 +473,58 @@ impl Element for SelectableText {
         let layout = self.styled.layout();
         let line_h = layout.line_height();
         let mut link_hitboxes = Vec::with_capacity(self.links.len());
+        let plain = self.plain_text.as_ref();
         for link in &self.links {
-            if let Some(p0) = layout.position_for_index(link.byte_range.start)
-                && let Some(p1) = layout.position_for_index(link.byte_range.end)
-            {
-                let lb = if (p0.y - p1.y).abs() < px(1.0) && p1.x > p0.x {
-                    Bounds::from_corners(p0, point(p1.x, p0.y + line_h))
-                } else {
-                    Bounds::from_corners(p0, point(bounds.right(), p0.y + line_h))
-                };
+            if link.target.trim().is_empty() || link.byte_range.start >= link.byte_range.end {
+                continue;
+            }
+            let start = clamp_char_boundary(plain, link.byte_range.start);
+            let end = clamp_char_boundary(plain, link.byte_range.end);
+            let Some(p0) = layout.position_for_index(start) else {
+                continue;
+            };
+            let p1 = layout.position_for_index(end).unwrap_or_else(|| {
+                point(bounds.right(), (bounds.bottom() - line_h).max(bounds.top()))
+            });
+            if (p0.y - p1.y).abs() < px(1.0) {
+                let right = p1.x.max(p0.x + px(4.0));
+                let lb = Bounds::from_corners(p0, point(right, p0.y + line_h));
                 link_hitboxes.push((
                     window.insert_hitbox(lb, HitboxBehavior::Normal),
                     link.target.clone(),
                 ));
+            } else {
+                // First wrapped line segment
+                if bounds.right() > p0.x {
+                    let lb = Bounds::from_corners(p0, point(bounds.right(), p0.y + line_h));
+                    link_hitboxes.push((
+                        window.insert_hitbox(lb, HitboxBehavior::Normal),
+                        link.target.clone(),
+                    ));
+                }
+                // Middle full-width lines (if link spans 3+ wrapped lines)
+                let mid_top = p0.y + line_h;
+                if p1.y > mid_top + px(0.5) {
+                    let lb = Bounds::from_corners(
+                        point(bounds.left(), mid_top),
+                        point(bounds.right(), p1.y),
+                    );
+                    link_hitboxes.push((
+                        window.insert_hitbox(lb, HitboxBehavior::Normal),
+                        link.target.clone(),
+                    ));
+                }
+                // Final wrapped line segment
+                if p1.x > bounds.left() + px(1.0) {
+                    let lb = Bounds::from_corners(
+                        point(bounds.left(), p1.y),
+                        point(p1.x, p1.y + line_h),
+                    );
+                    link_hitboxes.push((
+                        window.insert_hitbox(lb, HitboxBehavior::Normal),
+                        link.target.clone(),
+                    ));
+                }
             }
         }
         SelectablePrepaint {
@@ -426,6 +547,8 @@ impl Element for SelectableText {
         for (lhb, _) in &prepaint.link_hitboxes {
             window.set_cursor_style(CursorStyle::PointingHand, lhb);
         }
+        self.selection
+            .register_link_hitboxes(&prepaint.link_hitboxes);
 
         let layout = self.styled.layout().clone();
         let text = self.plain_text.as_ref();
@@ -444,7 +567,7 @@ impl Element for SelectableText {
         }
         let _ = layout.paint_foreground(window, cx);
 
-        // Paint crisp Material-style file-type SVGs or inline session monogram badges.
+        // Paint crisp Material-style file-type SVGs, web/GitHub link icons, or session badges.
         let line_h = layout.line_height();
         let icon_sz = px(13.0);
         for link in &self.links {
@@ -462,7 +585,7 @@ impl Element for SelectableText {
                     window,
                     cx,
                 );
-            } else if let Some(kind) = link.file_icon {
+            } else if let Some(kind) = link.icon {
                 let (svg_path, svg_data) = kind.svg_bytes();
                 let icon_y = pos.y + (line_h - icon_sz) / 2.0;
                 let icon_bounds = Bounds {
@@ -481,6 +604,7 @@ impl Element for SelectableText {
         }
 
         let hitbox = prepaint.hitbox.clone();
+        let down_links = prepaint.link_hitboxes.clone();
         let selection = self.selection.clone();
         let scroll_handle = self.scroll_handle.clone();
         let focus_handle = self.focus_handle.clone();
@@ -498,14 +622,23 @@ impl Element for SelectableText {
             window.focus(&focus_handle, cx);
             match ev.click_count {
                 2 => {
+                    selection.clear_pending_link();
                     let ix = closest_char_index(&layout, ev.position, plain_text.as_ref());
                     let range = word_range_at(plain_text.as_ref(), ix);
                     selection.select_block_range(block_id.clone(), range);
                 }
                 3.. => {
+                    selection.clear_pending_link();
                     selection.select_block_range(block_id.clone(), 0..plain_text.len());
                 }
                 _ => {
+                    if let Some((_, target)) =
+                        down_links.iter().find(|(lhb, _)| lhb.is_hovered(window))
+                    {
+                        selection.set_pending_link(ev.position, target.clone());
+                    } else {
+                        selection.clear_pending_link();
+                    }
                     selection.start_drag(ev.position, scroll_handle.offset());
                 }
             }
@@ -514,52 +647,51 @@ impl Element for SelectableText {
         });
 
         if !prepaint.link_hitboxes.is_empty() {
-            let link_hitboxes = prepaint.link_hitboxes.clone();
             let sel_click = self.selection.clone();
             let on_session = self.on_session_click.clone();
+            let on_link = self.on_link_click.clone();
+            let up_view = window.current_view();
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
                     return;
                 }
-                // Only open link on a clean click (not after dragging a text selection).
-                let is_click = match sel_click.inner.borrow().mode {
-                    SelectionMode::Drag {
-                        anchor_content,
-                        head_content,
-                    } => {
-                        (anchor_content.x - head_content.x).abs() < px(3.0)
-                            && (anchor_content.y - head_content.y).abs() < px(3.0)
-                    }
-                    _ => false,
+                let Some((down_pos, target)) = sel_click.take_pending_link() else {
+                    return;
                 };
-                if !is_click {
+                // Only activate link on a clean click (not after dragging a text selection).
+                let moved = (ev.position.x - down_pos.x).abs() >= px(5.0)
+                    || (ev.position.y - down_pos.y).abs() >= px(5.0);
+                if moved {
                     return;
                 }
-                for (lhb, target) in &link_hitboxes {
-                    if lhb.is_hovered(window) {
-                        if let Some(raw_id) = target.strip_prefix("session:") {
-                            if let Ok(uuid) = uuid::Uuid::parse_str(raw_id)
-                                && let Some(cb) = &on_session
-                            {
-                                cb(ThreadId(uuid), cx);
-                            }
-                        } else {
-                            open_link_target(target);
-                        }
-                        break;
+                sel_click.clear();
+                if let Some(raw_id) = target.strip_prefix("session:") {
+                    if let Ok(uuid) = uuid::Uuid::parse_str(raw_id)
+                        && let Some(cb) = &on_session
+                    {
+                        cb(ThreadId(uuid), cx);
                     }
+                } else if let Some(cb) = &on_link {
+                    cb(&target, ev.modifiers, window, cx);
+                } else {
+                    open_link_target_external(&target);
                 }
+                cx.stop_propagation();
+                cx.notify(up_view);
             });
         }
     }
 }
 
-fn open_link_target(raw: &str) {
+pub fn open_link_target_external(raw: &str) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return;
     }
-    let open_arg = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let open_arg = if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("mailto:")
+    {
         trimmed.to_string()
     } else {
         let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
@@ -571,6 +703,10 @@ fn open_link_target(raw: &str) {
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open")
         .arg(&open_arg)
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", &open_arg])
         .spawn();
 }
 

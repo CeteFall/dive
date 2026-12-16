@@ -6,7 +6,7 @@ use dive_proto::{
     TokenUsage, ToolCall, ToolResult, TurnStreamChunk, WhaleId, find_provider_preset,
 };
 use gpui::{Image, ImageFormat};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -55,6 +55,7 @@ pub enum SidebarViewMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidePanelTab {
+    Browser,
     Changes,
     Activity,
 }
@@ -239,6 +240,12 @@ pub struct LiveToolEntry {
     pub result: Option<ToolResult>,
 }
 
+/// Chronological entry inside a live working stack (interleaved thinking bursts & tool calls).
+pub enum LiveWorkEntry {
+    Thinking { id: usize, text: String },
+    Tool { id: usize, tool_idx: usize },
+}
+
 pub struct ActiveStreamState {
     pub thread_id: ThreadId,
     pub started_at: Instant,
@@ -248,6 +255,10 @@ pub struct ActiveStreamState {
     pub content_shown_chars: usize,
     pub step_briefs: Vec<String>,
     pub live_tools: Vec<LiveToolEntry>,
+    pub live_entries: Vec<LiveWorkEntry>,
+    pub next_live_entry_id: usize,
+    pub live_work_expanded: bool,
+    pub expanded_live_entries: HashSet<usize>,
     pub reasoning_expanded: bool,
     pub steps: usize,
     pub live_usage: TokenUsage,
@@ -257,6 +268,22 @@ pub struct ActiveStreamState {
 }
 
 impl ActiveStreamState {
+    fn append_live_thinking(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        if let Some(LiveWorkEntry::Thinking { text, .. }) = self.live_entries.last_mut() {
+            text.push_str(delta);
+        } else {
+            let id = self.next_live_entry_id;
+            self.next_live_entry_id += 1;
+            self.live_entries.push(LiveWorkEntry::Thinking {
+                id,
+                text: delta.to_string(),
+            });
+        }
+    }
+
     pub fn drain_and_advance(&mut self) -> (bool, Option<ThreadSummary>, bool) {
         let mut changed = false;
         let mut title_updated = None;
@@ -277,6 +304,7 @@ impl ActiveStreamState {
                 TurnStreamChunk::ReasoningDelta(d) => {
                     self.streamed_chars += d.chars().count();
                     self.reasoning_full.push_str(&d);
+                    self.append_live_thinking(&d);
                 }
                 TurnStreamChunk::ContentDelta(d) => {
                     self.streamed_chars += d.chars().count();
@@ -284,13 +312,23 @@ impl ActiveStreamState {
                 }
                 TurnStreamChunk::ToolInvoked(call) => {
                     // Intermediate assistant text emitted before tool calls is a step brief, not final answer.
-                    let pending = self.content_full.trim();
+                    let pending = self.content_full.trim().to_string();
                     if !pending.is_empty() {
-                        self.step_briefs.push(pending.to_string());
+                        self.step_briefs.push(pending.clone());
+                        if !matches!(
+                            self.live_entries.last(),
+                            Some(LiveWorkEntry::Thinking { .. })
+                        ) {
+                            self.append_live_thinking(&pending);
+                        }
                     }
                     self.content_full.clear();
                     self.content_shown_chars = 0;
+                    let tool_idx = self.live_tools.len();
                     self.live_tools.push(LiveToolEntry { call, result: None });
+                    let id = self.next_live_entry_id;
+                    self.next_live_entry_id += 1;
+                    self.live_entries.push(LiveWorkEntry::Tool { id, tool_idx });
                 }
                 TurnStreamChunk::ToolCompleted(res) => {
                     if let Some(entry) = self
@@ -424,12 +462,16 @@ pub fn format_compact_tokens(tokens: u64) -> String {
 
 pub fn model_context_window(model: &str) -> u64 {
     let m = model.to_ascii_lowercase();
-    if m.contains("gemini") {
+    if m.contains("gemini")
+        || m.contains("deepseek-flash")
+        || m.contains("deepseek-v4")
+        || m.contains("gpt-4.1")
+    {
         1_000_000
-    } else if m.contains("claude") {
-        200_000
-    } else if m.contains("gpt-4.1") || m.contains("gpt-5") {
+    } else if m.contains("gpt-5") {
         400_000
+    } else if m.contains("claude") || m.contains("o3") || m.contains("o4") {
+        200_000
     } else {
         128_000
     }
@@ -970,11 +1012,87 @@ pub fn clip_one_line(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Extract a concise single-line brief snippet from explicit brief text or reasoning fallback.
-pub fn extract_brief_snippet(text: &str, max_chars: usize) -> Option<String> {
-    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+/// Extract a clean first-line headline for a collapsible thinking entry (T3-style).
+pub fn extract_thinking_headline(text: &str, max_chars: usize) -> Option<String> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .map(|l| l.trim_start_matches(['#', '*', '-', '>', ' ']).trim())
+        .find(|l| !l.is_empty())?;
     let cleaned = clip_one_line(line, max_chars);
     (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Format a tool call's primary input cleanly for the expanded command/tool viewport
+/// (e.g. raw shell command for `run_command` instead of escaped JSON).
+pub fn format_tool_input_preview(call: &ToolCall) -> Option<String> {
+    let v: serde_json::Value =
+        serde_json::from_str(&call.arguments_json).unwrap_or(serde_json::Value::Null);
+    match call.name.as_str() {
+        "run_command" => {
+            if let Some(c) = v["command"].as_str().filter(|s| !s.trim().is_empty()) {
+                return Some(c.trim().to_string());
+            }
+            let prog = v["program"].as_str().unwrap_or("").trim();
+            if prog.is_empty() {
+                return None;
+            }
+            let args: Vec<&str> = v["args"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            if matches!(prog, "sh" | "/bin/sh" | "zsh" | "/bin/zsh" | "bash")
+                && args.len() == 2
+                && args[0] == "-c"
+            {
+                Some(args[1].trim().to_string())
+            } else if args.is_empty() {
+                Some(prog.to_string())
+            } else {
+                Some(format!("{prog} {}", args.join(" ")))
+            }
+        }
+        "read_file" => {
+            let path = v["path"].as_str()?.trim();
+            let range = match (v["start_line"].as_u64(), v["end_line"].as_u64()) {
+                (Some(s), Some(e)) => format!("{path} (lines {s}–{e})"),
+                (Some(s), None) => format!("{path} (from line {s})"),
+                _ => path.to_string(),
+            };
+            Some(range)
+        }
+        "edit_file" => {
+            let path = v["path"].as_str().unwrap_or("");
+            let old_s = v["old_string"].as_str().unwrap_or("");
+            let new_s = v["new_string"].as_str().unwrap_or("");
+            Some(format!(
+                "{path}\n--- old ---\n{}\n+++ new +++\n{}",
+                take_chars(old_s, 1200),
+                take_chars(new_s, 1200)
+            ))
+        }
+        "write_file" => {
+            let path = v["path"].as_str().unwrap_or("");
+            let content = v["content"].as_str().unwrap_or("");
+            let extra = if content.chars().count() > 2400 {
+                format!("\n... ({} bytes total)", content.len())
+            } else {
+                String::new()
+            };
+            Some(format!("{path}\n{}{extra}", take_chars(content, 2400)))
+        }
+        "search_text" => {
+            let q = v["query"].as_str().unwrap_or("");
+            let path = v["path"].as_str().unwrap_or(".");
+            Some(format!("rg {q:?} {path}"))
+        }
+        "web_search" => v["query"].as_str().map(|q| format!("search: {q}")),
+        "web_fetch" => v["url"].as_str().map(|u| format!("GET {u}")),
+        _ => {
+            let trimmed = call.arguments_json.trim();
+            (!trimmed.is_empty() && trimmed != "{}").then(|| trimmed.to_string())
+        }
+    }
 }
 
 /// Format a tool call into a short `(verb, target)` pair for expanded tool rows.
@@ -1051,7 +1169,33 @@ pub fn describe_tool_call(call: &ToolCall) -> (String, String) {
                     format!("{prog} {}", args.join(" "))
                 }
             };
-            ("Ran".into(), clip_one_line(&cmd, 72))
+            let verb = if v["run_in_background"].as_bool().unwrap_or(false) {
+                "Started"
+            } else {
+                "Ran"
+            };
+            (verb.into(), clip_one_line(&cmd, 72))
+        }
+        "job_output" => (
+            "Checked job".into(),
+            clip_one_line(v["job_id"].as_str().unwrap_or(""), 72),
+        ),
+        "job_list" => ("Listed jobs".into(), String::new()),
+        "job_kill" => (
+            "Stopped job".into(),
+            clip_one_line(v["job_id"].as_str().unwrap_or(""), 72),
+        ),
+        "todo_write" => {
+            let count = v["items"].as_array().map(Vec::len).unwrap_or(0);
+            let done = v["items"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|i| i["status"].as_str() == Some("completed"))
+                        .count()
+                })
+                .unwrap_or(0);
+            ("Updated checklist".into(), format!("{done}/{count} done"))
         }
         other => (other.to_string(), clip_one_line(&call.arguments_json, 72)),
     }
@@ -1069,7 +1213,7 @@ where
             failed += 1;
         }
         match call.name.as_str() {
-            "run_command" => commands += 1,
+            "run_command" | "job_output" | "job_list" | "job_kill" => commands += 1,
             "read_file" | "web_fetch" => reads += 1,
             "write_file" | "edit_file" => writes += 1,
             "search_text" | "web_search" => searches += 1,

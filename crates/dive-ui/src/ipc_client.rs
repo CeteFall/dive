@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum StreamCallOutcome {
@@ -102,8 +102,6 @@ impl IpcClient {
             .map_err(|e| format!("write error: {e}"))?;
         stream.flush().map_err(|e| format!("flush error: {e}"))?;
 
-        let idle_timeout = Duration::from_secs(180);
-        let mut deadline = Instant::now() + idle_timeout;
         let mut reader = BufReader::new(stream);
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -113,7 +111,6 @@ impl IpcClient {
             match reader.read_line(&mut line) {
                 Ok(0) => return Err("IPC stream closed before completion".into()),
                 Ok(_) => {
-                    deadline = Instant::now() + idle_timeout;
                     if line.trim().is_empty() {
                         continue;
                     }
@@ -127,9 +124,6 @@ impl IpcClient {
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     if cancel.load(Ordering::Relaxed) {
                         return Ok(StreamCallOutcome::Cancelled);
-                    }
-                    if Instant::now() >= deadline {
-                        return Err("IPC stream timed out waiting for response".into());
                     }
                 }
                 Err(e) => return Err(format!("stream read error: {e}")),

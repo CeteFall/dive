@@ -1,10 +1,11 @@
 use crate::appearance::ThemePalette;
 use crate::icons::{Icon, icon};
-use crate::selectable_text::{FileIconKind, LinkSpan, TextSelectContext};
+use crate::selectable_text::{FileIconKind, LinkIcon, LinkSpan, TextSelectContext};
 use gpui::{
     AnyElement, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, Hsla, MouseButton,
     SharedString, StrikethroughStyle, StyledText, UnderlineStyle, div, prelude::*, px, rgb, rgba,
 };
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Render a smooth left-to-right shimmer highlight wave across `text` (T3-style working glow).
@@ -455,14 +456,572 @@ fn format_line_spec(raw: &str) -> Option<String> {
     Some(format!("L{line}"))
 }
 
-fn render_inline_styled(
-    src: &str,
+/// Normalize a web URL for title cache lookup (trims whitespace and trailing slash).
+pub fn normalize_url_key(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+/// Extract `(url -> title)` pairs from `web_search` / `web_fetch` tool output text so bare
+/// URLs in assistant messages can automatically upgrade to clean `Title` hyperlinks.
+pub fn extract_url_titles_from_text(text: &str, out: &mut HashMap<String, String>) {
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        // Format 1 (`format_search_results_json`):
+        //   1. Page Title
+        //      URL: https://example.com/...
+        if let Some(raw_url) = trimmed
+            .strip_prefix("URL:")
+            .or_else(|| trimmed.strip_prefix("url:"))
+        {
+            let url = raw_url.trim();
+            if (url.starts_with("http://") || url.starts_with("https://")) && idx > 0 {
+                let prev = lines[idx - 1].trim();
+                let title = strip_leading_list_number(prev).trim();
+                if !title.is_empty() && title != "(untitled)" && !looks_like_raw_url(title) {
+                    out.entry(normalize_url_key(url))
+                        .or_insert_with(|| title.to_string());
+                }
+            }
+        }
+
+        // Format 2 (Markdown links `[Title](https://...)` in search/tool output):
+        let mut scan = trimmed;
+        while let Some(open_br) = scan.find('[') {
+            let candidate = &scan[open_br..];
+            if let Some((label, url, _title, consumed)) = parse_markdown_link_at(candidate) {
+                let u = url.trim();
+                let lbl = strip_inline_markers(label.trim());
+                if (u.starts_with("http://") || u.starts_with("https://"))
+                    && !lbl.is_empty()
+                    && !looks_like_raw_url(&lbl)
+                {
+                    out.entry(normalize_url_key(u)).or_insert(lbl);
+                }
+                scan = &candidate[consumed..];
+            } else {
+                scan = &candidate[1..];
+            }
+        }
+    }
+}
+
+fn strip_leading_list_number(s: &str) -> &str {
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0
+        && let Some(rest) = s[digits..]
+            .strip_prefix(". ")
+            .or_else(|| s[digits..].strip_prefix(") "))
+    {
+        return rest;
+    }
+    s.strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .unwrap_or(s)
+}
+
+fn looks_like_raw_url(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("http://") || t.starts_with("https://") || t.starts_with("www.")
+}
+
+fn is_web_url(url: &str) -> bool {
+    let t = url.trim();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+fn is_github_url(url: &str) -> bool {
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))
+        .unwrap_or("");
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host.eq_ignore_ascii_case("github.com")
+}
+
+pub fn web_link_icon(url: &str) -> LinkIcon {
+    if is_github_url(url) {
+        LinkIcon::GitHub
+    } else {
+        LinkIcon::Web
+    }
+}
+
+/// Derive a clean, human-readable display title for a bare web URL or URL-as-label link.
+pub fn smart_title_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let without_www = without_scheme
+        .strip_prefix("www.")
+        .unwrap_or(without_scheme);
+    let no_frag = without_www.split('#').next().unwrap_or(without_www);
+    let (host_and_path, query) = match no_frag.split_once('?') {
+        Some((hp, q)) => (hp, Some(q)),
+        None => (no_frag, None),
+    };
+    let clean_hp = host_and_path.trim_end_matches('/');
+
+    // Smart GitHub shorthand: `owner/repo#42`, `owner/repo@abcdef1`, `owner/repo`
+    let mut parts = clean_hp.split('/');
+    if let Some(host) = parts.next()
+        && host.eq_ignore_ascii_case("github.com")
+        && let (Some(owner), Some(repo)) = (parts.next(), parts.next())
+        && !owner.is_empty()
+        && !repo.is_empty()
+    {
+        match (parts.next(), parts.next()) {
+            (Some("pull" | "issues"), Some(num))
+                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                return format!("{owner}/{repo}#{num}");
+            }
+            (Some("commit"), Some(sha)) if sha.len() >= 7 => {
+                let short: String = sha.chars().take(7).collect();
+                return format!("{owner}/{repo}@{short}");
+            }
+            (Some("releases"), Some("tag")) => {
+                if let Some(tag) = parts.next()
+                    && !tag.is_empty()
+                {
+                    return format!("{owner}/{repo} {tag}");
+                }
+            }
+            (None, _) => {
+                return format!("{owner}/{repo}");
+            }
+            _ => {}
+        }
+    }
+
+    let mut display = clean_hp.to_string();
+    if let Some(q) = query
+        && !q.is_empty()
+        && display.chars().count() + q.chars().count() < 46
+    {
+        display.push('?');
+        display.push_str(q);
+    }
+    const MAX_LEN: usize = 54;
+    if display.chars().count() > MAX_LEN {
+        let mut clipped: String = display.chars().take(MAX_LEN - 1).collect();
+        clipped.push('…');
+        clipped
+    } else if display.is_empty() {
+        trimmed.to_string()
+    } else {
+        display
+    }
+}
+
+fn strip_inline_markers(s: &str) -> String {
+    let mut t = s.trim();
+    loop {
+        if let Some(inner) = t.strip_prefix("***").and_then(|x| x.strip_suffix("***")) {
+            t = inner.trim();
+        } else if let Some(inner) = t.strip_prefix("**").and_then(|x| x.strip_suffix("**")) {
+            t = inner.trim();
+        } else if let Some(inner) = t.strip_prefix("__").and_then(|x| x.strip_suffix("__")) {
+            t = inner.trim();
+        } else if let Some(inner) = t.strip_prefix('`').and_then(|x| x.strip_suffix('`')) {
+            t = inner.trim();
+        } else {
+            break;
+        }
+    }
+    t.to_string()
+}
+
+/// Parse a Markdown link `[label](url)` or `[label](url "title")` at the start of `s`,
+/// supporting nested brackets in `label`, `<url>` destinations, and balanced parentheses in `url`.
+fn parse_markdown_link_at(s: &str) -> Option<(&str, &str, Option<&str>, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    // Scan label with balanced `[` / `]`, skipping inline code and escapes.
+    let mut i = 1usize;
+    let mut bracket_depth = 1usize;
+    let mut in_code = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if !in_code && i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'`' => {
+                in_code = !in_code;
+                i += 1;
+            }
+            b'[' if !in_code => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' if !in_code => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    break;
+                }
+                i += 1;
+            }
+            b'\n' => return None,
+            _ => i += 1,
+        }
+    }
+    if bracket_depth != 0 || i + 1 >= bytes.len() || bytes[i + 1] != b'(' {
+        return None;
+    }
+    let label = &s[1..i];
+    let dest_start = i + 2;
+    // Scan destination + optional title with balanced `(` / `)`.
+    let mut j = dest_start;
+    let mut paren_depth = 1usize;
+    let mut in_quote: Option<u8> = None;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if let Some(q) = in_quote {
+            if b == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            j += 1;
+            continue;
+        }
+        match b {
+            b'\\' if j + 1 < bytes.len() => {
+                j += 2;
+                continue;
+            }
+            b'"' | b'\'' if j > dest_start && bytes[j - 1].is_ascii_whitespace() => {
+                in_quote = Some(b);
+                j += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                j += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            b'\n' => return None,
+            _ => j += 1,
+        }
+    }
+    if paren_depth != 0 {
+        return None;
+    }
+    let raw_dest = s[dest_start..j].trim();
+    let (url, md_title) = split_link_dest_and_title(raw_dest);
+    Some((label, url, md_title, j + 1))
+}
+
+fn split_link_dest_and_title(raw: &str) -> (&str, Option<&str>) {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix('<')
+        && let Some(close) = rest.find('>')
+    {
+        let url = rest[..close].trim();
+        let after = rest[close + 1..].trim();
+        let title = strip_matching_quotes(after);
+        return (url, title);
+    }
+    // Check for trailing `"title"` or `'title'` separated by whitespace.
+    if let Some(ws) = t.find(|c: char| c.is_ascii_whitespace()) {
+        let url = t[..ws].trim();
+        let after = t[ws..].trim();
+        if let Some(title) = strip_matching_quotes(after) {
+            return (url, Some(title));
+        }
+    }
+    (t, None)
+}
+
+fn strip_matching_quotes(s: &str) -> Option<&str> {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        let inner = t[1..t.len() - 1].trim();
+        if !inner.is_empty() {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+/// Parse an angle-bracket autolink `<https://...>` or `<http://...>` at the start of `s`.
+fn parse_autolink_at(s: &str) -> Option<(&str, usize)> {
+    let rest = s.strip_prefix('<')?;
+    if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+        return None;
+    }
+    let close = rest.find('>')?;
+    let url = &rest[..close];
+    if url.is_empty() || url.chars().any(char::is_whitespace) || url.contains('<') {
+        return None;
+    }
+    Some((url, 1 + close + 1))
+}
+
+/// Parse a bare `https://...` or `http://...` URL at the start of `s`, preserving balanced
+/// parentheses and stripping trailing sentence punctuation.
+fn parse_bare_url_at(s: &str) -> Option<(&str, usize)> {
+    if !(s.starts_with("https://") || s.starts_with("http://")) {
+        return None;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '<' | '>'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '。'
+                    | '，'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '）'
+                    | '】'
+                    | '》'
+                    | '、'
+                    | '」'
+                    | '”'
+                    | '’'
+            )
+        {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    // Trim trailing punctuation while preserving balanced parentheses in URLs (e.g. Wikipedia).
+    while end > 0 {
+        let slice = &s[..end];
+        let last = slice.chars().next_back().unwrap();
+        let trim = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~' => true,
+            ')' => {
+                let opens = slice.bytes().filter(|&b| b == b'(').count();
+                let closes = slice.bytes().filter(|&b| b == b')').count();
+                closes > opens
+            }
+            ']' => {
+                let opens = slice.bytes().filter(|&b| b == b'[').count();
+                let closes = slice.bytes().filter(|&b| b == b']').count();
+                closes > opens
+            }
+            _ => false,
+        };
+        if trim {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let url = &s[..end];
+    let after_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or("");
+    if after_scheme.is_empty()
+        || !after_scheme.contains('.') && !after_scheme.starts_with("localhost")
+    {
+        return None;
+    }
+    Some((url, end))
+}
+
+#[derive(Clone, Copy)]
+struct InlineStyle {
     base_color: u32,
+    bold: bool,
+    italic: bool,
+    strikethrough: bool,
+    link_color: Option<u32>,
+    link_underline: Option<Hsla>,
+}
+
+impl InlineStyle {
+    fn highlight(self, palette: ThemePalette) -> HighlightStyle {
+        let color = if let Some(lc) = self.link_color {
+            Some(rgb(lc).into())
+        } else if self.strikethrough {
+            Some(rgb(palette.text_muted).into())
+        } else if self.bold {
+            Some(rgb(palette.text).into())
+        } else {
+            Some(rgb(self.base_color).into())
+        };
+        HighlightStyle {
+            color,
+            font_weight: if self.bold && self.italic {
+                Some(FontWeight::BOLD)
+            } else if self.bold {
+                Some(FontWeight::SEMIBOLD)
+            } else {
+                None
+            },
+            font_style: if self.italic {
+                Some(FontStyle::Italic)
+            } else {
+                None
+            },
+            strikethrough: self.strikethrough.then(|| StrikethroughStyle {
+                thickness: px(1.0),
+                color: Some(rgb(palette.text_muted).into()),
+            }),
+            underline: self.link_underline.map(|col| UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(col),
+                wavy: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn has_active_style(self) -> bool {
+        self.bold || self.italic || self.strikethrough || self.link_color.is_some()
+    }
+}
+
+fn push_styled_run(
+    out: &mut String,
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    text: &str,
+    style: HighlightStyle,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let start = out.len();
+    out.push_str(text);
+    let end = out.len();
+    highlights.push((start..end, style));
+}
+
+fn push_text_with_inline_style(
+    out: &mut String,
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    text: &str,
+    style: InlineStyle,
     palette: ThemePalette,
-) -> (StyledText, SharedString, Vec<LinkSpan>) {
-    let mut out = String::with_capacity(src.len());
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut links: Vec<LinkSpan> = Vec::new();
+) {
+    if text.is_empty() {
+        return;
+    }
+    if style.has_active_style() {
+        push_styled_run(out, highlights, text, style.highlight(palette));
+    } else {
+        out.push_str(text);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_web_link(
+    label: Option<&str>,
+    md_title: Option<&str>,
+    url: &str,
+    style: InlineStyle,
+    palette: ThemePalette,
+    url_titles: &HashMap<String, String>,
+    out: &mut String,
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    links: &mut Vec<LinkSpan>,
+    depth: u8,
+) {
+    let link_fg = if palette.is_dark { 0x62a9bd } else { 0x2a6f82 };
+    let mut link_underline_col: Hsla = rgb(link_fg).into();
+    link_underline_col.a = if palette.is_dark { 0.45 } else { 0.42 };
+    let link_style = InlineStyle {
+        link_color: Some(link_fg),
+        link_underline: Some(link_underline_col),
+        ..style
+    };
+
+    let trimmed_url = url.trim();
+    let start = out.len();
+    let web_icon = is_web_url(trimmed_url).then(|| web_link_icon(trimmed_url));
+    if web_icon.is_some() {
+        // Reserve inline em+thin space slot for crisp web/GitHub icon (stripped on Cmd+C copy).
+        out.push_str("\u{2003}\u{2009}");
+    }
+
+    let raw_label = label.map(str::trim).unwrap_or("");
+    let cleaned_plain_label = strip_inline_markers(raw_label);
+    let is_url_label = raw_label.is_empty()
+        || looks_like_raw_url(&cleaned_plain_label)
+        || normalize_url_key(&cleaned_plain_label) == normalize_url_key(trimmed_url);
+
+    if is_url_label && is_web_url(trimmed_url) {
+        let resolved_title = md_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !looks_like_raw_url(s))
+            .map(str::to_string)
+            .or_else(|| url_titles.get(&normalize_url_key(trimmed_url)).cloned())
+            .unwrap_or_else(|| smart_title_from_url(trimmed_url));
+        push_styled_run(
+            out,
+            highlights,
+            &resolved_title,
+            link_style.highlight(palette),
+        );
+    } else if !raw_label.is_empty() && depth < 6 {
+        parse_inline_into(
+            raw_label,
+            link_style,
+            palette,
+            url_titles,
+            out,
+            highlights,
+            links,
+            depth + 1,
+            false,
+        );
+    } else {
+        let fallback = if !raw_label.is_empty() {
+            raw_label
+        } else {
+            trimmed_url
+        };
+        push_styled_run(out, highlights, fallback, link_style.highlight(palette));
+    }
+
+    if !trimmed_url.is_empty() && out.len() > start {
+        links.push(LinkSpan {
+            byte_range: start..out.len(),
+            target: trimmed_url.to_string(),
+            icon: web_icon,
+            badge: None,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_inline_into(
+    src: &str,
+    style: InlineStyle,
+    palette: ThemePalette,
+    url_titles: &HashMap<String, String>,
+    out: &mut String,
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    links: &mut Vec<LinkSpan>,
+    depth: u8,
+    allow_links: bool,
+) {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -478,23 +1037,7 @@ fn render_inline_styled(
     } else {
         0xe8eaefcc
     };
-    // Calm, low-fatigue link teal (avoids overly saturated accent blue).
     let link_fg = if palette.is_dark { 0x62a9bd } else { 0x2a6f82 };
-    let mut link_underline_col: Hsla = rgb(link_fg).into();
-    link_underline_col.a = if palette.is_dark { 0.45 } else { 0.42 };
-
-    let push_styled = |out: &mut String,
-                       highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
-                       text: &str,
-                       style: HighlightStyle| {
-        if text.is_empty() {
-            return;
-        }
-        let start = out.len();
-        out.push_str(text);
-        let end = out.len();
-        highlights.push((start..end, style));
-    };
 
     while i < len {
         let rest = &src[i..];
@@ -506,9 +1049,9 @@ fn render_inline_styled(
                 && let Some(close) = after_open.find(r"\)")
             {
                 let math = render_latex_inline(&after_open[..close]);
-                push_styled(
-                    &mut out,
-                    &mut highlights,
+                push_styled_run(
+                    out,
+                    highlights,
                     &format!(" {math} "),
                     HighlightStyle {
                         color: Some(rgb(math_fg).into()),
@@ -522,7 +1065,14 @@ fn render_inline_styled(
             }
             let next_ch = rest[1..].chars().next().unwrap();
             if matches!(next_ch, '*' | '_' | '`' | '[' | ']' | '$' | '\\' | '~') {
-                out.push(next_ch);
+                let mut buf = [0u8; 4];
+                push_text_with_inline_style(
+                    out,
+                    highlights,
+                    next_ch.encode_utf8(&mut buf),
+                    style,
+                    palette,
+                );
                 i += 1 + next_ch.len_utf8();
                 continue;
             }
@@ -533,13 +1083,19 @@ fn render_inline_styled(
             && let Some(end_rel) = rest[1..].find('`')
         {
             let code = &rest[1..1 + end_rel];
-            push_styled(
-                &mut out,
-                &mut highlights,
+            let fg = style.link_color.unwrap_or(palette.text_secondary);
+            push_styled_run(
+                out,
+                highlights,
                 &format!(" {code} "),
                 HighlightStyle {
-                    color: Some(rgb(palette.text_secondary).into()),
+                    color: Some(rgb(fg).into()),
                     background_color: Some(rgba(code_bg).into()),
+                    underline: style.link_underline.map(|col| UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(col),
+                        wavy: false,
+                    }),
                     ..Default::default()
                 },
             );
@@ -556,9 +1112,9 @@ fn render_inline_styled(
                 let raw_math = &after_open[..end_rel];
                 if !raw_math.trim().is_empty() && !raw_math.ends_with(' ') {
                     let math = render_latex_inline(raw_math);
-                    push_styled(
-                        &mut out,
-                        &mut highlights,
+                    push_styled_run(
+                        out,
+                        highlights,
                         &format!(" {math} "),
                         HighlightStyle {
                             color: Some(rgb(math_fg).into()),
@@ -574,40 +1130,51 @@ fn render_inline_styled(
         }
 
         // Bold + Italic: ***...***
-        if let Some(after_open) = rest.strip_prefix("***")
+        if depth < 6
+            && let Some(after_open) = rest.strip_prefix("***")
             && let Some(end_rel) = after_open.find("***")
         {
             let inner = &after_open[..end_rel];
-            push_styled(
-                &mut out,
-                &mut highlights,
-                inner,
-                HighlightStyle {
-                    color: Some(rgb(palette.text).into()),
-                    font_weight: Some(FontWeight::BOLD),
-                    font_style: Some(FontStyle::Italic),
-                    ..Default::default()
-                },
-            );
-            i += 3 + end_rel + 3;
-            continue;
+            if !inner.is_empty() {
+                parse_inline_into(
+                    inner,
+                    InlineStyle {
+                        bold: true,
+                        italic: true,
+                        ..style
+                    },
+                    palette,
+                    url_titles,
+                    out,
+                    highlights,
+                    links,
+                    depth + 1,
+                    allow_links,
+                );
+                i += 3 + end_rel + 3;
+                continue;
+            }
         }
 
         // Bold: **...** or __...__
-        if rest.starts_with("**") || rest.starts_with("__") {
+        if depth < 6 && (rest.starts_with("**") || rest.starts_with("__")) {
             let delim = &rest[..2];
             if let Some(end_rel) = rest[2..].find(delim) {
                 let inner = &rest[2..2 + end_rel];
                 if !inner.is_empty() {
-                    push_styled(
-                        &mut out,
-                        &mut highlights,
+                    parse_inline_into(
                         inner,
-                        HighlightStyle {
-                            color: Some(rgb(palette.text).into()),
-                            font_weight: Some(FontWeight::SEMIBOLD),
-                            ..Default::default()
+                        InlineStyle {
+                            bold: true,
+                            ..style
                         },
+                        palette,
+                        url_titles,
+                        out,
+                        highlights,
+                        links,
+                        depth + 1,
+                        allow_links,
                     );
                     i += 2 + end_rel + 2;
                     continue;
@@ -616,109 +1183,157 @@ fn render_inline_styled(
         }
 
         // Strikethrough: ~~...~~
-        if let Some(after_open) = rest.strip_prefix("~~")
+        if depth < 6
+            && let Some(after_open) = rest.strip_prefix("~~")
             && let Some(end_rel) = after_open.find("~~")
         {
             let inner = &after_open[..end_rel];
-            push_styled(
-                &mut out,
-                &mut highlights,
-                inner,
-                HighlightStyle {
-                    color: Some(rgb(palette.text_muted).into()),
-                    strikethrough: Some(StrikethroughStyle {
-                        thickness: px(1.0),
-                        color: Some(rgb(palette.text_muted).into()),
-                    }),
-                    ..Default::default()
-                },
-            );
-            i += 2 + end_rel + 2;
-            continue;
+            if !inner.is_empty() {
+                parse_inline_into(
+                    inner,
+                    InlineStyle {
+                        strikethrough: true,
+                        ..style
+                    },
+                    palette,
+                    url_titles,
+                    out,
+                    highlights,
+                    links,
+                    depth + 1,
+                    allow_links,
+                );
+                i += 2 + end_rel + 2;
+                continue;
+            }
         }
 
         // Italic: *...*
-        if bytes[i] == b'*'
+        if depth < 6
+            && bytes[i] == b'*'
             && !rest.starts_with("* ")
             && let Some(end_rel) = rest[1..].find('*')
         {
             let inner = &rest[1..1 + end_rel];
             if !inner.is_empty() && !inner.ends_with(' ') {
-                push_styled(
-                    &mut out,
-                    &mut highlights,
+                parse_inline_into(
                     inner,
-                    HighlightStyle {
-                        color: Some(rgb(base_color).into()),
-                        font_style: Some(FontStyle::Italic),
-                        ..Default::default()
+                    InlineStyle {
+                        italic: true,
+                        ..style
                     },
+                    palette,
+                    url_titles,
+                    out,
+                    highlights,
+                    links,
+                    depth + 1,
+                    allow_links,
                 );
                 i += 1 + end_rel + 1;
                 continue;
             }
         }
 
-        // Markdown link: [label](url)
-        if bytes[i] == b'['
-            && let Some(mid) = rest[1..].find("](")
+        // Markdown link: [label](url) or [label](url "title")
+        if allow_links
+            && bytes[i] == b'['
+            && let Some((label, url, md_title, consumed)) = parse_markdown_link_at(rest)
         {
-            let after_mid = &rest[1 + mid + 2..];
-            if let Some(end_paren) = after_mid.find(')') {
-                let label = &rest[1..1 + mid];
-                let url = &after_mid[..end_paren];
+            let clean_file_label = strip_inline_markers(label);
+            if let Some((display, icon_kind)) = parse_file_link(&clean_file_label, url) {
                 let start = out.len();
-                if let Some((display, icon_kind)) = parse_file_link(label, url) {
-                    // Reserve inline em+thin space slot for Material file icon; no harsh underline.
-                    out.push_str("\u{2003}\u{2009}");
-                    push_styled(
-                        &mut out,
-                        &mut highlights,
-                        &display,
-                        HighlightStyle {
-                            color: Some(rgb(link_fg).into()),
-                            ..Default::default()
-                        },
-                    );
-                    links.push(LinkSpan {
-                        byte_range: start..out.len(),
-                        target: url.to_string(),
-                        file_icon: Some(icon_kind),
-                        badge: None,
-                    });
-                } else {
-                    push_styled(
-                        &mut out,
-                        &mut highlights,
-                        label,
-                        HighlightStyle {
-                            color: Some(rgb(link_fg).into()),
-                            underline: Some(UnderlineStyle {
-                                thickness: px(1.0),
-                                color: Some(link_underline_col),
-                                wavy: false,
-                            }),
-                            ..Default::default()
-                        },
-                    );
-                    if !url.trim().is_empty() {
-                        links.push(LinkSpan {
-                            byte_range: start..out.len(),
-                            target: url.to_string(),
-                            file_icon: None,
-                            badge: None,
-                        });
-                    }
-                }
-                i += 1 + mid + 2 + end_paren + 1;
-                continue;
+                // Reserve inline em+thin space slot for Material file icon; no harsh underline.
+                out.push_str("\u{2003}\u{2009}");
+                let file_style = InlineStyle {
+                    link_color: Some(link_fg),
+                    link_underline: None,
+                    ..style
+                };
+                push_styled_run(out, highlights, &display, file_style.highlight(palette));
+                links.push(LinkSpan {
+                    byte_range: start..out.len(),
+                    target: url.to_string(),
+                    icon: Some(LinkIcon::File(icon_kind)),
+                    badge: None,
+                });
+            } else {
+                emit_web_link(
+                    Some(label),
+                    md_title,
+                    url,
+                    style,
+                    palette,
+                    url_titles,
+                    out,
+                    highlights,
+                    links,
+                    depth,
+                );
             }
+            i += consumed;
+            continue;
+        }
+
+        // Angle-bracket autolink: <https://...>
+        if allow_links
+            && bytes[i] == b'<'
+            && let Some((url, consumed)) = parse_autolink_at(rest)
+        {
+            emit_web_link(
+                None, None, url, style, palette, url_titles, out, highlights, links, depth,
+            );
+            i += consumed;
+            continue;
+        }
+
+        // Bare URL: https://... or http://...
+        if allow_links
+            && bytes[i] == b'h'
+            && let Some((url, consumed)) = parse_bare_url_at(rest)
+        {
+            emit_web_link(
+                None, None, url, style, palette, url_titles, out, highlights, links, depth,
+            );
+            i += consumed;
+            continue;
         }
 
         let ch = rest.chars().next().unwrap();
-        out.push(ch);
+        let mut buf = [0u8; 4];
+        push_text_with_inline_style(out, highlights, ch.encode_utf8(&mut buf), style, palette);
         i += ch.len_utf8();
     }
+}
+
+fn render_inline_styled(
+    src: &str,
+    base_color: u32,
+    palette: ThemePalette,
+    url_titles: &HashMap<String, String>,
+) -> (StyledText, SharedString, Vec<LinkSpan>) {
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut links: Vec<LinkSpan> = Vec::new();
+    let base_style = InlineStyle {
+        base_color,
+        bold: false,
+        italic: false,
+        strikethrough: false,
+        link_color: None,
+        link_underline: None,
+    };
+    parse_inline_into(
+        src,
+        base_style,
+        palette,
+        url_titles,
+        &mut out,
+        &mut highlights,
+        &mut links,
+        0,
+        true,
+    );
 
     let plain = SharedString::from(out);
     let styled = StyledText::new(plain.clone()).with_highlights(highlights);
@@ -1857,7 +2472,8 @@ pub fn render_markdown<V: 'static>(
                     3 => (14.2, FontWeight::SEMIBOLD, palette.text_secondary, 3.0),
                     _ => (13.5, FontWeight::MEDIUM, palette.text_secondary, 2.0),
                 };
-                let (styled, plain, links) = render_inline_styled(&text, col, palette);
+                let (styled, plain, links) =
+                    render_inline_styled(&text, col, palette, &select_ctx.url_titles);
                 div()
                     .w_full()
                     .min_w_0()
@@ -1874,8 +2490,12 @@ pub fn render_markdown<V: 'static>(
                     .into_any_element()
             }
             MdBlock::Paragraph(text) => {
-                let (styled, plain, links) =
-                    render_inline_styled(&text, palette.text_secondary, palette);
+                let (styled, plain, links) = render_inline_styled(
+                    &text,
+                    palette.text_secondary,
+                    palette,
+                    &select_ctx.url_titles,
+                );
                 div()
                     .w_full()
                     .min_w_0()
@@ -1989,8 +2609,12 @@ pub fn render_markdown<V: 'static>(
                     .into_any_element()
             }
             MdBlock::Blockquote { text } => {
-                let (styled, plain, links) =
-                    render_inline_styled(&text, palette.text_muted, palette);
+                let (styled, plain, links) = render_inline_styled(
+                    &text,
+                    palette.text_muted,
+                    palette,
+                    &select_ctx.url_titles,
+                );
                 div()
                     .w_full()
                     .min_w_0()
@@ -2013,8 +2637,12 @@ pub fn render_markdown<V: 'static>(
                 marker,
                 text,
             } => {
-                let (styled, plain, links) =
-                    render_inline_styled(&text, palette.text_secondary, palette);
+                let (styled, plain, links) = render_inline_styled(
+                    &text,
+                    palette.text_secondary,
+                    palette,
+                    &select_ctx.url_titles,
+                );
                 div()
                     .w_full()
                     .min_w_0()
@@ -2063,7 +2691,8 @@ pub fn render_markdown<V: 'static>(
                     .flex()
                     .flex_row();
                 for (c_idx, h) in headers.into_iter().enumerate() {
-                    let (styled, plain, links) = render_inline_styled(&h, palette.text, palette);
+                    let (styled, plain, links) =
+                        render_inline_styled(&h, palette.text, palette, &select_ctx.url_titles);
                     hdr = hdr.child(
                         div()
                             .flex_1()
@@ -2096,8 +2725,12 @@ pub fn render_markdown<V: 'static>(
                         .flex()
                         .flex_row();
                     for (c_idx, cell) in r.into_iter().enumerate() {
-                        let (styled, plain, links) =
-                            render_inline_styled(&cell, palette.text_secondary, palette);
+                        let (styled, plain, links) = render_inline_styled(
+                            &cell,
+                            palette.text_secondary,
+                            palette,
+                            &select_ctx.url_titles,
+                        );
                         r_el = r_el.child(
                             div()
                                 .flex_1()
@@ -2188,6 +2821,70 @@ mod tests {
         assert_eq!(
             parse_file_link("GitHub", "https://github.com/CeteFall/dive"),
             None
+        );
+    }
+
+    #[test]
+    fn parses_nested_and_bare_web_links_with_titles_and_icons() {
+        let palette =
+            crate::appearance::ThemePreset::Dive.palette(crate::appearance::ThemeMode::Dark);
+        let mut titles = HashMap::new();
+        extract_url_titles_from_text(
+            "1. DeepSeek API Docs\n   URL: https://api-docs.deepseek.com/\n\n- [Dive Repo](https://github.com/CeteFall/dive)",
+            &mut titles,
+        );
+        assert_eq!(
+            titles
+                .get("https://api-docs.deepseek.com")
+                .map(String::as_str),
+            Some("DeepSeek API Docs")
+        );
+        assert_eq!(
+            titles
+                .get("https://github.com/CeteFall/dive")
+                .map(String::as_str),
+            Some("Dive Repo")
+        );
+
+        // Bold-wrapped link, bare URL upgraded via title cache, GitHub PR shorthand, Wikipedia parens
+        let src = "**[Rust Book](https://doc.rust-lang.org/book/)** and https://api-docs.deepseek.com/ plus https://github.com/CeteFall/dive/pull/42. Also [Wiki](https://en.wikipedia.org/wiki/Rust_(programming_language) \"Rust Wiki\")";
+        let (_styled, plain, links) =
+            render_inline_styled(src, palette.text_secondary, palette, &titles);
+        let plain_str = plain.as_ref();
+        assert!(plain_str.contains("Rust Book"));
+        assert!(!plain_str.contains("[Rust Book]"));
+        assert!(plain_str.contains("DeepSeek API Docs"));
+        assert!(plain_str.contains("CeteFall/dive#42"));
+        assert!(plain_str.contains("Wiki"));
+        assert_eq!(links.len(), 4);
+        assert_eq!(links[0].target, "https://doc.rust-lang.org/book/");
+        assert_eq!(links[0].icon, Some(LinkIcon::Web));
+        assert_eq!(links[1].target, "https://api-docs.deepseek.com/");
+        assert_eq!(links[2].target, "https://github.com/CeteFall/dive/pull/42");
+        assert_eq!(links[2].icon, Some(LinkIcon::GitHub));
+        assert_eq!(
+            links[3].target,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+    }
+
+    #[test]
+    fn formats_smart_titles_for_github_and_general_urls() {
+        assert_eq!(
+            smart_title_from_url("https://github.com/CeteFall/dive/pull/12"),
+            "CeteFall/dive#12"
+        );
+        assert_eq!(
+            smart_title_from_url("https://github.com/CeteFall/dive/issues/7"),
+            "CeteFall/dive#7"
+        );
+        assert_eq!(
+            smart_title_from_url("https://github.com/CeteFall/dive"),
+            "CeteFall/dive"
+        );
+        assert_eq!(
+            smart_title_from_url("https://www.docs.rs/gpui/0.3.0/gpui/"),
+            "docs.rs/gpui/0.3.0/gpui"
         );
     }
 }

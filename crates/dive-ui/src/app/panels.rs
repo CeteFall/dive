@@ -1,13 +1,16 @@
 use super::helpers::*;
 use super::ui_kit::{divider, icon_btn_hover};
 use super::*;
+use crate::browser::{SideBrowser, normalize_browser_url};
 use crate::icons::{Icon, icon, icon_rotated};
 use crate::keybindings::{KeybindingAction, format_keystroke_display};
+use crate::markdown::normalize_url_key;
+use crate::selectable_text::open_link_target_external;
 use crate::terminal::TerminalView;
 use dive_proto::ThreadEvent;
 use gpui::{
-    Context, Focusable, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px, rgb,
-    rgba,
+    ClipboardItem, Context, CursorStyle, Focusable, FontWeight, Modifiers, MouseButton,
+    MouseDownEvent, SharedString, Window, div, prelude::*, px, rgb, rgba,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -108,6 +111,147 @@ impl DiveApp {
             term.read(cx).write_bytes(input.as_bytes());
         }
         cx.notify();
+    }
+
+    pub(super) fn effective_side_panel_width(&self) -> f32 {
+        let base = if let Some(custom) = self.side_panel_custom_width {
+            custom
+        } else if self.side_panel_tab == SidePanelTab::Browser {
+            520.0
+        } else {
+            340.0
+        };
+        let max_w = (self.window_width_px - self.sidebar_width_px - 380.0).max(300.0);
+        base.clamp(300.0, max_w)
+    }
+
+    pub(super) fn ensure_side_browser(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.side_browser.is_some() {
+            return true;
+        }
+        match SideBrowser::new(window, cx) {
+            Ok(browser) => {
+                let theme = self.theme();
+                browser.set_background(rgb(theme.canvas), cx);
+                browser.reserve_action::<ToggleSidePanel>();
+                browser.reserve_action::<ToggleSettings>();
+                browser.reserve_action::<ToggleSidebar>();
+                browser.reserve_action::<ToggleTerminal>();
+                browser.reserve_action::<EscapeAction>();
+                browser.reserve_action::<CloseWindow>();
+                self.side_browser = Some(browser);
+                self.browser_error = None;
+                true
+            }
+            Err(err) => {
+                self.browser_error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    pub(super) fn open_url_in_side_panel(
+        &mut self,
+        raw_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(url) = normalize_browser_url(raw_url) else {
+            return;
+        };
+        self.side_panel_open = true;
+        self.side_panel_tab = SidePanelTab::Browser;
+        self.side_panel_width_px = self.effective_side_panel_width();
+        self.browser_requested_url = Some(url.clone());
+        self.browser_last_synced_url = Some(url.clone());
+        self.browser_url_input.update(cx, |input, cx| {
+            input.set_text(url.clone(), window, cx);
+        });
+        if self.ensure_side_browser(window, cx) {
+            if let Some(browser) = &self.side_browser {
+                browser.navigate(&url);
+                self.browser_state = browser.nav_state();
+            }
+            self.ensure_anim_loop(cx);
+        } else {
+            open_link_target_external(&url);
+            self.show_toast(
+                "Opened in default browser (embedded browser unavailable).",
+                false,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn navigate_side_browser(
+        &mut self,
+        raw_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_url_in_side_panel(raw_url, window, cx);
+    }
+
+    pub(super) fn open_link_with_modifiers(
+        &mut self,
+        target: &str,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let modifier_held = modifiers.platform || modifiers.control;
+            match self.appearance.resolve_link_target(modifier_held) {
+                LinkOpenTarget::SidePanel => {
+                    self.open_url_in_side_panel(trimmed, window, cx);
+                }
+                LinkOpenTarget::DefaultBrowser => {
+                    open_link_target_external(trimmed);
+                }
+            }
+        } else {
+            open_link_target_external(trimmed);
+        }
+    }
+
+    pub(super) fn sync_side_browser_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(browser) = &self.side_browser else {
+            return;
+        };
+        let state = browser.nav_state();
+        if let Some(url) = state.url.clone() {
+            if let Some(title) = state
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.url_title_cache
+                    .insert(normalize_url_key(&url), title.to_string());
+            }
+            let url_changed = self.browser_last_synced_url.as_deref() != Some(url.as_str());
+            let input_focused = self
+                .browser_url_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            if url_changed && !input_focused {
+                self.browser_last_synced_url = Some(url.clone());
+                self.browser_url_input.update(cx, |input, cx| {
+                    input.set_text(url, window, cx);
+                });
+            }
+        }
+        self.browser_state = state;
     }
 
     pub(super) fn toggle_side_panel(&mut self, cx: &mut Context<Self>) {
@@ -574,20 +718,46 @@ impl DiveApp {
         };
 
         let body = match active_tab {
+            SidePanelTab::Browser => self.render_browser_tab(cx).into_any_element(),
             SidePanelTab::Changes => self.render_changes_tab(spin_rad, cx).into_any_element(),
             SidePanelTab::Activity => self.render_activity_tab().into_any_element(),
         };
+        let panel_w = self.effective_side_panel_width();
 
         div()
-            .w(px(340.0))
+            .relative()
+            .w(px(panel_w))
             .flex_shrink_0()
             .h_full()
             .overflow_hidden()
             .bg(rgb(theme.sidebar))
             .border_l_1()
-            .border_color(rgb(theme.border_subtle))
+            .border_color(if self.side_panel_resizing {
+                rgb(theme.accent)
+            } else {
+                rgb(theme.border_subtle)
+            })
             .flex()
             .flex_col()
+            // Invisible left-edge drag handle for smooth resizing.
+            .child(
+                div()
+                    .id("side-panel-resize-handle")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(5.0))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.side_panel_resizing = true;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            )
             .child(
                 div()
                     .h(px(44.0))
@@ -606,6 +776,7 @@ impl DiveApp {
                             .flex_row()
                             .items_center()
                             .gap_1()
+                            .child(tab_btn(SidePanelTab::Browser, "Browser", cx))
                             .child(tab_btn(SidePanelTab::Changes, "Changes", cx))
                             .child(tab_btn(SidePanelTab::Activity, "Activity", cx)),
                     )
@@ -636,6 +807,226 @@ impl DiveApp {
                     ),
             )
             .child(body)
+    }
+
+    fn render_browser_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let st = &self.browser_state;
+        let current_url = st
+            .url
+            .clone()
+            .or_else(|| self.browser_requested_url.clone())
+            .unwrap_or_default();
+        let has_url = !current_url.is_empty();
+        let can_back = st.can_go_back;
+        let can_forward = st.can_go_forward;
+        let is_loading = st.is_loading;
+        let progress = st.estimated_progress as f32;
+        let copy_url = current_url.clone();
+        let ext_url = current_url.clone();
+        let nav_icon_col = |enabled: bool| {
+            if enabled {
+                theme.text_muted
+            } else {
+                theme.text_faint
+            }
+        };
+
+        let toolbar = div()
+            .flex_shrink_0()
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .bg(rgb(theme.surface))
+            .border_b_1()
+            .border_color(rgb(theme.border_subtle))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(
+                icon_btn_hover("browser-back", 24.0, theme.row_hover)
+                    .opacity(if can_back { 1.0 } else { 0.45 })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(b) = &this.side_browser {
+                                b.go_back();
+                                this.ensure_anim_loop(cx);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(icon(Icon::ArrowLeft, 13.0, nav_icon_col(can_back))),
+            )
+            .child(
+                icon_btn_hover("browser-forward", 24.0, theme.row_hover)
+                    .opacity(if can_forward { 1.0 } else { 0.45 })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(b) = &this.side_browser {
+                                b.go_forward();
+                                this.ensure_anim_loop(cx);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(icon(Icon::ArrowRight, 13.0, nav_icon_col(can_forward))),
+            )
+            .child(
+                icon_btn_hover("browser-reload", 24.0, theme.row_hover)
+                    .opacity(if has_url { 1.0 } else { 0.45 })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(b) = &this.side_browser {
+                                if is_loading {
+                                    b.stop_loading();
+                                } else {
+                                    b.reload();
+                                }
+                                this.ensure_anim_loop(cx);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(icon(
+                        if is_loading { Icon::X } else { Icon::RefreshCw },
+                        12.0,
+                        nav_icon_col(has_url),
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.0))
+                    .px_2()
+                    .rounded_md()
+                    .bg(rgb(theme.input_bg))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon(Icon::Globe, 11.5, theme.text_faint))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.browser_url_input.clone()),
+                    ),
+            )
+            .child(
+                icon_btn_hover("browser-copy-url", 24.0, theme.row_hover)
+                    .opacity(if has_url { 1.0 } else { 0.45 })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if !copy_url.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                                this.show_toast("Copied URL.", false, cx);
+                            }
+                        }),
+                    )
+                    .child(icon(Icon::Copy, 12.0, nav_icon_col(has_url))),
+            )
+            .child(
+                icon_btn_hover("browser-open-external", 24.0, theme.row_hover)
+                    .opacity(if has_url { 1.0 } else { 0.45 })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, _| {
+                            if !ext_url.is_empty() {
+                                open_link_target_external(&ext_url);
+                            }
+                        }),
+                    )
+                    .child(icon(Icon::ExternalLink, 12.5, nav_icon_col(has_url))),
+            );
+
+        let progress_bar = is_loading.then(|| {
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(2.0))
+                .bg(rgb(theme.border_subtle))
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(progress.clamp(0.08, 1.0)))
+                        .bg(rgb(theme.accent)),
+                )
+        });
+
+        let viewport = if let Some(browser) = &self.side_browser {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(browser.native_view())
+                .into_any_element()
+        } else {
+            let hint_line = match (
+                self.appearance.link_open_target(),
+                self.appearance.cmd_click_inverts_link_target(),
+            ) {
+                (LinkOpenTarget::SidePanel, true) => {
+                    "Click any link in chat to preview it here, or ⌘+Click for your default browser."
+                }
+                (LinkOpenTarget::DefaultBrowser, true) => {
+                    "⌘+Click any link in chat to preview it here, or enter a URL above."
+                }
+                _ => "Click a link in chat or enter a URL above to browse inside Dive.",
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .p_6()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2p5()
+                .child(icon(Icon::Globe, 24.0, theme.text_faint))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_secondary))
+                        .child("Integrated Browser"),
+                )
+                .child(
+                    div()
+                        .max_w(px(280.0))
+                        .text_xs()
+                        .text_color(rgb(theme.text_muted))
+                        .child(hint_line),
+                )
+                .when_some(self.browser_error.clone(), |el, err| {
+                    el.child(
+                        div()
+                            .max_w(px(300.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.error))
+                            .child(err),
+                    )
+                })
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .when_some(progress_bar, |el, bar| el.child(bar))
+            .child(viewport)
     }
 
     fn render_changes_tab(&self, spin_rad: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1006,7 +1397,11 @@ impl DiveApp {
     }
 
     pub(super) fn workspace_card_can_dock(&self) -> bool {
-        let right_w = if self.side_panel_open { 340.0 } else { 0.0 };
+        let right_w = if self.side_panel_open {
+            self.effective_side_panel_width()
+        } else {
+            0.0
+        };
         let avail = self.window_width_px - self.sidebar_width_px - right_w;
         avail >= 1140.0
     }
@@ -1441,10 +1836,9 @@ impl DiveApp {
                         .gap_1()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                let _ = Command::new("open").arg(&pr_url).spawn();
+                            cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
                                 this.workspace_card_popover_open = false;
-                                cx.notify();
+                                this.open_link_with_modifiers(&pr_url, ev.modifiers, w, cx);
                             }),
                         )
                         .child(

@@ -1,6 +1,7 @@
 use crate::repair::repair_tool_arguments_json;
 use crate::sse::{
-    AnthropicSseAccumulator, SseAccumulator, parse_anthropic_usage, parse_openai_usage,
+    AnthropicSseAccumulator, SseAccumulator, extract_openai_cache_hit_tokens,
+    parse_anthropic_usage, parse_openai_usage,
 };
 use crate::{CompletionRequest, LlmError, ModelProvider, StreamDelta};
 use async_trait::async_trait;
@@ -74,7 +75,7 @@ impl DeepSeekProvider {
     pub fn new(config: DeepSeekConfig) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(180))
+            .read_timeout(Duration::from_secs(300))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { config, http }
@@ -131,6 +132,17 @@ impl DeepSeekProvider {
         }
     }
 
+    fn is_deepseek_target(&self, req: &CompletionRequest) -> bool {
+        self.config
+            .base_url
+            .to_ascii_lowercase()
+            .contains("deepseek")
+            || self
+                .effective_model(req)
+                .to_ascii_lowercase()
+                .contains("deepseek")
+    }
+
     fn openai_chat_completions_url(&self) -> String {
         let base = self.config.base_url.trim().trim_end_matches('/');
         if base.ends_with("/chat/completions") {
@@ -140,10 +152,14 @@ impl DeepSeekProvider {
         }
     }
 
-    fn anthropic_messages_url(&self) -> String {
+    pub(crate) fn anthropic_messages_url(&self) -> String {
         let base = self.config.base_url.trim().trim_end_matches('/');
         if base.ends_with("/messages") {
             base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{base}/messages")
+        } else if base.ends_with("/anthropic") || !has_url_path(base) {
+            format!("{base}/v1/messages")
         } else {
             format!("{base}/messages")
         }
@@ -158,7 +174,11 @@ impl DeepSeekProvider {
             .strip_suffix("/chat/completions")
             .or_else(|| base.strip_suffix("/messages"))
             .unwrap_or(base);
-        format!("{stripped}/models")
+        if stripped.ends_with("/anthropic") || !has_url_path(stripped) {
+            format!("{stripped}/v1/models")
+        } else {
+            format!("{stripped}/models")
+        }
     }
 
     fn apply_auth_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -189,11 +209,7 @@ impl DeepSeekProvider {
             }));
         }
 
-        let is_deepseek = self
-            .config
-            .base_url
-            .to_ascii_lowercase()
-            .contains("deepseek");
+        let is_deepseek = self.is_deepseek_target(req);
 
         for msg in &req.messages {
             let role = match msg.role {
@@ -289,9 +305,12 @@ impl DeepSeekProvider {
         payload
     }
 
-    /// Build an Anthropic Messages API (`/v1/messages`) JSON payload with deterministic tool
-    /// ordering, tool_use/tool_result block conversion, and optional extended thinking.
+    /// Build an Anthropic / DeepSeek Messages API (`/v1/messages`) JSON payload with deterministic
+    /// tool ordering, tool_use/tool_result block conversion, KV-cache stabilization, and
+    /// protocol-appropriate extended thinking.
     pub fn build_anthropic_payload(&self, req: &CompletionRequest, stream: bool) -> Value {
+        let is_deepseek = self.is_deepseek_target(req);
+
         let mut system_parts: Vec<String> = Vec::new();
         if !req.system_prompt.trim().is_empty() {
             system_parts.push(req.system_prompt.clone());
@@ -343,12 +362,26 @@ impl DeepSeekProvider {
                     }
                 }
                 ModelRole::Assistant => {
-                    if msg.tool_calls.is_empty() {
+                    // DeepSeek Messages endpoints preserve reasoning continuity & KV prefix cache
+                    // by receiving `[thinking?, text?, tool_use*]` blocks without a signature.
+                    // Official Anthropic Claude requires a cryptographic `signature` on thinking
+                    // blocks, so we only pass back unsigned thinking blocks for DeepSeek targets.
+                    let pass_thinking = is_deepseek
+                        .then(|| msg.reasoning_content.as_deref().filter(|s| !s.is_empty()))
+                        .flatten();
+
+                    if msg.tool_calls.is_empty() && pass_thinking.is_none() {
                         messages.push(
                             serde_json::json!({ "role": "assistant", "content": msg.content }),
                         );
                     } else {
                         let mut blocks = Vec::new();
+                        if let Some(rc) = pass_thinking {
+                            blocks.push(serde_json::json!({
+                                "type": "thinking",
+                                "thinking": rc,
+                            }));
+                        }
                         if !msg.content.is_empty() {
                             blocks.push(serde_json::json!({ "type": "text", "text": msg.content }));
                         }
@@ -402,7 +435,7 @@ impl DeepSeekProvider {
             }
         }
 
-        let tools: Vec<Value> = req
+        let mut tools: Vec<Value> = req
             .tools
             .values()
             .map(|t| {
@@ -414,22 +447,68 @@ impl DeepSeekProvider {
             })
             .collect();
 
-        let thinking_budget = if req.enable_reasoning {
-            match req.reasoning_effort {
-                ReasoningEffort::Off => None,
-                ReasoningEffort::Low => Some(2048u32),
-                ReasoningEffort::Medium => Some(4096u32),
-                ReasoningEffort::High => Some(8192u32),
-                ReasoningEffort::Max => Some(16384u32),
+        // Standard Anthropic Claude requires explicit ephemeral cache breakpoints (`cache_control`)
+        // on tools, system prompt, and recent conversation history to activate prompt caching.
+        // DeepSeek uses automatic prefix KV caching and does not require `cache_control`.
+        if !is_deepseek {
+            if let Some(last_tool) = tools.last_mut() {
+                last_tool["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+            }
+            if messages.len() >= 2
+                && let Some(last_user) = messages.iter_mut().rev().find(|m| m["role"] == "user")
+            {
+                apply_ephemeral_cache_control(&mut last_user["content"]);
+            }
+        }
+
+        let (max_tokens, thinking_val, output_config_val) = if is_deepseek {
+            // DeepSeek Messages protocol (aligned with deepseek-harness):
+            // `thinking: { type: "enabled" }` + `output_config: { effort: "low"|"high"|"max" }`,
+            // with generous 64K default output budget and no artificial `budget_tokens` choke.
+            let max_tokens = req.max_tokens.unwrap_or(65_536);
+            if req.enable_reasoning && req.reasoning_effort != ReasoningEffort::Off {
+                let effort = match req.reasoning_effort {
+                    ReasoningEffort::Off => "low",
+                    ReasoningEffort::Low => "low",
+                    ReasoningEffort::Medium | ReasoningEffort::High => "high",
+                    ReasoningEffort::Max => "max",
+                };
+                (
+                    max_tokens,
+                    Some(serde_json::json!({ "type": "enabled" })),
+                    Some(serde_json::json!({ "effort": effort })),
+                )
+            } else {
+                (
+                    max_tokens,
+                    Some(serde_json::json!({ "type": "disabled" })),
+                    None,
+                )
             }
         } else {
-            None
-        };
-
-        let max_tokens = if let Some(budget) = thinking_budget {
-            req.max_tokens.unwrap_or(budget + 8192).max(budget + 1024)
-        } else {
-            req.max_tokens.unwrap_or(8192)
+            let thinking_budget = if req.enable_reasoning {
+                match req.reasoning_effort {
+                    ReasoningEffort::Off => None,
+                    ReasoningEffort::Low => Some(2048u32),
+                    ReasoningEffort::Medium => Some(4096u32),
+                    ReasoningEffort::High => Some(8192u32),
+                    ReasoningEffort::Max => Some(16384u32),
+                }
+            } else {
+                None
+            };
+            let max_tokens = if let Some(budget) = thinking_budget {
+                req.max_tokens.unwrap_or(budget + 16_384).max(budget + 1024)
+            } else {
+                req.max_tokens.unwrap_or(16_384)
+            };
+            let thinking = thinking_budget.map(|budget| {
+                serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                })
+            });
+            (max_tokens, thinking, None)
         };
 
         let mut payload = serde_json::json!({
@@ -440,16 +519,25 @@ impl DeepSeekProvider {
         });
 
         if !system_parts.is_empty() {
-            payload["system"] = Value::String(system_parts.join("\n\n"));
+            let joined = system_parts.join("\n\n");
+            if is_deepseek {
+                payload["system"] = Value::String(joined);
+            } else {
+                payload["system"] = serde_json::json!([{
+                    "type": "text",
+                    "text": joined,
+                    "cache_control": { "type": "ephemeral" },
+                }]);
+            }
         }
         if !tools.is_empty() {
             payload["tools"] = Value::Array(tools);
         }
-        if let Some(budget) = thinking_budget {
-            payload["thinking"] = serde_json::json!({
-                "type": "enabled",
-                "budget_tokens": budget,
-            });
+        if let Some(thinking) = thinking_val {
+            payload["thinking"] = thinking;
+        }
+        if let Some(output_config) = output_config_val {
+            payload["output_config"] = output_config;
         }
         payload
     }
@@ -604,10 +692,8 @@ impl DeepSeekProvider {
             })
             .unwrap_or_default();
 
-        let prompt_cache_hit_tokens = parsed["usage"]["prompt_cache_hit_tokens"]
-            .as_u64()
-            .or_else(|| parsed["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64())
-            .map(|n| n as u32);
+        let prompt_cache_hit_tokens =
+            extract_openai_cache_hit_tokens(&parsed["usage"]).map(|n| n as u32);
         let usage = parse_openai_usage(&parsed["usage"]);
 
         Ok(InferenceResponse {
@@ -695,6 +781,29 @@ impl DeepSeekProvider {
     }
 }
 
+fn has_url_path(url: &str) -> bool {
+    let rest = url.split_once("://").map(|(_, after)| after).unwrap_or(url);
+    rest.contains('/')
+}
+
+fn apply_ephemeral_cache_control(content: &mut Value) {
+    if let Some(arr) = content.as_array_mut() {
+        if let Some(last_block) = arr.last_mut()
+            && last_block.is_object()
+        {
+            last_block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+        }
+    } else if let Some(text) = content.as_str().map(str::to_string)
+        && !text.is_empty()
+    {
+        *content = serde_json::json!([{
+            "type": "text",
+            "text": text,
+            "cache_control": { "type": "ephemeral" },
+        }]);
+    }
+}
+
 async fn drain_sse_stream<Feed, Emit>(
     resp: reqwest::Response,
     mut feed: Feed,
@@ -752,7 +861,7 @@ impl DeepSeekProvider {
         let base = self.config.base_url.trim_end_matches('/');
         let tools_url = format!("{base}/tools/search");
         let payload = serde_json::json!({
-            "query": q.chars().take(128).collect::<String>(),
+            "query": q.chars().take(512).collect::<String>(),
             "count": count.clamp(1, 20),
         });
         let mut req = self.http.post(&tools_url).json(&payload);
@@ -768,9 +877,20 @@ impl DeepSeekProvider {
         }
 
         // If upstream proxy doesn't expose `/tools/search` (404/405/501) on OpenAI-compatible
-        // DeepSeek endpoints, fall back cleanly to DeepSeek's native server-side `deepseek_web_search`.
+        // or DeepSeek endpoints (including LiteLLM gateways configured with Anthropic protocol),
+        // fall back cleanly to DeepSeek's native server-side `deepseek_web_search`.
+        let is_deepseek = self
+            .config
+            .base_url
+            .to_ascii_lowercase()
+            .contains("deepseek")
+            || self
+                .config
+                .default_model
+                .to_ascii_lowercase()
+                .contains("deepseek");
         if matches!(status, 400 | 404 | 405 | 501)
-            && self.config.protocol == ProviderProtocol::OpenAiCompatible
+            && (self.config.protocol == ProviderProtocol::OpenAiCompatible || is_deepseek)
         {
             return self.web_search_via_deepseek_server_tool(q).await;
         }
@@ -881,9 +1001,9 @@ impl DeepSeekProvider {
             .header("User-Agent", "Dive/0.1")
             .header(
                 "Accept",
-                "application/json, text/markdown, text/plain, text/html;q=0.9, */*;q=0.5",
+                "text/html, application/json, text/plain;q=0.9, */*;q=0.8",
             )
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(45))
             .send()
             .await?;
         let status = resp.status().as_u16();
@@ -938,7 +1058,7 @@ fn format_search_results_json(body: &str) -> String {
             entry.push_str(&format!("\n   URL: {url}"));
         }
         if !snippet.is_empty() {
-            let clipped: String = snippet.trim().chars().take(600).collect();
+            let clipped: String = snippet.trim().chars().take(1200).collect();
             entry.push_str(&format!("\n   {clipped}"));
         }
         lines.push(entry);

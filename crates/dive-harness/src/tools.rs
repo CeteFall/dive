@@ -1,25 +1,38 @@
 use crate::{Tool, ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use dive_llm::{ModelProvider, ToolSchema};
-use dive_sandbox::CommandSpec;
+use dive_sandbox::{CommandSpec, ForegroundOutcome, JobRegistry, SandboxPolicy};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const MAX_TOOL_OUTPUT_BYTES: usize = 24_000;
-const DEFAULT_READ_LINE_WINDOW: usize = 1000;
-const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".dive", "dist", "build"];
+const MAX_TOOL_OUTPUT_BYTES: usize = 64_000;
+const DEFAULT_READ_LINE_WINDOW: usize = 2000;
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".dive"];
+static SPILL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Register Dive's default built-in coding tools, all strictly confined to `SandboxPolicy`.
 pub fn register_default_tools(registry: &mut ToolRegistry) {
+    register_default_tools_with_jobs(registry, Arc::new(JobRegistry::new()));
+}
+
+/// Register Dive's default built-in coding tools wired to a shared `JobRegistry` so background
+/// processes can be managed across tool calls and turns.
+pub fn register_default_tools_with_jobs(registry: &mut ToolRegistry, jobs: Arc<JobRegistry>) {
     registry.register(Arc::new(ReadFileTool));
     registry.register(Arc::new(EditFileTool));
     registry.register(Arc::new(WriteFileTool));
     registry.register(Arc::new(ListDirTool));
     registry.register(Arc::new(FindFilesTool));
     registry.register(Arc::new(SearchTextTool));
-    registry.register(Arc::new(RunCommandTool));
+    registry.register(Arc::new(RunCommandTool::new(jobs.clone())));
+    registry.register(Arc::new(JobOutputTool::new(jobs.clone())));
+    registry.register(Arc::new(JobListTool::new(jobs.clone())));
+    registry.register(Arc::new(JobKillTool::new(jobs)));
+    registry.register(Arc::new(TodoWriteTool::default()));
 }
 
 /// Register provider-backed web search and URL fetch tools (`web_search`, `web_fetch`).
@@ -30,6 +43,45 @@ pub fn register_web_tools(registry: &mut ToolRegistry, provider: Arc<dyn ModelPr
 }
 
 fn truncate_output(s: &str, max_bytes: usize) -> String {
+    truncate_with_spill_note(s, max_bytes, None)
+}
+
+fn truncate_or_spill_output(
+    s: &str,
+    max_bytes: usize,
+    policy: &SandboxPolicy,
+    label: &str,
+) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let spill_rel = try_spill_output(s, policy, label);
+    truncate_with_spill_note(s, max_bytes, spill_rel.as_deref())
+}
+
+fn try_spill_output(s: &str, policy: &SandboxPolicy, label: &str) -> Option<String> {
+    if policy.read_only {
+        return None;
+    }
+    let spill_dir = policy.worktree_root.join(".dive").join("spill");
+    std::fs::create_dir_all(&spill_dir).ok()?;
+    let safe_label: String = label
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(24)
+        .collect();
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let filename = format!("{safe_label}-{ts_ms}-{seq}.log");
+    let full_path = spill_dir.join(&filename);
+    std::fs::write(&full_path, s).ok()?;
+    Some(format!(".dive/spill/{filename}"))
+}
+
+fn truncate_with_spill_note(s: &str, max_bytes: usize, spill_rel_path: Option<&str>) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
@@ -44,11 +96,14 @@ fn truncate_output(s: &str, max_bytes: usize) -> String {
         tail_start += 1;
     }
     let omitted = s.len().saturating_sub(head_end + (s.len() - tail_start));
-    format!(
-        "{}\n... [truncated {omitted} bytes] ...\n{}",
-        &s[..head_end],
-        &s[tail_start..]
-    )
+    let note = match spill_rel_path {
+        Some(rel) => format!(
+            "... [truncated {omitted} bytes; full output ({} bytes) saved to `{rel}` — use read_file or search_text to inspect] ...",
+            s.len()
+        ),
+        None => format!("... [truncated {omitted} bytes] ..."),
+    };
+    format!("{}\n{note}\n{}", &s[..head_end], &s[tail_start..])
 }
 
 fn looks_like_shell_expr(s: &str) -> bool {
@@ -375,7 +430,7 @@ impl Tool for FindFilesTool {
         let root = ctx.policy.worktree_root.clone();
         let out = tokio::task::spawn_blocking(move || {
             let mut files = Vec::new();
-            walk_workspace_files(&resolved, &mut files, 1500);
+            walk_workspace_files(&resolved, &mut files, 20_000);
             let mut lines = Vec::new();
             let mut total_matched = 0usize;
             for f in files {
@@ -400,7 +455,7 @@ impl Tool for FindFilesTool {
                     }
                 }
                 total_matched += 1;
-                if lines.len() < 200 {
+                if lines.len() < 500 {
                     let meta_str = match std::fs::metadata(&f) {
                         Ok(m) => format!("{display} ({} bytes)", m.len()),
                         Err(_) => display,
@@ -437,14 +492,16 @@ impl Tool for SearchTextTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "search_text".into(),
-            description: "Search UTF-8 workspace files for a text substring (skipping .git, target, node_modules, .dive). Returns path:line: text; returns 'No matches found.' without error when nothing matches.".into(),
+            description: "Search UTF-8 workspace files for a substring or regex (skipping .git, target, node_modules, .dive). Uses ripgrep (`rg`) when available with a built-in fallback. Returns path:line: text; returns 'No matches found.' without error when nothing matches.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Substring to search for" },
+                    "query": { "type": "string", "description": "Substring or regular expression to search for" },
                     "path": { "type": "string", "description": "Optional relative directory or file path (default '.')" },
                     "extension": { "type": "string", "description": "Optional file extension filter without dot (e.g. 'rs')" },
-                    "case_sensitive": { "type": "boolean", "description": "Match case strictly (default false)" }
+                    "case_sensitive": { "type": "boolean", "description": "Match case strictly (default false)" },
+                    "regex": { "type": "boolean", "description": "Treat `query` as a regular expression instead of a literal substring (default false)" },
+                    "context_lines": { "type": "integer", "description": "Number of surrounding context lines before and after each match (0..=10, default 0)" }
                 },
                 "required": ["query"]
             }),
@@ -466,14 +523,38 @@ impl Tool for SearchTextTool {
             .as_str()
             .map(|s| s.trim_start_matches('.').to_ascii_lowercase());
         let case_sensitive = args["case_sensitive"].as_bool().unwrap_or(false);
-        let root = ctx.policy.worktree_root.clone();
+        let use_regex = args["regex"].as_bool().unwrap_or(false);
+        let context_lines = args["context_lines"].as_u64().unwrap_or(0).min(10) as usize;
+        let policy = ctx.policy.clone();
 
+        // Try fast `rg` backend first when available on PATH.
+        if let Some(rg_result) = try_search_with_rg(
+            &policy,
+            &resolved,
+            &query,
+            ext.as_deref(),
+            case_sensitive,
+            use_regex,
+            context_lines,
+        )
+        .await
+        {
+            return rg_result;
+        }
+
+        if use_regex {
+            return Err(
+                "`regex: true` requires ripgrep (`rg`) on PATH, which was not found".to_string(),
+            );
+        }
+
+        let root = policy.worktree_root.clone();
         let out = tokio::task::spawn_blocking(move || {
             let mut files = Vec::new();
             if resolved.is_file() {
                 files.push(resolved);
             } else {
-                walk_workspace_files(&resolved, &mut files, 1500);
+                walk_workspace_files(&resolved, &mut files, 20_000);
             }
             let needle_is_ascii = query.is_ascii();
             let needle_lower = if needle_is_ascii {
@@ -482,6 +563,7 @@ impl Tool for SearchTextTool {
                 query.to_lowercase()
             };
             let needle_lower_bytes = needle_lower.as_bytes();
+            let max_output_lines = if context_lines > 0 { 450 } else { 250 };
             let mut hits = Vec::new();
             let mut total_hits = 0usize;
             for f in files {
@@ -498,7 +580,7 @@ impl Tool for SearchTextTool {
                 let Ok(bytes) = std::fs::read(&f) else {
                     continue;
                 };
-                if bytes.len() > 1_000_000 || bytes.contains(&0) {
+                if bytes.len() > 4_000_000 || bytes.contains(&0) {
                     continue;
                 }
                 let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -509,7 +591,9 @@ impl Tool for SearchTextTool {
                     .unwrap_or(&f)
                     .to_string_lossy()
                     .into_owned();
-                for (idx, line) in text.lines().enumerate() {
+                let all_lines: Vec<&str> = text.lines().collect();
+                let mut matched_indices = Vec::new();
+                for (idx, line) in all_lines.iter().enumerate() {
                     let matched = if case_sensitive {
                         line.contains(&query)
                     } else if needle_is_ascii {
@@ -519,24 +603,60 @@ impl Tool for SearchTextTool {
                     };
                     if matched {
                         total_hits += 1;
-                        if hits.len() < 100 {
-                            let clipped: String = line.trim().chars().take(180).collect();
-                            hits.push(format!("{display}:{}: {clipped}", idx + 1));
+                        matched_indices.push(idx);
+                    }
+                }
+                if matched_indices.is_empty() || hits.len() >= max_output_lines {
+                    continue;
+                }
+                if context_lines == 0 {
+                    for idx in matched_indices {
+                        if hits.len() >= max_output_lines {
+                            break;
                         }
+                        let clipped: String = all_lines[idx].trim().chars().take(400).collect();
+                        hits.push(format!("{display}:{}: {clipped}", idx + 1));
+                    }
+                } else {
+                    let mut emitted = vec![false; all_lines.len()];
+                    let mut match_mask = vec![false; all_lines.len()];
+                    for &m in &matched_indices {
+                        match_mask[m] = true;
+                        let lo = m.saturating_sub(context_lines);
+                        let hi = (m + context_lines).min(all_lines.len().saturating_sub(1));
+                        for flag in &mut emitted[lo..=hi] {
+                            *flag = true;
+                        }
+                    }
+                    let mut prev_emitted: Option<usize> = None;
+                    for (idx, &show) in emitted.iter().enumerate() {
+                        if !show {
+                            continue;
+                        }
+                        if hits.len() >= max_output_lines {
+                            break;
+                        }
+                        if let Some(prev) = prev_emitted
+                            && idx > prev + 1
+                        {
+                            hits.push("--".to_string());
+                        }
+                        let sep = if match_mask[idx] { ':' } else { '-' };
+                        let clipped: String = all_lines[idx].trim_end().chars().take(400).collect();
+                        hits.push(format!("{display}:{}{sep} {clipped}", idx + 1));
+                        prev_emitted = Some(idx);
                     }
                 }
             }
             if total_hits == 0 {
                 return "No matches found.".to_string();
             }
-            if total_hits > hits.len() {
+            if hits.len() >= max_output_lines && total_hits > max_output_lines {
                 hits.push(format!(
-                    "... [showing {} of {} matches]",
-                    hits.len(),
-                    total_hits
+                    "... [showing first {max_output_lines} lines across {total_hits} total matches]"
                 ));
             }
-            truncate_output(&hits.join("\n"), MAX_TOOL_OUTPUT_BYTES)
+            truncate_or_spill_output(&hits.join("\n"), MAX_TOOL_OUTPUT_BYTES, &policy, "search")
         })
         .await
         .map_err(|e| format!("search_text failed: {e}"))?;
@@ -544,11 +664,129 @@ impl Tool for SearchTextTool {
     }
 }
 
-pub struct RunCommandTool;
+async fn try_search_with_rg(
+    policy: &SandboxPolicy,
+    resolved: &Path,
+    query: &str,
+    ext: Option<&str>,
+    case_sensitive: bool,
+    use_regex: bool,
+    context_lines: usize,
+) -> Option<Result<String, String>> {
+    let mut cmd = tokio::process::Command::new("rg");
+    cmd.arg("--no-config")
+        .arg("--line-number")
+        .arg("--no-heading")
+        .arg("--with-filename")
+        .arg("--color=never")
+        .arg("--no-ignore")
+        .arg("--max-filesize=4M")
+        .arg("--glob=!.git")
+        .arg("--glob=!target")
+        .arg("--glob=!node_modules")
+        .arg("--glob=!.dive");
+    if !use_regex {
+        cmd.arg("--fixed-strings");
+    }
+    if !case_sensitive {
+        cmd.arg("--ignore-case");
+    }
+    if context_lines > 0 {
+        cmd.arg("-C").arg(context_lines.to_string());
+    }
+    if let Some(e) = ext {
+        cmd.arg("--glob").arg(format!("*.{e}"));
+    }
+    let target_arg = resolved
+        .strip_prefix(&policy.worktree_root)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| resolved.to_path_buf());
+    cmd.current_dir(&policy.worktree_root)
+        .arg("--")
+        .arg(query)
+        .arg(&target_arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(Err(_)) | Err(_) => return None,
+    };
+
+    let code = output.status.code().unwrap_or(-1);
+    if code == 1 {
+        return Some(Ok("No matches found.".to_string()));
+    }
+    if code != 0 {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Some(Err(if stderr.is_empty() {
+            format!("search_text failed (rg exit code {code})")
+        } else {
+            format!("search_text failed: {stderr}")
+        }));
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let root_prefix = format!("{}/", policy.worktree_root.display());
+    let max_lines = if context_lines > 0 { 450 } else { 250 };
+    let mut lines: Vec<String> = Vec::new();
+    let mut total_lines = 0usize;
+    for line in raw.lines() {
+        total_lines += 1;
+        if lines.len() < max_lines {
+            let cleaned = line.strip_prefix(&root_prefix).unwrap_or(line);
+            let clipped: String = cleaned.chars().take(420).collect();
+            lines.push(clipped);
+        }
+    }
+    if lines.is_empty() {
+        return Some(Ok("No matches found.".to_string()));
+    }
+    if total_lines > lines.len() {
+        let full_text = raw.into_owned();
+        if full_text.len() > MAX_TOOL_OUTPUT_BYTES {
+            return Some(Ok(truncate_or_spill_output(
+                &full_text,
+                MAX_TOOL_OUTPUT_BYTES,
+                policy,
+                "search",
+            )));
+        }
+        lines.push(format!(
+            "... [showing {} of {} lines]",
+            lines.len(),
+            total_lines
+        ));
+    }
+    Some(Ok(truncate_or_spill_output(
+        &lines.join("\n"),
+        MAX_TOOL_OUTPUT_BYTES,
+        policy,
+        "search",
+    )))
+}
+
+#[derive(Default)]
+pub struct RunCommandTool {
+    jobs: Option<Arc<JobRegistry>>,
+}
+
+impl RunCommandTool {
+    pub fn new(jobs: Arc<JobRegistry>) -> Self {
+        Self { jobs: Some(jobs) }
+    }
+}
 
 #[async_trait]
 impl Tool for RunCommandTool {
     fn is_read_only_call(&self, args: &Value) -> bool {
+        if args["run_in_background"].as_bool().unwrap_or(false) {
+            return false;
+        }
         if let Some(cmd) = args["command"].as_str() {
             return is_read_only_shell_command(cmd);
         }
@@ -568,9 +806,7 @@ impl Tool for RunCommandTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "run_command".into(),
-            description:
-                "Execute a shell command inside the active worktree via SandboxRunner (env scrubbed). Prefer passing `command` as a shell command string."
-                    .into(),
+            description: "Execute a shell command inside the active worktree via SandboxRunner (env scrubbed). Prefer passing `command` as a shell command string. Pass `run_in_background: true` for long-running servers, QEMU, watchers, or builds; foreground commands that exceed `timeout_secs` automatically promote to a tracked background job instead of being killed.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -578,7 +814,8 @@ impl Tool for RunCommandTool {
                     "program": { "type": "string", "description": "Optional direct executable name (legacy alternative to `command`)" },
                     "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments when using `program`" },
                     "cwd": { "type": "string", "description": "Relative cwd inside worktree (default '.')" },
-                    "timeout_secs": { "type": "integer", "description": "Optional per-command timeout in seconds (5..=600)" }
+                    "timeout_secs": { "type": "integer", "description": "Optional foreground timeout in seconds before auto-promoting to a background job" },
+                    "run_in_background": { "type": "boolean", "description": "Start the command immediately in the background and return a job_id (default false)" }
                 }
             }),
         }
@@ -591,12 +828,12 @@ impl Tool for RunCommandTool {
             .resolve_contained_path(Path::new(cwd_rel))
             .map_err(|e| e.to_string())?;
 
-        let spec = if let Some(cmd) = args["command"]
+        let (spec, label) = if let Some(cmd) = args["command"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            shell_command_spec(cmd.to_string(), cwd)
+            (shell_command_spec(cmd.to_string(), cwd), cmd.to_string())
         } else if let Some(program) = args["program"]
             .as_str()
             .map(str::trim)
@@ -610,49 +847,395 @@ impl Tool for RunCommandTool {
                         .collect()
                 })
                 .unwrap_or_default();
-            if cmd_args.is_empty() && looks_like_shell_expr(program) {
-                shell_command_spec(program.to_string(), cwd)
+            let label = if cmd_args.is_empty() {
+                program.to_string()
             } else {
-                CommandSpec {
-                    program: program.to_string(),
-                    args: cmd_args,
-                    cwd,
-                    extra_env: BTreeMap::new(),
-                }
+                format!("{program} {}", cmd_args.join(" "))
+            };
+            if cmd_args.is_empty() && looks_like_shell_expr(program) {
+                (shell_command_spec(program.to_string(), cwd), label)
+            } else {
+                (
+                    CommandSpec {
+                        program: program.to_string(),
+                        args: cmd_args,
+                        cwd,
+                        extra_env: BTreeMap::new(),
+                    },
+                    label,
+                )
             }
         } else {
             return Err("missing string argument `command` (or `program`)".to_string());
         };
 
+        let run_in_background = args["run_in_background"].as_bool().unwrap_or(false);
         let custom_policy = args["timeout_secs"].as_u64().map(|secs| {
             let mut p = ctx.policy.clone();
-            p.timeout = std::time::Duration::from_secs(secs.clamp(5, 600));
+            p.timeout = Duration::from_secs(secs.max(1));
             p
         });
         let effective_policy = custom_policy.as_ref().unwrap_or(ctx.policy);
+
+        if run_in_background {
+            let Some(ref jobs) = self.jobs else {
+                return Err("background jobs are not enabled in this tool registry".to_string());
+            };
+            let summary = jobs
+                .spawn(effective_policy, &spec, label)
+                .map_err(|e| e.to_string())?;
+            let pid_str = summary
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            return Ok(format!(
+                "Started background job {} (pid={pid_str}, cwd={})\ncommand: {}\nUse `job_output` with job_id=\"{}\" to read incremental output, `job_list` to list jobs, or `job_kill` to stop it.",
+                summary.id,
+                summary.cwd.display(),
+                summary.command,
+                summary.id
+            ));
+        }
+
+        if let Some(ref jobs) = self.jobs {
+            match jobs
+                .run_or_promote(effective_policy, &spec, label)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                ForegroundOutcome::Completed(out) => {
+                    return Ok(format_command_output(
+                        out.exit_code,
+                        &out.stdout,
+                        &out.stderr,
+                        effective_policy,
+                    ));
+                }
+                ForegroundOutcome::Promoted {
+                    job_id,
+                    elapsed,
+                    partial_stdout,
+                    partial_stderr,
+                } => {
+                    let mut msg = format!(
+                        "[command still running after {}s; automatically moved to background job `{job_id}`]\nUse `job_output` with job_id=\"{job_id}\" (optionally with `wait_secs`) to check progress, or `job_kill` to stop it.",
+                        elapsed.as_secs()
+                    );
+                    if !partial_stdout.trim().is_empty() {
+                        msg.push_str("\npartial stdout:\n");
+                        msg.push_str(&truncate_or_spill_output(
+                            &partial_stdout,
+                            MAX_TOOL_OUTPUT_BYTES / 2,
+                            effective_policy,
+                            &format!("{job_id}_stdout"),
+                        ));
+                    }
+                    if !partial_stderr.trim().is_empty() {
+                        msg.push_str("\npartial stderr:\n");
+                        msg.push_str(&truncate_or_spill_output(
+                            &partial_stderr,
+                            MAX_TOOL_OUTPUT_BYTES / 4,
+                            effective_policy,
+                            &format!("{job_id}_stderr"),
+                        ));
+                    }
+                    return Ok(msg);
+                }
+            }
+        }
 
         let out = ctx
             .sandbox
             .run(effective_policy, &spec)
             .await
             .map_err(|e| e.to_string())?;
+        Ok(format_command_output(
+            out.exit_code,
+            &out.stdout,
+            &out.stderr,
+            effective_policy,
+        ))
+    }
+}
 
-        let stdout = truncate_output(&out.stdout, MAX_TOOL_OUTPUT_BYTES);
-        let stderr = truncate_output(&out.stderr, MAX_TOOL_OUTPUT_BYTES / 2);
-        let combined = if stderr.trim().is_empty() {
-            format!("exit_code: {}\nstdout:\n{}", out.exit_code, stdout)
-        } else {
-            format!(
-                "exit_code: {}\nstdout:\n{}\nstderr:\n{}",
-                out.exit_code, stdout, stderr
-            )
-        };
-        // Exit code 1 with empty stderr is the normal "no match" status for grep/rg/diff/test.
-        if out.exit_code == 0 || (out.exit_code == 1 && out.stderr.trim().is_empty()) {
-            Ok(combined)
-        } else {
-            Err(combined)
+fn format_command_output(
+    exit_code: i32,
+    stdout_raw: &str,
+    stderr_raw: &str,
+    policy: &SandboxPolicy,
+) -> String {
+    let stdout = truncate_or_spill_output(stdout_raw, MAX_TOOL_OUTPUT_BYTES, policy, "cmd_stdout");
+    let stderr =
+        truncate_or_spill_output(stderr_raw, MAX_TOOL_OUTPUT_BYTES / 2, policy, "cmd_stderr");
+    if stderr.trim().is_empty() {
+        format!("exit_code: {exit_code}\nstdout:\n{stdout}")
+    } else {
+        format!("exit_code: {exit_code}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    }
+}
+
+pub struct JobOutputTool {
+    jobs: Arc<JobRegistry>,
+}
+
+impl JobOutputTool {
+    pub fn new(jobs: Arc<JobRegistry>) -> Self {
+        Self { jobs }
+    }
+}
+
+#[async_trait]
+impl Tool for JobOutputTool {
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "job_output".into(),
+            description: "Read incremental stdout/stderr and status from a background job started via `run_command`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "Background job ID (e.g. 'job-1')" },
+                    "wait_secs": { "type": "integer", "description": "Optional seconds to wait for new output or job exit if nothing is buffered yet (0..=120, default 0)" }
+                },
+                "required": ["job_id"]
+            }),
         }
+    }
+
+    async fn execute(&self, ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+        let job_id = args["job_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing string argument `job_id`".to_string())?;
+        let wait_secs = args["wait_secs"].as_u64().unwrap_or(0).min(120);
+        let snap = self
+            .jobs
+            .read_output(job_id, Duration::from_secs(wait_secs))
+            .await?;
+        Ok(format_job_snapshot(&snap, ctx.policy))
+    }
+}
+
+pub struct JobListTool {
+    jobs: Arc<JobRegistry>,
+}
+
+impl JobListTool {
+    pub fn new(jobs: Arc<JobRegistry>) -> Self {
+        Self { jobs }
+    }
+}
+
+#[async_trait]
+impl Tool for JobListTool {
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "job_list".into(),
+            description: "List active and recently finished background jobs.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        }
+    }
+
+    async fn execute(&self, _ctx: &ToolContext<'_>, _args: Value) -> Result<String, String> {
+        let items = self.jobs.list();
+        if items.is_empty() {
+            return Ok("No background jobs.".to_string());
+        }
+        let lines: Vec<String> = items
+            .into_iter()
+            .map(|j| {
+                let pid = j
+                    .pid
+                    .map(|p| format!("pid={p}"))
+                    .unwrap_or_else(|| "pid=?".to_string());
+                format!(
+                    "{} [{}, {}s, {pid}, stdout={}B, stderr={}B]: {}",
+                    j.id,
+                    j.status.label(),
+                    j.elapsed_secs,
+                    j.stdout_bytes,
+                    j.stderr_bytes,
+                    j.command
+                )
+            })
+            .collect();
+        Ok(lines.join("\n"))
+    }
+}
+
+pub struct JobKillTool {
+    jobs: Arc<JobRegistry>,
+}
+
+impl JobKillTool {
+    pub fn new(jobs: Arc<JobRegistry>) -> Self {
+        Self { jobs }
+    }
+}
+
+#[async_trait]
+impl Tool for JobKillTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "job_kill".into(),
+            description: "Terminate a running background job (and its entire process group) and return any remaining output.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "Background job ID to terminate (e.g. 'job-1')" }
+                },
+                "required": ["job_id"]
+            }),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+        let job_id = args["job_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing string argument `job_id`".to_string())?;
+        let snap = self.jobs.kill(job_id).await?;
+        Ok(format_job_snapshot(&snap, ctx.policy))
+    }
+}
+
+fn format_job_snapshot(snap: &dive_sandbox::JobOutputSnapshot, policy: &SandboxPolicy) -> String {
+    let mut out = format!(
+        "job_id: {}\nstatus: {}\nelapsed: {}s\ncommand: {}",
+        snap.id,
+        snap.status.label(),
+        snap.elapsed_secs,
+        snap.command
+    );
+    if !snap.stdout_delta.is_empty() {
+        out.push_str("\nstdout:\n");
+        out.push_str(&truncate_or_spill_output(
+            &snap.stdout_delta,
+            MAX_TOOL_OUTPUT_BYTES,
+            policy,
+            &format!("{}_stdout", snap.id),
+        ));
+    }
+    if !snap.stderr_delta.is_empty() {
+        out.push_str("\nstderr:\n");
+        out.push_str(&truncate_or_spill_output(
+            &snap.stderr_delta,
+            MAX_TOOL_OUTPUT_BYTES / 2,
+            policy,
+            &format!("{}_stderr", snap.id),
+        ));
+    }
+    if snap.stdout_delta.is_empty() && snap.stderr_delta.is_empty() {
+        out.push_str("\n(no new output)");
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct TodoItem {
+    id: String,
+    content: String,
+    status: String,
+}
+
+#[derive(Default)]
+pub struct TodoWriteTool {
+    items: Arc<Mutex<Vec<TodoItem>>>,
+}
+
+#[async_trait]
+impl Tool for TodoWriteTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "todo_write".into(),
+            description: "Create or update a structured checklist to track multi-step progress on complex tasks. Pass the complete ordered list of items.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "description": "Ordered list of todo items",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Optional stable item identifier" },
+                                "content": { "type": "string", "description": "Short actionable task description" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"], "description": "Current item status" }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["items"]
+            }),
+        }
+    }
+
+    async fn execute(&self, _ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+        let arr = args["items"]
+            .as_array()
+            .ok_or_else(|| "missing array argument `items`".to_string())?;
+        let mut parsed = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let content = item["content"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("items[{idx}] missing non-empty string `content`"))?
+                .to_string();
+            let status = item["status"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or("pending")
+                .to_string();
+            if !matches!(status.as_str(), "pending" | "in_progress" | "completed") {
+                return Err(format!(
+                    "items[{idx}] invalid status `{status}` (expected pending, in_progress, or completed)"
+                ));
+            }
+            let id = item["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{}", idx + 1));
+            parsed.push(TodoItem {
+                id,
+                content,
+                status,
+            });
+        }
+        {
+            let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = parsed.clone();
+        }
+        let done = parsed.iter().filter(|i| i.status == "completed").count();
+        let active = parsed.iter().filter(|i| i.status == "in_progress").count();
+        let mut lines = vec![format!(
+            "Todo list updated ({done}/{} completed, {active} in progress):",
+            parsed.len()
+        )];
+        for item in &parsed {
+            let mark = match item.status.as_str() {
+                "completed" => "[x]",
+                "in_progress" => "[~]",
+                _ => "[ ]",
+            };
+            lines.push(format!("{mark} ({}) {}", item.id, item.content));
+        }
+        Ok(lines.join("\n"))
     }
 }
 
@@ -894,11 +1477,128 @@ mod tests {
             .unwrap_err();
         assert!(write_err.contains("read-only"));
 
-        let cmd_err = RunCommandTool
+        let cmd_err = RunCommandTool::default()
             .execute(&ctx, json!({"program": "echo", "args": ["hi"]}))
             .await
             .unwrap_err();
         assert!(cmd_err.contains("read-only"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spill_to_file_search_regex_context_and_todo_write_work() {
+        let dir = std::env::temp_dir().join(format!("dive-tools-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("sample.rs"),
+            "fn alpha() {}\nfn beta_123() {\n    println!(\"hi\");\n}\nfn gamma() {}\n",
+        )
+        .unwrap();
+
+        let policy = SandboxPolicy::strict(dir.clone());
+        let sandbox = LocalProcessSandbox;
+        let ctx = ToolContext {
+            policy: &policy,
+            sandbox: &sandbox,
+        };
+
+        // 1. Spill-to-file saves full output under .dive/spill/
+        let big = "x".repeat(MAX_TOOL_OUTPUT_BYTES + 2048);
+        let truncated = truncate_or_spill_output(&big, MAX_TOOL_OUTPUT_BYTES, &policy, "bigtest");
+        assert!(truncated.contains(".dive/spill/bigtest-"));
+        let spill_dir = dir.join(".dive").join("spill");
+        let entries: Vec<_> = std::fs::read_dir(&spill_dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(entries[0].path()).unwrap().len(),
+            big.len()
+        );
+
+        // 2. search_text supports context_lines and regex (when rg is present)
+        let search_ctx = SearchTextTool
+            .execute(
+                &ctx,
+                json!({
+                    "query": "beta_123",
+                    "context_lines": 1
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(search_ctx.contains("alpha"));
+        assert!(search_ctx.contains("beta_123"));
+        assert!(search_ctx.contains("println"));
+
+        // 3. todo_write updates and formats structured checklist
+        let todo = TodoWriteTool::default();
+        let todo_out = todo
+            .execute(
+                &ctx,
+                json!({
+                    "items": [
+                        {"id": "1", "content": "Inspect codebase", "status": "completed"},
+                        {"id": "2", "content": "Implement feature", "status": "in_progress"},
+                        {"id": "3", "content": "Run tests", "status": "pending"}
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(todo_out.contains("1/3 completed, 1 in progress"));
+        assert!(todo_out.contains("[x] (1) Inspect codebase"));
+        assert!(todo_out.contains("[~] (2) Implement feature"));
+        assert!(todo_out.contains("[ ] (3) Run tests"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_background_and_job_tools_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("dive-tools-jobs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let jobs = Arc::new(JobRegistry::new());
+        let run_tool = RunCommandTool::new(jobs.clone());
+        let out_tool = JobOutputTool::new(jobs.clone());
+        let list_tool = JobListTool::new(jobs.clone());
+        let kill_tool = JobKillTool::new(jobs.clone());
+
+        let policy = SandboxPolicy::strict(dir.clone());
+        let sandbox = LocalProcessSandbox;
+        let ctx = ToolContext {
+            policy: &policy,
+            sandbox: &sandbox,
+        };
+
+        let started = run_tool
+            .execute(
+                &ctx,
+                json!({
+                    "command": "echo hello-bg; sleep 10",
+                    "run_in_background": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(started.contains("job-1"));
+
+        let listed = list_tool.execute(&ctx, json!({})).await.unwrap();
+        assert!(listed.contains("job-1"));
+        assert!(listed.contains("running"));
+
+        let out = out_tool
+            .execute(&ctx, json!({"job_id": "job-1", "wait_secs": 2}))
+            .await
+            .unwrap();
+        assert!(out.contains("hello-bg"));
+
+        let killed = kill_tool
+            .execute(&ctx, json!({"job_id": "job-1"}))
+            .await
+            .unwrap();
+        assert!(killed.contains("killed"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

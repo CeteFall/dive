@@ -19,21 +19,21 @@ Produce a concise, high-signal structured summary in Markdown with these exact s
 4. **Open Items / Next Steps**: Anything unfinished or agreed upon next.
 Be terse, factual, and preserve exact file paths, symbol names, and error messages. Do not include filler.";
 
-/// Conservative context window lookup by model name.
+/// Context window lookup by model name (matches upstream DeepSeek / Anthropic / OpenAI / Gemini specs).
 pub fn model_context_window(model: &str) -> usize {
     let m = model.to_ascii_lowercase();
-    if m.contains("gemini") {
-        400_000
-    } else if m.contains("claude") || m.contains("gpt-5") || m.contains("o3") || m.contains("o4") {
-        200_000
-    } else if m.contains("gpt-4o")
+    if m.contains("gemini")
+        || m.contains("deepseek-flash")
+        || m.contains("deepseek-v4")
         || m.contains("gpt-4.1")
-        || m.contains("o1")
-        || m.contains("deepseek")
     {
-        128_000
+        1_000_000
+    } else if m.contains("gpt-5") {
+        400_000
+    } else if m.contains("claude") || m.contains("o3") || m.contains("o4") {
+        200_000
     } else {
-        64_000
+        128_000
     }
 }
 
@@ -44,7 +44,7 @@ pub fn effective_message_budget(
     system_prompt: &str,
     tool_schemas: &BTreeMap<String, ToolSchema>,
 ) -> usize {
-    let output_reserve = (context_window / 5).min(16_384);
+    let output_reserve = (context_window / 5).min(65_536);
     let system_tokens = estimate_text_tokens(system_prompt) + 16;
     let tools_tokens = estimate_tool_schemas_tokens(tool_schemas);
     let overhead = output_reserve + system_tokens + tools_tokens;
@@ -169,6 +169,27 @@ pub fn should_persist_compaction(
     let total = estimate_messages_tokens(&raw_msgs) + next_est;
     let threshold = budget_tokens.saturating_mul(COMPACTION_TRIGGER_PCT) / 100;
     (total >= threshold).then_some(compactable_count)
+}
+
+/// Returns whether a long single-turn execution should persist a mid-turn `ThreadEvent::Compacted`
+/// checkpoint before sending the next step request, avoiding per-step truncation & KV-cache churn.
+pub fn should_persist_mid_turn_compaction(
+    history: &[ThreadEvent],
+    current_turn_id: TurnId,
+    step_budget: usize,
+) -> Option<(usize, u64)> {
+    let window = active_event_window(history);
+    let compactable_count = window
+        .iter()
+        .filter(|e| !matches!(e, ThreadEvent::Compacted { .. }))
+        .count();
+    if compactable_count < 8 {
+        return None;
+    }
+    let raw_msgs = map_events_to_raw_messages(window, current_turn_id);
+    let estimated = estimate_messages_tokens(&raw_msgs);
+    let threshold = step_budget.saturating_mul(COMPACTION_TRIGGER_PCT) / 100;
+    (estimated >= threshold).then_some((compactable_count, estimated as u64))
 }
 
 /// Builds a compact transcript of events to feed into the tool-less compaction summarizer.
@@ -547,6 +568,23 @@ fn map_events_to_raw_messages(
     );
     close_orphans(&mut out, &mut awaiting_tool_ids);
 
+    // Mid-turn compaction starts the active window at `ThreadEvent::Compacted` (System role) with
+    // no subsequent `UserMessage`. Insert a clean User continuation anchor so strict OpenAI/Anthropic
+    // endpoints always see a valid user turn following the compacted state.
+    if !out.is_empty() && !out.iter().any(|m| m.role == ModelRole::User) {
+        let insert_at = out
+            .iter()
+            .position(|m| m.role != ModelRole::System)
+            .unwrap_or(out.len());
+        out.insert(
+            insert_at,
+            InferenceMessage::text(
+                ModelRole::User,
+                "Continue working toward the user's goal based on the compacted summary above.",
+            ),
+        );
+    }
+
     // Strip raw base64 images from older turns (keep only the latest 2 user turns).
     let mut seen_user_turns = 0usize;
     for msg in out.iter_mut().rev() {
@@ -786,11 +824,19 @@ pub fn fit_messages_to_budget(
 }
 
 /// Guarantees `estimate_messages_tokens(msgs) <= budget_tokens` without ever breaking
-/// `tool_calls` / `tool_result` protocol pairing.
+/// `tool_calls` / `tool_result` protocol pairing or blinding the model on its newest tool output.
 fn enforce_hard_budget(msgs: &mut Vec<InferenceMessage>, budget_tokens: usize) {
-    // 4a. Shrink remaining tool outputs (oldest first, including recent tail).
-    for target_chars in [160usize, 64] {
-        for idx in 0..msgs.len() {
+    // Protect the newest tool step (Assistant[tool_calls] + its Tool results) from premature
+    // truncation so the model is never blinded on the tool call it just executed.
+    let newest_step_start = find_tool_step_ranges(msgs)
+        .last()
+        .map(|&(start, _)| start)
+        .unwrap_or(msgs.len());
+
+    // 4a. Shrink older tool outputs (strictly BEFORE the newest tool step) while keeping the
+    // newest tool step verbatim.
+    for target_chars in [600usize, 160, 64] {
+        for idx in 0..newest_step_start {
             if estimate_messages_tokens(msgs) <= budget_tokens {
                 return;
             }
@@ -802,11 +848,11 @@ fn enforce_hard_budget(msgs: &mut Vec<InferenceMessage>, budget_tokens: usize) {
         }
     }
 
-    // 4b. Drop oldest complete (Assistant[tool_calls] + matching Tool*) groups inside a massive turn.
+    // 4b. Drop oldest complete (Assistant[tool_calls] + matching Tool*) groups while keeping the
+    // newest tool step intact. This frees large write_file/edit_file assistant arguments without
+    // crushing the brand-new tool output the model just requested.
     let mut dropped_step = false;
     while estimate_messages_tokens(msgs) > budget_tokens {
-        // Find the first Assistant message with tool_calls followed by its Tool results, while
-        // always keeping the very last tool step intact if possible.
         let step_ranges: Vec<(usize, usize)> = find_tool_step_ranges(msgs);
         if step_ranges.len() <= 1 {
             break;
@@ -827,6 +873,25 @@ fn enforce_hard_budget(msgs: &mut Vec<InferenceMessage>, budget_tokens: usize) {
                 "[Earlier tool steps in this turn omitted to fit context window]",
             ),
         );
+    }
+
+    if estimate_messages_tokens(msgs) <= budget_tokens {
+        return;
+    }
+
+    // 4c. Last-resort: only if even the single remaining newest tool step exceeds the entire
+    // budget, shrink its tool outputs gently from 2000 chars downward.
+    for target_chars in [2000usize, 600, 160, 64] {
+        for idx in 0..msgs.len() {
+            if estimate_messages_tokens(msgs) <= budget_tokens {
+                return;
+            }
+            if msgs[idx].role == ModelRole::Tool && msgs[idx].content.chars().count() > target_chars
+            {
+                msgs[idx].content =
+                    truncate_head_tail(&msgs[idx].content, target_chars, "truncated");
+            }
+        }
     }
 
     if estimate_messages_tokens(msgs) <= budget_tokens {

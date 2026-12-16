@@ -235,12 +235,15 @@ mod tests {
             true,
         );
 
-        assert_eq!(payload["system"], "You are Dive.");
+        assert_eq!(payload["system"][0]["type"], "text");
+        assert_eq!(payload["system"][0]["text"], "You are Dive.");
+        assert_eq!(payload["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(payload["thinking"]["type"], "enabled");
         assert_eq!(payload["thinking"]["budget_tokens"], 4096);
         assert!(payload["max_tokens"].as_u64().unwrap() > 4096);
         assert_eq!(payload["tools"][0]["name"], "read_file");
         assert_eq!(payload["tools"][0]["input_schema"]["type"], "object");
+        assert_eq!(payload["tools"][0]["cache_control"]["type"], "ephemeral");
 
         let msgs = payload["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 3);
@@ -250,6 +253,7 @@ mod tests {
         assert!(msgs[2]["content"][0].get("is_error").is_none());
         assert_eq!(msgs[2]["content"][1]["tool_use_id"], "toolu_2");
         assert_eq!(msgs[2]["content"][1]["is_error"], true);
+        assert_eq!(msgs[2]["content"][1]["cache_control"]["type"], "ephemeral");
     }
 
     #[test]
@@ -547,5 +551,136 @@ mod tests {
 
         let fallback_out = provider.web_search("fallback-trigger", 5).await.unwrap();
         assert!(fallback_out.contains("Found via server-side search: 7 tools."));
+    }
+
+    #[test]
+    fn deepseek_messages_payload_passes_back_thinking_and_uses_effort_without_budget_choke() {
+        let provider = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
+            ProviderProtocol::Anthropic,
+            "http://homelab.local:4000/v1",
+            "sk-test",
+            "deepseek-flash",
+        ));
+        let mut tools = BTreeMap::new();
+        tools.insert(
+            "read_file".into(),
+            ToolSchema {
+                name: "read_file".into(),
+                description: "Read a file".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        );
+        let payload = provider.build_anthropic_payload(
+            &CompletionRequest {
+                model: "deepseek-flash".into(),
+                system_prompt: "You are Dive.".into(),
+                messages: vec![
+                    InferenceMessage::text(ModelRole::User, "Check Cargo.toml"),
+                    InferenceMessage {
+                        role: ModelRole::Assistant,
+                        content: "Reading Cargo.toml.".into(),
+                        images: vec![],
+                        reasoning_content: Some("Need to inspect workspace dependencies.".into()),
+                        tool_call_id: None,
+                        tool_calls: vec![ToolCall {
+                            id: "toolu_ds_1".into(),
+                            name: "read_file".into(),
+                            arguments_json: r#"{"path":"Cargo.toml"}"#.into(),
+                        }],
+                        is_error: false,
+                    },
+                    InferenceMessage::tool_result("toolu_ds_1", "[workspace]", false),
+                ],
+                tools,
+                enable_reasoning: true,
+                reasoning_effort: ReasoningEffort::High,
+                max_tokens: None,
+            },
+            true,
+        );
+
+        assert_eq!(payload["system"], "You are Dive.");
+        assert_eq!(
+            payload["thinking"],
+            serde_json::json!({ "type": "enabled" })
+        );
+        assert!(payload["thinking"].get("budget_tokens").is_none());
+        assert_eq!(
+            payload["output_config"],
+            serde_json::json!({ "effort": "high" })
+        );
+        assert_eq!(payload["max_tokens"], 65_536);
+        assert!(payload["tools"][0].get("cache_control").is_none());
+
+        let assistant_blocks = payload["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks.len(), 3);
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert_eq!(
+            assistant_blocks[0]["thinking"],
+            "Need to inspect workspace dependencies."
+        );
+        assert_eq!(assistant_blocks[1]["type"], "text");
+        assert_eq!(assistant_blocks[2]["type"], "tool_use");
+    }
+
+    #[test]
+    fn anthropic_messages_url_supports_v1_anthropic_and_bare_host_bases() {
+        let cases = [
+            (
+                "https://api.anthropic.com/v1",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "https://api.anthropic.com",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "https://api.deepseek.com/anthropic",
+                "https://api.deepseek.com/anthropic/v1/messages",
+            ),
+            ("http://homelab:4000/v1", "http://homelab:4000/v1/messages"),
+            ("http://homelab:4000", "http://homelab:4000/v1/messages"),
+            (
+                "https://proxy.example.com/v1/messages",
+                "https://proxy.example.com/v1/messages",
+            ),
+        ];
+        for (base, expected) in cases {
+            let p = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
+                ProviderProtocol::Anthropic,
+                base,
+                "k",
+                "deepseek-flash",
+            ));
+            assert_eq!(p.anthropic_messages_url(), expected, "base={base}");
+        }
+    }
+
+    #[test]
+    fn anthropic_sse_captures_cache_and_usage_from_message_delta_and_openai_reasoning_tokens() {
+        let mut acc = AnthropicSseAccumulator::new("deepseek-flash");
+        let lines = [
+            r#"data: {"type":"message_start","message":{"model":"deepseek-flash","usage":{"input_tokens":200,"output_tokens":0}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"OK"}}"#,
+            r#"data: {"type":"message_delta","usage":{"input_tokens":200,"cache_read_input_tokens":1792,"output_tokens":14}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ];
+        for l in lines {
+            acc.feed_sse_line(l).unwrap();
+        }
+        let resp = acc.finish();
+        assert_eq!(resp.prompt_cache_hit_tokens, Some(1792));
+        let usage = resp.usage.unwrap();
+        assert_eq!(usage.cache_hit_tokens, 1792);
+        assert_eq!(usage.prompt_tokens, 1992);
+        assert_eq!(usage.completion_tokens, 14);
+
+        let mut oa = SseAccumulator::new("deepseek-flash");
+        oa.feed_sse_line(
+            r#"data: {"choices":[{"delta":{"content":"OK"}}],"usage":{"prompt_tokens":2017,"completion_tokens":1,"completion_tokens_details":{"reasoning_tokens":9}}}"#,
+        )
+        .unwrap();
+        let oa_resp = oa.finish();
+        assert_eq!(oa_resp.usage.unwrap().completion_tokens, 9);
     }
 }

@@ -1,7 +1,7 @@
 use super::helpers::*;
 use super::ui_kit::{icon_btn_hover, pill_switch, settings_card};
 use super::*;
-use crate::appearance::{FontTarget, ThemeMode, ThemePreset, filter_system_fonts};
+use crate::appearance::{FontTarget, LinkOpenTarget, ThemeMode, ThemePreset, filter_system_fonts};
 use crate::icons::{Icon, icon, icon_rotated};
 use crate::keybindings::{KeybindingAction, format_keystroke_display};
 use dive_proto::{
@@ -462,6 +462,87 @@ impl DiveApp {
                         ),
                     )),
             ))
+            .child({
+                let link_target = self.appearance.link_open_target();
+                let cmd_inverts = self.appearance.cmd_click_inverts_link_target();
+                let target_desc = match (link_target, cmd_inverts) {
+                    (LinkOpenTarget::SidePanel, true) => {
+                        "Open web links in Dive's built-in side panel browser. Hold ⌘ and click to open in your default browser."
+                    }
+                    (LinkOpenTarget::SidePanel, false) => {
+                        "Always open web links inside Dive's built-in side panel browser."
+                    }
+                    (LinkOpenTarget::DefaultBrowser, true) => {
+                        "Open web links in your system default browser. Hold ⌘ and click to open in Dive's side panel."
+                    }
+                    (LinkOpenTarget::DefaultBrowser, false) => {
+                        "Always open web links in your system default browser."
+                    }
+                };
+                group(
+                    "Links & Browser",
+                    div()
+                        .child(settings_row(
+                            "Open links in",
+                            target_desc,
+                            theme.text_muted,
+                            true,
+                            theme,
+                            seg_strip(theme)
+                                .child(
+                                    seg_btn(
+                                        "link-target-side-panel",
+                                        "Side Panel",
+                                        link_target == LinkOpenTarget::SidePanel,
+                                        false,
+                                        theme,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.appearance
+                                                .set_link_open_target(LinkOpenTarget::SidePanel);
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    seg_btn(
+                                        "link-target-default-browser",
+                                        "Default Browser",
+                                        link_target == LinkOpenTarget::DefaultBrowser,
+                                        false,
+                                        theme,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.appearance.set_link_open_target(
+                                                LinkOpenTarget::DefaultBrowser,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        ))
+                        .child(settings_row(
+                            "⌘+Click switches target",
+                            "Hold ⌘ (or Ctrl) while clicking a link to invert between Side Panel and Default Browser.",
+                            theme.text_muted,
+                            false,
+                            theme,
+                            pill_switch("toggle-cmd-click-inverts", cmd_inverts, theme)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        let next = !this.appearance.cmd_click_inverts_link_target();
+                                        this.appearance.set_cmd_click_inverts_link_target(next);
+                                        cx.notify();
+                                    }),
+                                ),
+                        )),
+                )
+            })
             .child(group(
                 "Sidebar",
                 div()

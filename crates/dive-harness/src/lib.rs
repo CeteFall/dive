@@ -8,7 +8,7 @@ use context::{
     build_deterministic_compaction_summary, effective_message_budget, estimate_messages_tokens,
     estimate_text_tokens, estimate_tool_schemas_tokens, events_to_messages,
     events_to_messages_with_refs, extract_session_refs, model_context_window,
-    render_events_for_compaction, should_persist_compaction,
+    render_events_for_compaction, should_persist_compaction, should_persist_mid_turn_compaction,
 };
 use dive_llm::{CompletionRequest, LlmError, ModelProvider, StreamDelta, ToolSchema};
 use dive_proto::{
@@ -25,8 +25,9 @@ use std::time::Instant;
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore};
 pub use tools::{
-    EditFileTool, ListDirTool, ReadFileTool, RunCommandTool, WebFetchTool, WebSearchTool,
-    WriteFileTool, register_default_tools, register_web_tools,
+    EditFileTool, JobKillTool, JobListTool, JobOutputTool, ListDirTool, ReadFileTool,
+    RunCommandTool, TodoWriteTool, WebFetchTool, WebSearchTool, WriteFileTool,
+    register_default_tools, register_default_tools_with_jobs, register_web_tools,
 };
 
 #[derive(Debug, Error)]
@@ -84,7 +85,7 @@ pub struct ToolContext<'a> {
     pub policy: &'a SandboxPolicy,
 }
 
-const DEFAULT_MAX_TOOL_CONCURRENCY: usize = 6;
+const DEFAULT_MAX_TOOL_CONCURRENCY: usize = 16;
 
 #[async_trait]
 pub trait Tool: Send + Sync {
@@ -335,12 +336,49 @@ impl HarnessEngine {
             .await;
 
         let mut step = 0usize;
+        let mut last_mid_turn_compact_step: Option<usize> = None;
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
                 return Err(HarnessError::Cancelled);
             }
 
             let step_budget = calibrator.adjusted_budget(raw_budget);
+
+            // Proactive mid-turn compaction: when a long single-turn run approaches the context
+            // limit, persist a clean checkpoint once instead of shredding fresh tool outputs and
+            // busting KV prefix cache on every subsequent step.
+            if step > 0
+                && last_mid_turn_compact_step.is_none_or(|prev| step >= prev + 4)
+                && let Some((compacted_events, before_tokens)) =
+                    should_persist_mid_turn_compaction(&history, turn_id, step_budget)
+            {
+                let summary = self
+                    .summarize_history_for_compaction(&history, cancel)
+                    .await?;
+                let after_tokens = estimate_text_tokens(&summary) as u64 + 16;
+                let compact_ev = ThreadEvent::Compacted {
+                    thread_id,
+                    turn_id,
+                    summary,
+                    compacted_events,
+                    estimated_tokens_before: before_tokens,
+                    estimated_tokens_after: after_tokens,
+                    timestamp: Utc::now(),
+                };
+                self.append_event_async(thread_id, compact_ev.clone())
+                    .await?;
+                history.push(compact_ev);
+                last_mid_turn_compact_step = Some(step);
+                tracing::info!(
+                    thread_id = %thread_id.0,
+                    step,
+                    compacted_events,
+                    before_tokens,
+                    after_tokens,
+                    step_budget,
+                    "persisted mid-turn compaction checkpoint"
+                );
+            }
 
             if let Some(limit) = self.max_steps
                 && step >= limit
@@ -521,7 +559,7 @@ impl HarnessEngine {
         history: &[ThreadEvent],
         cancel: Option<&CancelSignal>,
     ) -> Result<String, HarnessError> {
-        let transcript = render_events_for_compaction(history, 24_000);
+        let transcript = render_events_for_compaction(history, 48_000);
         let req = CompletionRequest {
             model: self.model.clone(),
             system_prompt: COMPACTION_SYSTEM_PROMPT.into(),
@@ -532,7 +570,7 @@ impl HarnessEngine {
             tools: BTreeMap::new(),
             enable_reasoning: false,
             reasoning_effort: ReasoningEffort::Off,
-            max_tokens: Some(1536),
+            max_tokens: Some(4096),
         };
         let res = if let Some(sig) = cancel {
             tokio::select! {
@@ -625,13 +663,13 @@ impl HarnessEngine {
                 for key in extract_session_refs(content) {
                     if !keys.contains(&key) {
                         keys.push(key);
-                        if keys.len() >= 4 {
+                        if keys.len() >= 8 {
                             break;
                         }
                     }
                 }
             }
-            if keys.len() >= 4 {
+            if keys.len() >= 8 {
                 break;
             }
         }
@@ -663,7 +701,7 @@ impl HarnessEngine {
                 let transcript = if ref_events.is_empty() {
                     "(No messages in this session yet.)".to_string()
                 } else {
-                    render_events_for_compaction(&ref_events, 6_000)
+                    render_events_for_compaction(&ref_events, 16_000)
                 };
                 blocks.push(format!(
                     "<referenced_session id=\"{}\" title=\"{}\">\n{}\n</referenced_session>",
@@ -677,10 +715,10 @@ impl HarnessEngine {
     }
 
     /// Mixed-batch parallel tool scheduler:
-    /// - Partitions calls into consecutive read-only runs and mutating barriers (using argument-aware
-    ///   `Tool::is_read_only_call`, so e.g. `git status`/`rg` run in parallel alongside `read_file`).
+    /// - Partitions calls into consecutive read-only runs, consecutive disjoint-path file writes
+    ///   (`write_file` / `edit_file` targeting distinct files), and sequential barriers.
     /// - Decouples sequential host authorization from parallel execution.
-    /// - Deduplicates identical read-only calls within the same parallel run.
+    /// - Deduplicates identical read-only calls within the same parallel read run.
     /// - Bounds concurrency with a Semaphore, streams `ToolCompleted` chunks as each call finishes,
     ///   converts task panics into `is_error` results, and preserves completed results on cancellation.
     async fn execute_tool_batch(
@@ -697,10 +735,22 @@ impl HarnessEngine {
                 let args: Value = serde_json::from_str(&c.arguments_json).unwrap_or(Value::Null);
                 let tool = self.registry.get(&c.name);
                 let is_read_only = tool.as_ref().is_some_and(|t| t.is_read_only_call(&args));
+                let disjoint_write_target = if !is_read_only
+                    && tool.is_some()
+                    && matches!(c.name.as_str(), "write_file" | "edit_file")
+                {
+                    args["path"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .and_then(|p| policy.resolve_contained_path(std::path::Path::new(p)).ok())
+                } else {
+                    None
+                };
                 ParsedCall {
                     tool,
                     args,
                     is_read_only,
+                    disjoint_write_target,
                 }
             })
             .collect();
@@ -721,13 +771,14 @@ impl HarnessEngine {
                 let run_len = cursor - run_start;
                 if run_len >= 2 {
                     let (run_results, cancelled) = self
-                        .execute_parallel_read_run(
+                        .execute_parallel_run(
                             &calls[run_start..cursor],
                             &parsed[run_start..cursor],
                             policy,
                             authorizer,
                             cancel,
                             on_chunk,
+                            true,
                         )
                         .await;
                     results.extend(run_results);
@@ -737,6 +788,40 @@ impl HarnessEngine {
                     continue;
                 }
                 // Single read-only call: run directly without JoinSet overhead.
+                cursor = run_start;
+            } else if parsed[cursor].disjoint_write_target.is_some() {
+                // Collect a maximal consecutive run of file writes/edits targeting strictly
+                // disjoint paths (same-file mutations remain strictly sequential).
+                let run_start = cursor;
+                let mut seen_targets = std::collections::HashSet::new();
+                while cursor < calls.len() {
+                    let Some(ref target) = parsed[cursor].disjoint_write_target else {
+                        break;
+                    };
+                    if !seen_targets.insert(target.clone()) {
+                        break;
+                    }
+                    cursor += 1;
+                }
+                let run_len = cursor - run_start;
+                if run_len >= 2 {
+                    let (run_results, cancelled) = self
+                        .execute_parallel_run(
+                            &calls[run_start..cursor],
+                            &parsed[run_start..cursor],
+                            policy,
+                            authorizer,
+                            cancel,
+                            on_chunk,
+                            false,
+                        )
+                        .await;
+                    results.extend(run_results);
+                    if cancelled {
+                        return (results, true);
+                    }
+                    continue;
+                }
                 cursor = run_start;
             }
 
@@ -759,7 +844,8 @@ impl HarnessEngine {
         (results, false)
     }
 
-    async fn execute_parallel_read_run(
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_parallel_run(
         &self,
         calls: &[ToolCall],
         parsed: &[ParsedCall],
@@ -767,6 +853,7 @@ impl HarnessEngine {
         authorizer: Option<&dyn ToolAuthorizer>,
         cancel: Option<&CancelSignal>,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
+        dedup_identical: bool,
     ) -> (Vec<ToolResult>, bool) {
         let mut ordered: Vec<Option<ToolResult>> = vec![None; calls.len()];
 
@@ -801,20 +888,26 @@ impl HarnessEngine {
             approved_indices.push(idx);
         }
 
-        // Phase 2: deduplicate identical (tool_name, args_json) calls within this parallel run.
-        let mut dedup_map: HashMap<(String, String), usize> = HashMap::new();
+        // Phase 2: optionally deduplicate identical (tool_name, args_json) calls (read-only runs).
         let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
-        for idx in approved_indices {
-            let key = (
-                calls[idx].name.clone(),
-                serde_json::to_string(&parsed[idx].args)
-                    .unwrap_or_else(|_| calls[idx].arguments_json.clone()),
-            );
-            if let Some(&group_pos) = dedup_map.get(&key) {
-                groups[group_pos].1.push(idx);
-            } else {
-                let pos = groups.len();
-                dedup_map.insert(key, pos);
+        if dedup_identical {
+            let mut dedup_map: HashMap<(String, String), usize> = HashMap::new();
+            for idx in approved_indices {
+                let key = (
+                    calls[idx].name.clone(),
+                    serde_json::to_string(&parsed[idx].args)
+                        .unwrap_or_else(|_| calls[idx].arguments_json.clone()),
+                );
+                if let Some(&group_pos) = dedup_map.get(&key) {
+                    groups[group_pos].1.push(idx);
+                } else {
+                    let pos = groups.len();
+                    dedup_map.insert(key, pos);
+                    groups.push((idx, vec![idx]));
+                }
+            }
+        } else {
+            for idx in approved_indices {
                 groups.push((idx, vec![idx]));
             }
         }
@@ -957,6 +1050,7 @@ struct ParsedCall {
     tool: Option<Arc<dyn Tool>>,
     args: Value,
     is_read_only: bool,
+    disjoint_write_target: Option<std::path::PathBuf>,
 }
 
 #[cfg(test)]
@@ -1782,5 +1876,176 @@ mod tests {
             .unwrap();
         assert_eq!(ans, "Reviewed referenced session.");
         assert!(provider.saw_ref.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn hard_budget_drops_oldest_steps_first_and_preserves_newest_tool_output() {
+        assert_eq!(model_context_window("deepseek-flash"), 1_000_000);
+        assert_eq!(model_context_window("deepseek-v4-pro"), 1_000_000);
+
+        let tid = ThreadId::new();
+        let t1 = TurnId::new();
+        let whale = WhaleId("77".repeat(32));
+        let mut events = vec![ThreadEvent::UserMessage {
+            thread_id: tid,
+            turn_id: t1,
+            author: whale,
+            content: "Build kernel".into(),
+            images: vec![],
+            timestamp: Utc::now(),
+        }];
+
+        // 10 older giant write_file steps (heavy assistant arguments)
+        for i in 0..10 {
+            let id = format!("w{i}");
+            events.push(ThreadEvent::ToolInvoked {
+                thread_id: tid,
+                turn_id: t1,
+                call: ToolCall {
+                    id: id.clone(),
+                    name: "write_file".into(),
+                    arguments_json: format!(
+                        r#"{{"path":"src/mod_{i}.rs","content":"{}"}}"#,
+                        "fn f() {}\n".repeat(120)
+                    ),
+                },
+                brief: None,
+                reasoning_content: None,
+                usage: None,
+                timestamp: Utc::now(),
+            });
+            events.push(ThreadEvent::ToolCompleted {
+                thread_id: tid,
+                turn_id: t1,
+                result: ToolResult {
+                    tool_call_id: id,
+                    name: "write_file".into(),
+                    output: format!("wrote 1200 bytes to src/mod_{i}.rs"),
+                    is_error: false,
+                },
+                timestamp: Utc::now(),
+            });
+        }
+
+        // Brand-new read_file step at the tail (~1200 chars): MUST stay verbatim!
+        let fresh_body = (1..=30)
+            .map(|n| format!("{n}: important_signal_line_{n}_content_here"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        events.push(ThreadEvent::ToolInvoked {
+            thread_id: tid,
+            turn_id: t1,
+            call: ToolCall {
+                id: "fresh_read".into(),
+                name: "read_file".into(),
+                arguments_json: r#"{"path":"ngx_process.c"}"#.into(),
+            },
+            brief: None,
+            reasoning_content: None,
+            usage: None,
+            timestamp: Utc::now(),
+        });
+        events.push(ThreadEvent::ToolCompleted {
+            thread_id: tid,
+            turn_id: t1,
+            result: ToolResult {
+                tool_call_id: "fresh_read".into(),
+                name: "read_file".into(),
+                output: fresh_body.clone(),
+                is_error: false,
+            },
+            timestamp: Utc::now(),
+        });
+
+        // Budget forces dropping old write_file steps, but leaves plenty of room for the fresh read.
+        let budgeted = events_to_messages(&events, t1, 1_500);
+        assert!(estimate_messages_tokens(&budgeted) <= 1_500);
+        let fresh_msg = budgeted
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("fresh_read"))
+            .expect("newest tool output must remain present");
+        assert_eq!(fresh_msg.content, fresh_body);
+    }
+
+    #[test]
+    fn mid_turn_compacted_window_inserts_user_continuation_anchor() {
+        let tid = ThreadId::new();
+        let t1 = TurnId::new();
+        let events = vec![ThreadEvent::Compacted {
+            thread_id: tid,
+            turn_id: t1,
+            summary: "Kernel compiles; next step is virtio-net.".into(),
+            compacted_events: 42,
+            estimated_tokens_before: 800_000,
+            estimated_tokens_after: 200,
+            timestamp: Utc::now(),
+        }];
+        let msgs = events_to_messages(&events, t1, 100_000);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, ModelRole::System);
+        assert_eq!(msgs[1].role, ModelRole::User);
+    }
+
+    #[tokio::test]
+    async fn parallelizes_disjoint_file_writes_while_serializing_same_file_edits() {
+        let dir = std::env::temp_dir().join(format!("dive-par-write-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let provider = Arc::new(MockDeepSeek {
+            calls: AtomicUsize::new(0),
+        });
+        let mut registry = ToolRegistry::new();
+        register_default_tools(&mut registry);
+
+        let engine = HarnessEngine::new(
+            provider,
+            Arc::new(LocalProcessSandbox),
+            store,
+            registry,
+            "You are Dive.",
+            "deepseek-flash",
+        );
+        let policy = SandboxPolicy::strict(dir.clone());
+
+        // Batch: 2 disjoint writes (a.txt, b.txt) followed by 2 sequential edits to a.txt.
+        let calls = vec![
+            ToolCall {
+                id: "w1".into(),
+                name: "write_file".into(),
+                arguments_json: r#"{"path":"a.txt","content":"step0"}"#.into(),
+            },
+            ToolCall {
+                id: "w2".into(),
+                name: "write_file".into(),
+                arguments_json: r#"{"path":"b.txt","content":"file_b"}"#.into(),
+            },
+            ToolCall {
+                id: "e1".into(),
+                name: "edit_file".into(),
+                arguments_json: r#"{"path":"a.txt","old_string":"step0","new_string":"step1"}"#
+                    .into(),
+            },
+            ToolCall {
+                id: "e2".into(),
+                name: "edit_file".into(),
+                arguments_json: r#"{"path":"a.txt","old_string":"step1","new_string":"step2"}"#
+                    .into(),
+            },
+        ];
+
+        let (results, cancelled) = engine
+            .execute_tool_batch(&calls, &policy, None, None, &|_| {})
+            .await;
+        assert!(!cancelled);
+        assert_eq!(results.len(), 4);
+        assert!(results.iter().all(|r| !r.is_error), "results={results:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "step2");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "file_b"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

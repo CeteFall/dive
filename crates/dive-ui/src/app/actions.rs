@@ -184,7 +184,11 @@ impl DiveApp {
     }
 
     pub(super) fn has_active_animations(&self) -> bool {
-        self.streaming.is_some() || self.has_fast_ui_animations()
+        self.streaming.is_some()
+            || self.has_fast_ui_animations()
+            || (self.side_panel_open
+                && self.side_panel_tab == SidePanelTab::Browser
+                && self.side_browser.is_some())
     }
 
     pub(super) fn is_user_actively_scrolling(&self) -> bool {
@@ -283,6 +287,16 @@ impl DiveApp {
         {
             self.copied_message = None;
         }
+        if self.side_panel_open
+            && self.side_panel_tab == SidePanelTab::Browser
+            && let Some(browser) = &self.side_browser
+        {
+            let next = browser.nav_state();
+            if next != self.browser_state {
+                self.browser_state = next;
+                advanced = true;
+            }
+        }
         advanced
     }
 
@@ -309,8 +323,12 @@ impl DiveApp {
             &self.code_font_input,
             &self.terminal_font_input,
             &self.model_search_input,
+            &self.browser_url_input,
         ] {
             input.update(cx, |i, cx| i.apply_theme(palette, cx));
+        }
+        if let Some(browser) = &self.side_browser {
+            browser.set_background(rgb(palette.canvas), cx);
         }
         self.sync_terminals_appearance(cx);
         cx.notify();
@@ -877,6 +895,7 @@ impl DiveApp {
         }
         self.events.clear();
         self.expanded_items.clear();
+        self.nested_scroll_handles.borrow_mut().clear();
         self.text_selection.clear();
         self.auto_scroll_pinned = true;
         self.pending_scroll_to_bottom = true;
@@ -904,6 +923,7 @@ impl DiveApp {
         self.loading_thread = Some(thread_id);
         self.events.clear();
         self.expanded_items.clear();
+        self.nested_scroll_handles.borrow_mut().clear();
         self.text_selection.clear();
         self.auto_scroll_pinned = true;
         self.pending_scroll_to_bottom = true;
@@ -980,6 +1000,7 @@ impl DiveApp {
         self.loading_thread = None;
         self.events.clear();
         self.expanded_items.clear();
+        self.nested_scroll_handles.borrow_mut().clear();
         self.spawn_runtime_ipc(
             LocalIpcRequest::SelectProject { project_id },
             None,
@@ -1435,6 +1456,10 @@ impl DiveApp {
             content_shown_chars: 0,
             step_briefs: Vec::new(),
             live_tools: Vec::new(),
+            live_entries: Vec::new(),
+            next_live_entry_id: 0,
+            live_work_expanded: self.appearance.working_expanded(),
+            expanded_live_entries: HashSet::new(),
             reasoning_expanded: self.expand_reasoning_by_default,
             steps: 1,
             live_usage: Default::default(),

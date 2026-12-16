@@ -1,5 +1,6 @@
 mod app;
 mod appearance;
+mod browser;
 mod composer_triggers;
 mod icons;
 mod ipc_client;

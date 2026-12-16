@@ -1,6 +1,6 @@
 use crate::{WhaleDaemon, read_lock, write_lock};
 use dive_harness::{
-    CancelSignal, HarnessEngine, ToolRegistry, register_default_tools, register_web_tools,
+    CancelSignal, HarnessEngine, ToolRegistry, register_default_tools_with_jobs, register_web_tools,
 };
 use dive_llm::{CompletionRequest, ModelProvider};
 use dive_net::WhaleNetwork;
@@ -174,7 +174,7 @@ impl WhaleDaemon {
             let harness = if let Some(rules) = load_project_rules(&root) {
                 let llm: Arc<dyn ModelProvider> = read_lock(&self.llm).clone();
                 let mut registry = ToolRegistry::new();
-                register_default_tools(&mut registry);
+                register_default_tools_with_jobs(&mut registry, self.jobs.clone());
                 register_web_tools(&mut registry, llm.clone());
                 Arc::new(
                     HarnessEngine::new(
@@ -185,8 +185,7 @@ impl WhaleDaemon {
                         crate::build_agent_system_prompt(Some(&rules)),
                         active_model,
                     )
-                    .with_reasoning_effort(effort)
-                    .with_max_steps(Some(100)),
+                    .with_reasoning_effort(effort),
                 )
             } else {
                 read_lock(&self.harness).clone()
@@ -205,8 +204,7 @@ impl WhaleDaemon {
                     "You are Dive, a DeepSeek-native coding assistant running in No Project mode (no local workspace directory is attached). Use `web_search` and `web_fetch` when the user asks about external projects, documentation, APIs, or current information.",
                     active_model,
                 )
-                .with_reasoning_effort(effort)
-                .with_max_steps(Some(25)),
+                .with_reasoning_effort(effort),
             );
             (
                 SandboxPolicy::read_only(self.worktree_root.clone()),
@@ -540,7 +538,7 @@ fn load_project_rules(root: &std::path::Path) -> Option<String> {
         if let Ok(raw) = std::fs::read_to_string(&p) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                let capped: String = trimmed.chars().take(8000).collect();
+                let capped: String = trimmed.chars().take(32_000).collect();
                 return Some(capped);
             }
         }
