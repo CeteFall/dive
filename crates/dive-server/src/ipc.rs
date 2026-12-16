@@ -2,7 +2,7 @@ use crate::WhaleDaemon;
 use dive_net::WhaleNetwork;
 use dive_proto::{LocalIpcRequest, LocalIpcResponse, RpcError};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
@@ -13,6 +13,15 @@ pub fn spawn_ipc_server(
     socket_path: PathBuf,
     daemon: Arc<WhaleDaemon>,
     network: Option<Arc<WhaleNetwork>>,
+) -> std::io::Result<JoinHandle<()>> {
+    spawn_ipc_server_with_shared_network(socket_path, daemon, Arc::new(RwLock::new(network)))
+}
+
+/// Start local IPC immediately while the P2P `WhaleNetwork` binds asynchronously in the background.
+pub fn spawn_ipc_server_with_shared_network(
+    socket_path: PathBuf,
+    daemon: Arc<WhaleDaemon>,
+    network: Arc<RwLock<Option<Arc<WhaleNetwork>>>>,
 ) -> std::io::Result<JoinHandle<()>> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -50,7 +59,7 @@ pub fn spawn_ipc_server(
 async fn handle_ipc_conn(
     stream: UnixStream,
     daemon: Arc<WhaleDaemon>,
-    network: Option<Arc<WhaleNetwork>>,
+    network: Arc<RwLock<Option<Arc<WhaleNetwork>>>>,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -66,10 +75,18 @@ async fn handle_ipc_conn(
                 images,
             }) => {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let cancel = dive_harness::CancelSignal::new();
+                let cancel_runner = cancel.clone();
                 let daemon_clone = daemon.clone();
                 let runner = tokio::spawn(async move {
                     let final_frame = match daemon_clone
-                        .run_local_prompt_streaming(thread_id, prompt, images, tx.clone())
+                        .run_local_prompt_streaming(
+                            thread_id,
+                            prompt,
+                            images,
+                            tx.clone(),
+                            Some(cancel_runner),
+                        )
                         .await
                     {
                         Ok(answer) => LocalIpcResponse::TurnCompleted { thread_id, answer },
@@ -81,13 +98,30 @@ async fn handle_ipc_conn(
                     let _ = tx.send(final_frame);
                 });
 
-                while let Some(frame) = rx.recv().await {
-                    write_ipc_frame(&mut writer, &frame).await?;
+                loop {
+                    tokio::select! {
+                        biased;
+                        eof = lines.next_line() => {
+                            // Client closed the socket (e.g. user pressed Stop) -> cancel server turn immediately.
+                            if matches!(eof, Ok(None) | Err(_)) {
+                                cancel.cancel();
+                                break;
+                            }
+                        }
+                        frame = rx.recv() => {
+                            let Some(frame) = frame else { break };
+                            if write_ipc_frame(&mut writer, &frame).await.is_err() {
+                                cancel.cancel();
+                                break;
+                            }
+                        }
+                    }
                 }
                 let _ = runner.await;
             }
             Ok(req) => {
-                let resp = daemon.handle_local_ipc(network.as_deref(), req).await;
+                let net_opt = network.read().ok().and_then(|g| g.clone());
+                let resp = daemon.handle_local_ipc(net_opt.as_deref(), req).await;
                 write_ipc_frame(&mut writer, &resp).await?;
             }
             Err(e) => {
@@ -136,8 +170,7 @@ pub async fn call_local_ipc(
         .next_line()
         .await?
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty IPC reply"))?;
-    serde_json::from_str(&line)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    serde_json::from_str(&line).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Send a streaming `LocalIpcRequest` (e.g. `SendPromptStream`) and receive live `StreamChunk`

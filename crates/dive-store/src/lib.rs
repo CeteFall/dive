@@ -43,6 +43,12 @@ pub trait EventStore: Send + Sync {
     fn duplicate_thread(&self, thread_id: ThreadId) -> Result<ThreadSummary, StoreError>;
     fn delete_thread(&self, thread_id: ThreadId) -> Result<(), StoreError>;
     fn append_event(&self, thread_id: ThreadId, event: &ThreadEvent) -> Result<i64, StoreError>;
+    fn append_events(&self, thread_id: ThreadId, events: &[ThreadEvent]) -> Result<(), StoreError> {
+        for ev in events {
+            self.append_event(thread_id, ev)?;
+        }
+        Ok(())
+    }
     fn load_events(&self, thread_id: ThreadId) -> Result<Vec<ThreadEvent>, StoreError>;
     fn record_audit(&self, actor: &WhaleId, action: &str, detail: &str) -> Result<(), StoreError>;
 }
@@ -55,6 +61,8 @@ impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         Self::init(conn)
     }
 
@@ -327,10 +335,10 @@ impl EventStore for SqliteStore {
             let mut ev: ThreadEvent = serde_json::from_str(&raw)?;
             match &mut ev {
                 ThreadEvent::UserMessage { thread_id, .. }
-                | ThreadEvent::ReasoningDelta { thread_id, .. }
                 | ThreadEvent::AssistantMessage { thread_id, .. }
                 | ThreadEvent::ToolInvoked { thread_id, .. }
-                | ThreadEvent::ToolCompleted { thread_id, .. } => {
+                | ThreadEvent::ToolCompleted { thread_id, .. }
+                | ThreadEvent::Compacted { thread_id, .. } => {
                     *thread_id = new_id;
                 }
             }
@@ -361,20 +369,49 @@ impl EventStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let payload_json = serde_json::to_string(event)?;
         let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO thread_events (thread_id, payload_json, created_at) VALUES (?1, ?2, ?3)",
-            params![thread_id.0.to_string(), payload_json, &now],
-        )?;
-        let _ = conn.execute(
-            "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
-            params![&now, thread_id.0.to_string()],
-        );
+        let tid = thread_id.0.to_string();
+        {
+            let mut ins = conn.prepare_cached(
+                "INSERT INTO thread_events (thread_id, payload_json, created_at) VALUES (?1, ?2, ?3)",
+            )?;
+            ins.execute(params![&tid, payload_json, &now])?;
+        }
+        {
+            let mut upd =
+                conn.prepare_cached("UPDATE threads SET updated_at = ?1 WHERE id = ?2")?;
+            let _ = upd.execute(params![&now, &tid]);
+        }
         Ok(conn.last_insert_rowid())
+    }
+
+    fn append_events(&self, thread_id: ThreadId, events: &[ThreadEvent]) -> Result<(), StoreError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let tid = thread_id.0.to_string();
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO thread_events (thread_id, payload_json, created_at) VALUES (?1, ?2, ?3)",
+            )?;
+            for ev in events {
+                let payload_json = serde_json::to_string(ev)?;
+                ins.execute(params![&tid, payload_json, &now])?;
+            }
+        }
+        {
+            let mut upd = tx.prepare_cached("UPDATE threads SET updated_at = ?1 WHERE id = ?2")?;
+            let _ = upd.execute(params![&now, &tid]);
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn load_events(&self, thread_id: ThreadId) -> Result<Vec<ThreadEvent>, StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT payload_json FROM thread_events WHERE thread_id = ?1 ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map(params![thread_id.0.to_string()], |row| {
@@ -438,6 +475,7 @@ mod tests {
             turn_id: turn,
             content: "All green!".into(),
             reasoning_summary: Some("Checked crates".into()),
+            usage: None,
             timestamp: now,
         };
 

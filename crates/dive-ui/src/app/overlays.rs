@@ -1,12 +1,13 @@
 use super::helpers::*;
-use super::ui_kit::{divider, icon_btn, menu_row, popover_card, section_heading};
+use super::ui_kit::{divider, icon_btn_hover, menu_row, popover_card, section_heading};
 use super::*;
 use crate::composer_triggers::{ActiveTrigger, TriggerKind};
 use crate::icons::{Icon, icon};
-use dive_proto::{ProviderProtocol, ReasoningEffort, SandboxMode, ThreadId};
+use dive_proto::{ReasoningEffort, SandboxMode, ThreadId};
 use gpui::{
-    ClipboardItem, Context, FontWeight, Image, MouseButton, ObjectFit, SharedString, div, img,
-    prelude::*, px, rgb, rgba,
+    Bounds, ClipboardItem, Context, Corners, Edges, FontWeight, Image, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PaintQuad, SharedString, anchored, canvas, div, img,
+    point, prelude::*, px, rgb, rgba, size,
 };
 use std::sync::Arc;
 
@@ -14,56 +15,188 @@ impl DiveApp {
     pub(super) fn render_thread_menu_overlay(
         &self,
         thread_id: ThreadId,
-        anchor: MenuAnchor,
+        x_px: f32,
+        y_px: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = self.theme();
         let summary = self.threads.iter().find(|t| t.id == thread_id);
         let pinned = summary.is_some_and(|t| t.pinned);
         let archived = summary.is_some_and(|t| t.archived);
         let shared = summary.is_some_and(|t| t.shared_in_ocean);
+        let unread = !archived && self.unread_threads.contains(&thread_id);
         let title_preview = summary.map_or_else(|| "Session".into(), |t| t.title.clone());
 
-        let menu_card = popover_card("thread-action-popover", 220.0)
-            .p_1p5()
+        let max_menu_h = (self.window_height_px - 24.0).max(120.0);
+        let menu_items = div()
+            .id("thread-action-popover-scroll")
+            .max_h(px(max_menu_h))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .gap_0p5()
-            .child(div().px_2p5().py_1().min_w_0().truncate().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(0x6b7280)).child(title_preview))
-            .child(divider())
-            .child(menu_row("menu-generate-title", Icon::Sparkles, "Generate title", false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.generate_thread_title(thread_id, cx))))
-            .child(menu_row("menu-rename", Icon::Pencil, "Rename", false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| this.begin_rename(thread_id, w, cx))))
-            .child(menu_row("menu-pin", Icon::Pin, if pinned { "Unpin" } else { "Pin" }, false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.toggle_pin_thread(thread_id, !pinned, cx))))
-            .child(menu_row("menu-share", Icon::Globe, if shared { "Local only" } else { "Share in Ocean" }, false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.toggle_share_thread(thread_id, !shared, cx))))
-            .child(divider())
-            .child(menu_row("menu-duplicate", Icon::Copy, "Duplicate", false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.duplicate_thread(thread_id, cx))))
-            .child(menu_row("menu-copy-id", Icon::Copy, "Copy ID", false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                this.thread_menu = None;
-                cx.write_to_clipboard(ClipboardItem::new_string(thread_id.0.to_string()));
-                this.show_toast("Copied thread ID to clipboard.", false, cx);
-            })))
-            .child(menu_row("menu-archive", Icon::Archive, if archived { "Reopen" } else { "Settle" }, false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.toggle_archive_thread(thread_id, !archived, cx))))
-            .child(divider())
-            .child(menu_row("menu-delete", Icon::Trash, "Delete", true).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.delete_thread(thread_id, cx))));
+            .child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text_muted))
+                    .child(title_preview),
+            )
+            .child(divider(theme))
+            .child(
+                menu_row(
+                    "menu-generate-title",
+                    Icon::Sparkles,
+                    "Generate title",
+                    false,
+                    theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.generate_thread_title(thread_id, cx)),
+                ),
+            )
+            .child(
+                menu_row("menu-rename", Icon::Pencil, "Rename", false, theme).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, w, cx| this.begin_rename(thread_id, w, cx)),
+                ),
+            )
+            .child(
+                menu_row(
+                    "menu-pin",
+                    Icon::Pin,
+                    if pinned { "Unpin" } else { "Pin" },
+                    false,
+                    theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_pin_thread(thread_id, !pinned, cx)
+                    }),
+                ),
+            )
+            .when(!archived, |el| {
+                el.child(
+                    menu_row(
+                        "menu-unread",
+                        Icon::Eye,
+                        if unread {
+                            "Mark as read"
+                        } else {
+                            "Mark as unread"
+                        },
+                        false,
+                        theme,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_unread_thread(thread_id, !unread, cx)
+                        }),
+                    ),
+                )
+            })
+            .child(
+                menu_row(
+                    "menu-share",
+                    Icon::Globe,
+                    if shared {
+                        "Local only"
+                    } else {
+                        "Share in Ocean"
+                    },
+                    false,
+                    theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_share_thread(thread_id, !shared, cx)
+                    }),
+                ),
+            )
+            .child(divider(theme))
+            .child(
+                menu_row("menu-duplicate", Icon::Copy, "Duplicate", false, theme).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.duplicate_thread(thread_id, cx)),
+                ),
+            )
+            .child(
+                menu_row("menu-copy-id", Icon::Copy, "Copy ID", false, theme).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.thread_menu = None;
+                        cx.write_to_clipboard(ClipboardItem::new_string(thread_id.0.to_string()));
+                        this.show_toast("Copied thread ID to clipboard.", false, cx);
+                    }),
+                ),
+            )
+            .child(
+                menu_row(
+                    "menu-archive",
+                    if archived {
+                        Icon::RotateCcw
+                    } else {
+                        Icon::Check
+                    },
+                    if archived { "Un-settle" } else { "Settle" },
+                    false,
+                    theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_archive_thread(thread_id, !archived, cx)
+                    }),
+                ),
+            )
+            .child(divider(theme))
+            .child(
+                menu_row("menu-delete", Icon::Trash, "Delete", true, theme).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.delete_thread(thread_id, cx)),
+                ),
+            );
+
+        let menu_card = popover_card("thread-action-popover", 220.0, theme)
+            .p_1p5()
+            .child(menu_items);
 
         let menu_p = anim_progress(self.menu_opened_at, 115.0);
-        let positioned = match anchor {
-            MenuAnchor::Sidebar => div()
-                .absolute()
-                .left(px(self.sidebar_width_px.max(20.0) - 8.0))
-                .top(px((self.thread_menu_y - (1.0 - menu_p) * 6.0).max(40.0)))
-                .opacity(menu_p)
-                .child(menu_card),
-        };
+        let positioned = anchored()
+            .position(point(px(x_px), px(y_px)))
+            .child(div().p(px(8.0)).opacity(menu_p).child(menu_card));
 
         div()
             .id("thread-menu-backdrop")
             .occlude()
             .absolute()
             .inset_0()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.thread_menu = None;
-                this.menu_opened_at = None;
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.thread_menu = None;
+                    this.menu_opened_at = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.thread_menu = None;
+                    this.menu_opened_at = None;
+                    cx.notify();
+                }),
+            )
             .child(positioned)
     }
 
@@ -73,16 +206,25 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let card = match popover {
-            ComposerPopover::ProviderModel => self.render_provider_model_card(cx).into_any_element(),
-            ComposerPopover::Effort => self.render_effort_card(cx).into_any_element(),
+            ComposerPopover::ProviderModel => {
+                self.render_provider_model_card(cx).into_any_element()
+            }
             ComposerPopover::Sandbox => self.render_sandbox_card(cx).into_any_element(),
         };
 
-        let align_right = matches!(popover, ComposerPopover::ProviderModel | ComposerPopover::Effort);
+        let align_right = popover == ComposerPopover::ProviderModel;
         let pop_p = anim_progress(self.popover_opened_at, 115.0);
-        let term_offset = if self.terminal_open { 220.0 } else { 0.0 };
-        let img_offset = if self.pending_images.is_empty() { 0.0 } else { 64.0 };
-        let pop_pb = 86.0 + term_offset + img_offset + pop_p * 8.0;
+        let term_offset = if self.terminal_open {
+            self.terminal_height_px
+        } else {
+            0.0
+        };
+        let img_offset = if self.pending_images.is_empty() {
+            0.0
+        } else {
+            64.0
+        };
+        let pop_pb = 102.0 + term_offset + img_offset + pop_p * 8.0;
 
         div()
             .id("composer-popover-backdrop")
@@ -91,13 +233,35 @@ impl DiveApp {
             .inset_0()
             .flex()
             .flex_row()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.composer_popover = None;
-                this.popover_opened_at = None;
-                cx.notify();
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.effort_slider_dragging {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.set_effort_from_slider_x(ev.position.x.into(), cx);
+                    } else {
+                        this.effort_slider_dragging = false;
+                    }
+                }
             }))
-            .when(self.sidebar_width_px > 0.5, |el| el.child(div().w(px(self.sidebar_width_px)).flex_shrink_0()))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _, _| {
+                    this.effort_slider_dragging = false;
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.effort_slider_dragging = false;
+                    this.composer_popover = None;
+                    this.popover_opened_at = None;
+                    this.focus_prompt(w, cx);
+                    cx.notify();
+                }),
+            )
+            .when(self.sidebar_width_px > 0.5, |el| {
+                el.child(div().w(px(self.sidebar_width_px)).flex_shrink_0())
+            })
             .child(
                 div()
                     .flex_1()
@@ -121,21 +285,182 @@ impl DiveApp {
                             .child(card),
                     ),
             )
-            .when(self.side_panel_open, |el| el.child(div().w(px(340.0)).flex_shrink_0()))
+            .when(self.side_panel_open, |el| {
+                el.child(div().w(px(340.0)).flex_shrink_0())
+            })
     }
 
     fn render_provider_model_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         let active_pid = self.runtime_settings.active_provider_id.clone();
         let active_model = self.runtime_settings.active_model.clone();
-        let active_models = self.active_provider().map(|p| p.models.clone()).unwrap_or_default();
+        let searching = !self.model_search_query.trim().is_empty();
+        let fav_count = self.favorite_model_count();
+        let total_models: usize = self
+            .runtime_settings
+            .providers
+            .iter()
+            .map(|p| p.models.len())
+            .sum();
 
-        let mut provider_list = div().flex().flex_col().gap_0p5();
+        // Left column: Favorites + All + configured Providers (highlight-only, no checkmarks).
+        let is_fav_tab = !searching && matches!(self.model_picker_tab, ModelPickerTab::Favorites);
+        let is_all_tab = searching || matches!(self.model_picker_tab, ModelPickerTab::All);
+
+        let mut left_list = div()
+            .id("model-picker-prov-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_1p5()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .id("mp-tab-favorites")
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if is_fav_tab {
+                        rgb(theme.row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, w, cx| {
+                            this.model_picker_tab = ModelPickerTab::Favorites;
+                            this.model_picker_idx = 0;
+                            if !this.model_search_query.is_empty() {
+                                this.model_search_query.clear();
+                                this.model_search_input
+                                    .update(cx, |i, cx| i.set_text("", w, cx));
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .min_w_0()
+                            .gap_2()
+                            .child(icon(
+                                if fav_count > 0 {
+                                    Icon::StarFilled
+                                } else {
+                                    Icon::Star
+                                },
+                                11.5,
+                                if fav_count > 0 {
+                                    theme.warning
+                                } else {
+                                    theme.text_faint
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(if is_fav_tab {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_fav_tab {
+                                        rgb(theme.text)
+                                    } else {
+                                        rgb(theme.text_secondary)
+                                    })
+                                    .child("Favorites"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.text_faint))
+                            .child(format!("{fav_count}")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("mp-tab-all")
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if is_all_tab {
+                        rgb(theme.row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, w, cx| {
+                            this.model_picker_tab = ModelPickerTab::All;
+                            this.model_picker_idx = 0;
+                            if !this.model_search_query.is_empty() {
+                                this.model_search_query.clear();
+                                this.model_search_input
+                                    .update(cx, |i, cx| i.set_text("", w, cx));
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(if is_all_tab {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_all_tab {
+                                rgb(theme.text)
+                            } else {
+                                rgb(theme.text_secondary)
+                            })
+                            .child("All Providers"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.text_faint))
+                            .child(format!("{total_models}")),
+                    ),
+            )
+            .child(div().my_1().mx_1().h(px(1.0)).bg(rgb(theme.border_subtle)));
+
         for p in &self.runtime_settings.providers {
-            let sel = p.id == active_pid;
+            let sel = !searching && self.model_picker_tab == ModelPickerTab::Provider(p.id.clone());
             let local = provider_is_local_no_key(p);
             let pid = p.id.clone();
-            let dot = if p.has_api_key { 0x34d399 } else if local { 0x38bdf8 } else { 0x6b7280 };
-            provider_list = provider_list.child(
+            let dot = if p.has_api_key {
+                theme.success
+            } else if local {
+                theme.accent
+            } else {
+                theme.text_faint
+            };
+            left_list = left_list.child(
                 div()
                     .id(SharedString::from(format!("pop-prov-{}", p.id)))
                     .w_full()
@@ -143,14 +468,30 @@ impl DiveApp {
                     .py_1p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(if sel { rgb(0x212636) } else { rgba(0x00000000) })
-                    .hover(|s| s.bg(rgb(0x232838)))
+                    .bg(if sel {
+                        rgb(theme.row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_provider(pid.clone(), None, false, cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, w, cx| {
+                            this.model_picker_tab = ModelPickerTab::Provider(pid.clone());
+                            this.model_picker_idx = 0;
+                            if !this.model_search_query.is_empty() {
+                                this.model_search_query.clear();
+                                this.model_search_input
+                                    .update(cx, |i, cx| i.set_text("", w, cx));
+                            }
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -159,223 +500,596 @@ impl DiveApp {
                             .flex_1()
                             .min_w_0()
                             .gap_2()
-                            .child(div().size(px(5.5)).rounded_full().bg(rgb(dot)))
-                            .child(div().truncate().text_xs().font_weight(if sel { FontWeight::MEDIUM } else { FontWeight::NORMAL }).text_color(rgb(0xf3f4f6)).child(p.name.clone()))
-                            .when(p.protocol == ProviderProtocol::Anthropic, |el| {
-                                el.child(div().flex_shrink_0().px_1().rounded_sm().bg(rgb(0x2a1f3d)).text_size(px(9.5)).text_color(rgb(0xc4b5fd)).child("Anthropic"))
-                            }),
+                            .child(
+                                div()
+                                    .size(px(5.5))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(dot)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(if sel {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if sel {
+                                        rgb(theme.text)
+                                    } else {
+                                        rgb(theme.text_secondary)
+                                    })
+                                    .child(p.name.clone()),
+                            ),
                     )
-                    .when(sel, |el| el.child(icon(Icon::Check, 13.0, 0x60a5fa))),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.text_faint))
+                            .child(format!("{}", p.models.len())),
+                    ),
             );
         }
 
-        let mut model_list = div().flex().flex_col().gap_0p5();
-        for m in active_models {
-            let sel = m == active_model;
-            let mc = m.clone();
+        // Right column: searchable model list (highlight-only, clean fixed right slot for Star, no checkmarks).
+        let models = self.filtered_picker_models();
+        let show_prov_name =
+            searching || !matches!(self.model_picker_tab, ModelPickerTab::Provider(_));
+        let mut model_list = div()
+            .id("model-picker-models-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_1p5()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        if models.is_empty() {
+            let empty_msg = if searching {
+                "No matching models"
+            } else if matches!(self.model_picker_tab, ModelPickerTab::Favorites) {
+                "Star any model to pin it here"
+            } else {
+                "No models configured"
+            };
             model_list = model_list.child(
                 div()
-                    .id(SharedString::from(format!("pop-model-{m}")))
-                    .w_full()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(if sel { rgb(0x212636) } else { rgba(0x00000000) })
-                    .hover(|s| s.bg(rgb(0x232838)))
+                    .px_3()
+                    .py_6()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_model(mc.clone(), true, cx)))
-                    .child(div().flex_1().min_w_0().truncate().text_xs().font_weight(if sel { FontWeight::MEDIUM } else { FontWeight::NORMAL }).text_color(rgb(0xe5e7eb)).child(m))
-                    .when(sel, |el| el.child(icon(Icon::Check, 13.0, 0x60a5fa))),
-            );
-        }
-
-        let cur_eff = self.runtime_settings.reasoning_effort;
-        let eff_strip = div()
-            .p_0p5()
-            .rounded_lg()
-            .bg(rgb(0x101218))
-            .border_1()
-            .border_color(rgb(0x222532))
-            .flex()
-            .flex_row()
-            .gap_0p5()
-            .children(ReasoningEffort::ALL.into_iter().map(|eff| {
-                let sel = eff == cur_eff;
-                div()
-                    .id(SharedString::from(format!("pop-inline-eff-{}", eff.label())))
-                    .flex_1()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(if sel { rgb(0x252a38) } else { rgba(0x00000000) })
-                    .hover(move |s| s.bg(if sel { rgb(0x252a38) } else { rgb(0x1a1d27) }))
-                    .flex()
-                    .items_center()
                     .justify_center()
-                    .text_size(px(10.5))
-                    .font_weight(if sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                    .text_color(if sel { rgb(0xf3f4f6) } else { rgb(0x8b92a5) })
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.set_reasoning_effort(eff, false, cx)))
-                    .child(eff.label())
-            }));
-
-        popover_card("composer-popover-card", 300.0)
-            .child(
-                div()
-                    .px_2p5()
-                    .pt_0p5()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x6b7280)).child("PROVIDER"))
-                    .child(
-                        icon_btn("pop-manage-providers", 22.0)
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.composer_popover = None;
-                                this.set_settings_open(Some(SettingsTab::Models), cx);
-                            }))
-                            .child(icon(Icon::Settings, 12.5, 0x8b92a5)),
-                    ),
-            )
-            .child(provider_list)
-            .child(divider())
-            .child(section_heading("MODEL"))
-            .child(model_list)
-            .child(divider())
-            .child(section_heading("EFFORT"))
-            .child(eff_strip)
-            .child(divider())
-            .child(
-                div()
-                    .id("pop-add-provider")
-                    .w_full()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x232838)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
                     .text_xs()
-                    .text_color(rgb(0x93c5fd))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                        this.composer_popover = None;
-                        this.set_settings_open(Some(SettingsTab::Models), cx);
-                        this.start_custom_provider_form(w, cx);
-                    }))
-                    .child(icon(Icon::Plus, 12.5, 0x60a5fa))
-                    .child("Add Provider..."),
-            )
-    }
+                    .text_color(rgb(theme.text_faint))
+                    .child(empty_msg),
+            );
+        } else {
+            for (idx, (pid, pname, model)) in models.into_iter().enumerate() {
+                let is_active = pid == active_pid && model == active_model;
+                let is_kb_focus = searching && idx == self.model_picker_idx;
+                let is_fav = self.appearance.is_favorite_model(&pid, &model);
+                let (pid_pick, model_pick) = (pid.clone(), model.clone());
+                let (pid_fav, model_fav) = (pid.clone(), model.clone());
 
-    fn render_effort_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.runtime_settings.reasoning_effort;
-        let rows = div().flex().flex_col().gap_0p5().children(ReasoningEffort::ALL.into_iter().map(|effort| {
-            let sel = effort == current;
-            let desc = match effort {
-                ReasoningEffort::Off => "Disable reasoning tokens",
-                ReasoningEffort::Low => "Fast, concise thinking",
-                ReasoningEffort::Medium => "Balanced reasoning depth",
-                ReasoningEffort::High => "Thorough multi-step analysis",
-                ReasoningEffort::Max => "Maximum thinking budget",
-            };
-            div()
-                .id(SharedString::from(format!("pop-effort-{}", effort.label())))
-                .w_full()
-                .px_2p5()
-                .py_1p5()
-                .rounded_md()
-                .cursor_pointer()
-                .bg(if sel { rgb(0x212636) } else { rgba(0x00000000) })
-                .hover(|s| s.bg(rgb(0x232838)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.set_reasoning_effort(effort, true, cx)))
-                .child(
+                model_list = model_list.child(
                     div()
+                        .id(SharedString::from(format!("pop-model-{idx}-{pid}-{model}")))
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if is_active {
+                            rgb(theme.row_active)
+                        } else if is_kb_focus {
+                            rgb(theme.row_hover)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
                         .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(div().text_xs().font_weight(if sel { FontWeight::MEDIUM } else { FontWeight::NORMAL }).text_color(rgb(0xf3f4f6)).child(effort.label()))
-                        .child(div().text_size(px(10.0)).text_color(rgb(0x6b7280)).child(desc)),
-                )
-                .when(sel, |el| el.child(icon(Icon::Check, 13.0, 0x818cf8)))
-        }));
-
-        popover_card("composer-popover-card", 256.0)
-            .child(
-                div()
-                    .px_2p5()
-                    .pt_0p5()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .child(icon(Icon::Zap, 11.5, 0x818cf8))
-                    .child(div().text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x6b7280)).child("REASONING EFFORT")),
-            )
-            .child(rows)
-    }
-
-    fn render_sandbox_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.runtime_settings.sandbox_mode;
-        let rows = div().flex().flex_col().gap_1().children(SandboxMode::ALL.into_iter().map(|mode| {
-            let sel = mode == current;
-            let full = mode == SandboxMode::FullAccess;
-            let (ic, dot) = match mode {
-                SandboxMode::ReadOnly => (Icon::Eye, 0x60a5fa),
-                SandboxMode::WorktreeOnly => (Icon::Shield, 0x34d399),
-                SandboxMode::FullAccess => (Icon::AlertTriangle, 0xf59e0b),
-            };
-            div()
-                .id(SharedString::from(format!("pop-sandbox-{}", mode.label())))
-                .w_full()
-                .px_2p5()
-                .py_2()
-                .rounded_lg()
-                .cursor_pointer()
-                .bg(if sel && full { rgb(0x2b1d0e) } else if sel { rgb(0x212636) } else { rgba(0x00000000) })
-                .hover(move |s| s.bg(if full { rgb(0x2b1d0e) } else { rgb(0x232838) }))
-                .flex()
-                .flex_row()
-                .items_start()
-                .justify_between()
-                .gap_2()
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.set_sandbox_mode(mode, true, cx)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, w, cx| {
+                                this.select_provider(
+                                    pid_pick.clone(),
+                                    Some(model_pick.clone()),
+                                    true,
+                                    cx,
+                                );
+                                this.focus_prompt(w, cx);
+                            }),
+                        )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(if is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    rgb(theme.text)
+                                } else {
+                                    rgb(theme.text_secondary)
+                                })
+                                .child(model),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_1p5()
-                                .child(icon(ic, 13.0, dot))
-                                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(if full { rgb(0xfbbf24) } else { rgb(0xf3f4f6) }).child(mode.label())),
-                        )
-                        .child(div().text_size(px(10.0)).text_color(rgb(0x9ca3af)).child(mode.description())),
-                )
-                .when(sel, |el| el.child(icon(Icon::Check, 13.0, dot)))
-        }));
+                                .gap_2()
+                                .when(show_prov_name, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme.text_faint))
+                                            .child(pname),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("pop-fav-{idx}-{pid}")))
+                                        .size(px(20.0))
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(theme.row_active)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(if is_fav { 1.0 } else { 0.35 })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_favorite_model(
+                                                    pid_fav.clone(),
+                                                    model_fav.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(icon(
+                                            if is_fav { Icon::StarFilled } else { Icon::Star },
+                                            11.5,
+                                            if is_fav {
+                                                theme.warning
+                                            } else {
+                                                theme.text_muted
+                                            },
+                                        )),
+                                ),
+                        ),
+                );
+            }
+        }
 
-        popover_card("composer-popover-card", 312.0)
-            .child(section_heading("SANDBOX MODE"))
+        // Bottom full-width draggable Effort slider.
+        let cur_eff = self.runtime_settings.reasoning_effort;
+        let eff_idx = ReasoningEffort::ALL
+            .iter()
+            .position(|e| *e == cur_eff)
+            .unwrap_or(2);
+        let eff_ratio = eff_idx as f32 / (ReasoningEffort::ALL.len() - 1) as f32;
+        let bounds_ref = self.effort_slider_bounds.clone();
+
+        let slider_track = div()
+            .id("effort-slider-track")
+            .w_full()
+            .h(px(22.0))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.effort_slider_dragging = true;
+                    this.set_effort_from_slider_x(ev.position.x.into(), cx);
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _window, _cx| {
+                        let left: f32 = bounds.origin.x.into();
+                        let width: f32 = bounds.size.width.into();
+                        if let Ok(mut guard) = bounds_ref.lock() {
+                            *guard = Some((left + 7.0, (width - 14.0).max(1.0)));
+                        }
+                        bounds
+                    },
+                    move |bounds, _, window, _cx| {
+                        let pad = 7.0f32;
+                        let left: f32 = f32::from(bounds.origin.x) + pad;
+                        let width: f32 = (f32::from(bounds.size.width) - pad * 2.0).max(1.0);
+                        let cy: f32 =
+                            f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                        let track_h = 4.0f32;
+
+                        // Base rail
+                        window.paint_quad(PaintQuad {
+                            bounds: Bounds {
+                                origin: point(px(left), px(cy - track_h * 0.5)),
+                                size: size(px(width), px(track_h)),
+                            },
+                            corner_radii: Corners::all(px(track_h * 0.5)),
+                            background: rgb(theme.border_strong).into(),
+                            border_widths: Edges::default(),
+                            border_color: rgba(0x00000000).into(),
+                            border_style: Default::default(),
+                        });
+
+                        // Filled progress
+                        let fill_w = (width * eff_ratio).max(0.0);
+                        if fill_w > 0.5 {
+                            window.paint_quad(PaintQuad {
+                                bounds: Bounds {
+                                    origin: point(px(left), px(cy - track_h * 0.5)),
+                                    size: size(px(fill_w), px(track_h)),
+                                },
+                                corner_radii: Corners::all(px(track_h * 0.5)),
+                                background: rgb(theme.accent).into(),
+                                border_widths: Edges::default(),
+                                border_color: rgba(0x00000000).into(),
+                                border_style: Default::default(),
+                            });
+                        }
+
+                        // Subtle detent dots
+                        for i in 0..ReasoningEffort::ALL.len() {
+                            let rx =
+                                left + width * (i as f32 / (ReasoningEffort::ALL.len() - 1) as f32);
+                            let dot_r = 2.0f32;
+                            window.paint_quad(PaintQuad {
+                                bounds: Bounds {
+                                    origin: point(px(rx - dot_r), px(cy - dot_r)),
+                                    size: size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                                },
+                                corner_radii: Corners::all(px(dot_r)),
+                                background: rgb(if i <= eff_idx {
+                                    theme.accent
+                                } else {
+                                    theme.text_faint
+                                })
+                                .into(),
+                                border_widths: Edges::default(),
+                                border_color: rgba(0x00000000).into(),
+                                border_style: Default::default(),
+                            });
+                        }
+
+                        // Circular thumb
+                        let tx = left + width * eff_ratio;
+                        let thumb_d = 14.0f32;
+                        window.paint_quad(PaintQuad {
+                            bounds: Bounds {
+                                origin: point(px(tx - thumb_d * 0.5), px(cy - thumb_d * 0.5)),
+                                size: size(px(thumb_d), px(thumb_d)),
+                            },
+                            corner_radii: Corners::all(px(thumb_d * 0.5)),
+                            background: rgb(if eff_idx == 0 {
+                                theme.text_muted
+                            } else {
+                                theme.accent
+                            })
+                            .into(),
+                            border_widths: Edges::all(px(2.0)),
+                            border_color: rgb(theme.surface_overlay).into(),
+                            border_style: Default::default(),
+                        });
+                    },
+                )
+                .size_full(),
+            );
+
+        let tick_labels = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .children(ReasoningEffort::ALL.into_iter().map(|eff| {
+                let sel = eff == cur_eff;
+                let short = match eff {
+                    ReasoningEffort::Medium => "Med",
+                    other => other.label(),
+                };
+                div()
+                    .id(SharedString::from(format!("effort-tick-{}", eff.label())))
+                    .px_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .font_weight(if sel {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if sel {
+                        rgb(theme.text)
+                    } else {
+                        rgb(theme.text_faint)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_reasoning_effort(eff, false, cx);
+                        }),
+                    )
+                    .child(short)
+            }));
+
+        let term_offset = if self.terminal_open {
+            self.terminal_height_px
+        } else {
+            0.0
+        };
+        let body_h = (self.window_height_px - term_offset - 220.0).clamp(150.0, 276.0);
+
+        div()
+            .id("composer-popover-card")
+            .w(px(520.0))
+            .max_w_full()
+            .rounded_xl()
+            .overflow_hidden()
+            .bg(rgb(theme.surface_overlay))
+            .border_1()
+            .border_color(rgb(theme.border_strong))
+            .shadow_2xl()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(px(body_h))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .w(px(164.0))
+                            .flex_shrink_0()
+                            .h_full()
+                            .bg(rgb(theme.sidebar))
+                            .border_r_1()
+                            .border_color(rgb(theme.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .child(left_list)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .p_1p5()
+                                    .border_t_1()
+                                    .border_color(rgb(theme.border_subtle))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("pop-add-provider")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .text_color(rgb(theme.text_muted))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, w, cx| {
+                                                    this.composer_popover = None;
+                                                    this.set_settings_open(
+                                                        Some(SettingsTab::Providers),
+                                                        cx,
+                                                    );
+                                                    this.start_custom_provider_form(w, cx);
+                                                }),
+                                            )
+                                            .child(icon(Icon::Plus, 12.0, theme.text_muted))
+                                            .child("Add provider"),
+                                    )
+                                    .child(
+                                        icon_btn_hover(
+                                            "pop-manage-providers",
+                                            24.0,
+                                            theme.row_hover,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.composer_popover = None;
+                                                this.set_settings_open(
+                                                    Some(SettingsTab::Providers),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(icon(
+                                            Icon::Settings,
+                                            12.5,
+                                            theme.text_muted,
+                                        )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(rgb(theme.border_subtle))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon(Icon::Search, 13.0, theme.text_faint))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(self.model_search_input.clone()),
+                                    )
+                                    .when(searching, |el| {
+                                        el.child(
+                                            icon_btn_hover(
+                                                "pop-model-search-clear",
+                                                18.0,
+                                                theme.row_hover,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, w, cx| {
+                                                    this.model_search_query.clear();
+                                                    this.model_picker_idx = 0;
+                                                    this.model_search_input
+                                                        .update(cx, |i, cx| i.set_text("", w, cx));
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(icon(Icon::X, 11.0, theme.text_muted)),
+                                        )
+                                    }),
+                            )
+                            .child(model_list),
+                    ),
+            )
+            .child(
+                div()
+                    .px_4()
+                    .py_2p5()
+                    .bg(rgb(theme.surface))
+                    .border_t_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text_muted))
+                                    .child("Effort"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if cur_eff == ReasoningEffort::Off {
+                                        rgb(theme.text_faint)
+                                    } else {
+                                        rgb(theme.text)
+                                    })
+                                    .child(cur_eff.label()),
+                            ),
+                    )
+                    .child(slider_track)
+                    .child(tick_labels),
+            )
+    }
+
+    fn render_sandbox_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let current = self.runtime_settings.sandbox_mode;
+        let rows = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(SandboxMode::ALL.into_iter().map(|mode| {
+                let sel = mode == current;
+                let full = mode == SandboxMode::FullAccess;
+                let (ic, dot) = match mode {
+                    SandboxMode::ReadOnly => (Icon::Eye, theme.accent),
+                    SandboxMode::WorktreeOnly => (Icon::Shield, theme.success),
+                    SandboxMode::FullAccess => (Icon::AlertTriangle, theme.warning),
+                };
+                div()
+                    .id(SharedString::from(format!("pop-sandbox-{}", mode.label())))
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .bg(if sel {
+                        rgb(theme.row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.set_sandbox_mode(mode, true, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(icon(ic, 13.0, dot))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if sel {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if full {
+                                        rgb(theme.warning)
+                                    } else {
+                                        rgb(theme.text)
+                                    })
+                                    .child(mode.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(mode.description()),
+                    )
+            }));
+
+        popover_card("composer-popover-card", 312.0, theme)
+            .child(section_heading("SANDBOX MODE", theme))
             .child(rows)
     }
 
@@ -384,9 +1098,18 @@ impl DiveApp {
         trigger: &ActiveTrigger,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let term_offset = if self.terminal_open { 220.0 } else { 0.0 };
-        let img_offset = if self.pending_images.is_empty() { 0.0 } else { 64.0 };
-        let pb = 98.0 + term_offset + img_offset;
+        let theme = self.theme();
+        let term_offset = if self.terminal_open {
+            self.terminal_height_px
+        } else {
+            0.0
+        };
+        let img_offset = if self.pending_images.is_empty() {
+            0.0
+        } else {
+            64.0
+        };
+        let pb = 114.0 + term_offset + img_offset;
 
         let mut list = div()
             .id("composer-ac-scroll")
@@ -398,19 +1121,60 @@ impl DiveApp {
 
         if self.composer_candidates.is_empty() {
             let msg = match trigger.kind {
-                TriggerKind::File if self.effective_project_dir().is_none() => "Attach a project to reference files with @",
-                TriggerKind::File => "No matching project files",
+                TriggerKind::Mention | TriggerKind::Session | TriggerKind::File => {
+                    "No matching sessions or files"
+                }
                 TriggerKind::Skill => "No matching skills",
                 TriggerKind::Command => "No matching commands",
             };
-            list = list.child(div().px_2p5().py_2().text_xs().text_color(rgb(0x6b7280)).child(msg));
+            list = list.child(
+                div()
+                    .px_2p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(msg),
+            );
         } else {
+            let has_both_mention_kinds = trigger.kind == TriggerKind::Mention
+                && self
+                    .composer_candidates
+                    .iter()
+                    .any(|c| c.kind == TriggerKind::Session)
+                && self
+                    .composer_candidates
+                    .iter()
+                    .any(|c| c.kind == TriggerKind::File);
+            let mut prev_kind: Option<TriggerKind> = None;
+
             for (idx, item) in self.composer_candidates.iter().enumerate() {
+                if has_both_mention_kinds && prev_kind != Some(item.kind) {
+                    list = list.child(
+                        div()
+                            .px_2p5()
+                            .pt(if prev_kind.is_some() {
+                                px(6.0)
+                            } else {
+                                px(2.0)
+                            })
+                            .pb(px(2.0))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text_faint))
+                            .child(item.kind.heading()),
+                    );
+                }
+                prev_kind = Some(item.kind);
+
                 let sel = idx == self.composer_selected_idx;
                 let (ic, col) = match item.kind {
-                    TriggerKind::File => (Icon::FileCode, 0x60a5fa),
-                    TriggerKind::Skill => (Icon::Sparkles, 0xc084fc),
-                    TriggerKind::Command => (Icon::CommandIcon, 0x34d399),
+                    TriggerKind::Session => (
+                        Icon::MessageSquare,
+                        if theme.is_dark { 0x62a9bd } else { 0x2a6f82 },
+                    ),
+                    TriggerKind::File | TriggerKind::Mention => (Icon::FileCode, theme.accent),
+                    TriggerKind::Skill => (Icon::Sparkles, 0xa855f7),
+                    TriggerKind::Command => (Icon::Command, 0x10b981),
                 };
                 list = list.child(
                     div()
@@ -420,35 +1184,83 @@ impl DiveApp {
                         .py_1p5()
                         .rounded_md()
                         .cursor_pointer()
-                        .bg(if sel { rgb(0x212636) } else { rgba(0x00000000) })
-                        .hover(|s| s.bg(rgb(0x232838)))
+                        .bg(if sel {
+                            rgb(theme.row_active)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_3()
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| {
-                            cx.stop_propagation();
-                            this.accept_composer_candidate(idx, w, cx);
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, w, cx| {
+                                cx.stop_propagation();
+                                this.accept_composer_candidate(idx, w, cx);
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
+                                .flex_1()
                                 .min_w_0()
                                 .gap_2()
-                                .child(icon(ic, 13.0, col))
-                                .child(div().flex_shrink_0().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xf3f4f6)).child(item.label.clone())),
+                                .child(if let Some(sref) = &item.session_ref {
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(18.0))
+                                        .h(px(16.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(sref.badge_bg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(sref.badge_fg))
+                                        .child(sref.badge_text.clone())
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(icon(ic, 13.0, col))
+                                        .into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if item.session_ref.is_some() {
+                                            rgb(if theme.is_dark { 0x1fa89e } else { 0x0f766e })
+                                        } else {
+                                            rgb(theme.text)
+                                        })
+                                        .child(item.label.clone()),
+                                ),
                         )
                         .when(!item.detail.is_empty(), |el| {
-                            el.child(div().min_w_0().truncate().text_size(px(11.0)).text_color(rgb(0x6b7280)).child(item.detail.clone()))
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(170.0))
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(item.detail.clone()),
+                            )
                         }),
                 );
             }
         }
 
-        let card = popover_card("composer-autocomplete-card", 420.0)
+        let card = popover_card("composer-autocomplete-card", 420.0, theme)
             .p_1p5()
             .max_h(px(280.0))
             .gap_1()
@@ -460,8 +1272,19 @@ impl DiveApp {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x6b7280)).child(trigger.kind.heading()))
-                    .child(div().text_size(px(10.0)).text_color(rgb(0x525866)).child("↑↓ navigate · ⇥ / ↩ select")),
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text_muted))
+                            .child(trigger.kind.heading()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(theme.text_faint))
+                            .child("↑↓ navigate · ⇥ / ↩ select"),
+                    ),
             )
             .child(list);
 
@@ -472,20 +1295,45 @@ impl DiveApp {
             .bottom(px(pb))
             .flex()
             .flex_row()
-            .when(self.sidebar_width_px > 0.5, |el| el.child(div().w(px(self.sidebar_width_px)).flex_shrink_0()))
-            .child(div().flex_1().min_w_0().px_6().child(div().mx_auto().w_full().max_w(px(780.0)).child(card)))
-            .when(self.side_panel_open, |el| el.child(div().w(px(340.0)).flex_shrink_0()))
+            .when(self.sidebar_width_px > 0.5, |el| {
+                el.child(div().w(px(self.sidebar_width_px)).flex_shrink_0())
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_6()
+                    .child(div().mx_auto().w_full().max_w(px(780.0)).child(card)),
+            )
+            .when(self.side_panel_open, |el| {
+                el.child(div().w(px(340.0)).flex_shrink_0())
+            })
     }
 
     pub(super) fn render_project_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         let active_id = self.runtime_settings.active_project_id.clone();
         let no_proj_sel = active_id.is_none();
         let no_proj_count = self.thread_count_for_scope(None);
         let p = anim_progress(self.project_menu_opened_at, 115.0);
 
-        let mut project_rows = div().flex().flex_col().gap_0p5();
+        let max_proj_h = (self.window_height_px - 220.0).max(120.0);
+        let mut project_rows = div()
+            .id("project-rows-scroll")
+            .max_h(px(max_proj_h))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5();
         if self.runtime_settings.projects.is_empty() {
-            project_rows = project_rows.child(div().px_2p5().py_1p5().text_size(px(11.0)).text_color(rgb(0x6b7280)).child("No project folders added yet"));
+            project_rows = project_rows.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme.text_muted))
+                    .child("No project folders added yet"),
+            );
         } else {
             for proj in &self.runtime_settings.projects {
                 let sel = active_id.as_deref() == Some(proj.id.as_str());
@@ -499,14 +1347,23 @@ impl DiveApp {
                         .py_1p5()
                         .rounded_md()
                         .cursor_pointer()
-                        .bg(if sel { rgb(0x212636) } else { rgba(0x00000000) })
-                        .hover(|s| s.bg(rgb(0x232838)))
+                        .bg(if sel {
+                            rgb(theme.row_active)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_project(Some(pid_sel.clone()), cx)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_project(Some(pid_sel.clone()), cx)
+                            }),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -515,15 +1372,36 @@ impl DiveApp {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(Icon::Folder, 13.5, if sel { 0x60a5fa } else { 0x8b92a5 }))
+                                .child(icon(
+                                    Icon::Folder,
+                                    13.5,
+                                    if sel { theme.accent } else { theme.text_muted },
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .child(div().truncate().text_xs().font_weight(if sel { FontWeight::MEDIUM } else { FontWeight::NORMAL }).text_color(rgb(0xf3f4f6)).child(proj.name.clone()))
-                                        .child(div().truncate().text_size(px(10.0)).text_color(rgb(0x6b7280)).child(shorten_home_path(&proj.path))),
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(if sel {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(rgb(theme.text))
+                                                .child(proj.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(theme.text_muted))
+                                                .child(shorten_home_path(&proj.path)),
+                                        ),
                                 ),
                         )
                         .child(
@@ -533,23 +1411,40 @@ impl DiveApp {
                                 .items_center()
                                 .flex_shrink_0()
                                 .gap_1()
-                                .when(count > 0, |el| el.child(div().text_size(px(10.0)).text_color(rgb(0x6b7280)).child(format!("{count}"))))
-                                .when(sel, |el| el.child(icon(Icon::Check, 12.5, 0x60a5fa)))
+                                .when(count > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(theme.text_muted))
+                                            .child(format!("{count}")),
+                                    )
+                                })
+                                .when(sel, |el| el.child(icon(Icon::Check, 12.5, theme.accent)))
                                 .child(
-                                    icon_btn(format!("proj-rm-{}", proj.id), 20.0)
-                                        .hover(|s| s.bg(rgb(0x3a1b20)))
-                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    icon_btn_hover(
+                                        format!("proj-rm-{}", proj.id),
+                                        20.0,
+                                        theme.row_hover,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.remove_project(pid_rm.clone(), cx);
-                                        }))
-                                        .child(icon(Icon::X, 11.0, 0x6b7280)),
+                                        }),
+                                    )
+                                    .child(icon(
+                                        Icon::X,
+                                        11.0,
+                                        theme.text_muted,
+                                    )),
                                 ),
                         ),
                 );
             }
         }
 
-        let card = popover_card("project-switcher-popover", 292.0)
+        let card = popover_card("project-switcher-popover", 292.0, theme)
             .gap_1()
             .child(
                 div()
@@ -559,27 +1454,57 @@ impl DiveApp {
                     .py_1p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(if no_proj_sel { rgb(0x212636) } else { rgba(0x00000000) })
-                    .hover(|s| s.bg(rgb(0x232838)))
+                    .bg(if no_proj_sel {
+                        rgb(theme.row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.select_project(None, cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.select_project(None, cx)),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(icon(Icon::MessageSquare, 13.5, if no_proj_sel { 0x60a5fa } else { 0x8b92a5 }))
+                            .child(icon(
+                                Icon::MessageSquare,
+                                13.5,
+                                if no_proj_sel {
+                                    theme.accent
+                                } else {
+                                    theme.text_muted
+                                },
+                            ))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(div().text_xs().font_weight(if no_proj_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL }).text_color(rgb(0xf3f4f6)).child("No Project"))
-                                    .child(div().text_size(px(10.0)).text_color(rgb(0x6b7280)).child("Chat without a workspace")),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if no_proj_sel {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(theme.text))
+                                            .child("No Project"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(theme.text_muted))
+                                            .child("Chat without a workspace"),
+                                    ),
                             ),
                     )
                     .child(
@@ -588,14 +1513,23 @@ impl DiveApp {
                             .flex_row()
                             .items_center()
                             .gap_1p5()
-                            .when(no_proj_count > 0, |el| el.child(div().text_size(px(10.0)).text_color(rgb(0x6b7280)).child(format!("{no_proj_count}"))))
-                            .when(no_proj_sel, |el| el.child(icon(Icon::Check, 12.5, 0x60a5fa))),
+                            .when(no_proj_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(theme.text_muted))
+                                        .child(format!("{no_proj_count}")),
+                                )
+                            })
+                            .when(no_proj_sel, |el| {
+                                el.child(icon(Icon::Check, 12.5, theme.accent))
+                            }),
                     ),
             )
-            .child(divider())
-            .child(section_heading("PROJECTS"))
+            .child(divider(theme))
+            .child(section_heading("PROJECTS", theme))
             .child(project_rows)
-            .child(divider())
+            .child(divider(theme))
             .child(
                 div()
                     .id("proj-add-folder")
@@ -604,45 +1538,66 @@ impl DiveApp {
                     .py_1p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x202431)))
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
                     .text_xs()
-                    .text_color(rgb(0xd1d5db))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.open_add_project_picker(cx)))
-                    .child(icon(Icon::FolderPlus, 13.5, 0x60a5fa))
+                    .text_color(rgb(theme.text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.open_add_project_picker(cx)),
+                    )
+                    .child(icon(Icon::FolderPlus, 13.5, theme.accent))
                     .child("Add project..."),
             );
 
-        let left_px = if self.sidebar_open { self.sidebar_width_px + 16.0 } else { 80.0 };
+        let left_px = if self.sidebar_open {
+            self.sidebar_width_px + 16.0
+        } else {
+            80.0
+        };
         div()
             .id("project-menu-backdrop")
             .occlude()
             .absolute()
             .inset_0()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.project_menu_open = false;
-                this.project_menu_opened_at = None;
-                cx.notify();
-            }))
-            .child(div().absolute().left(px(left_px)).top(px(48.0 - (1.0 - p) * 6.0)).opacity(p).child(card))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.project_menu_open = false;
+                    this.project_menu_opened_at = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                anchored()
+                    .position(point(px(left_px), px(48.0)))
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(div().opacity(p).child(card)),
+            )
     }
 
-    pub(super) fn render_workspace_card_popover_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_workspace_card_popover_overlay(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let right_px = if self.side_panel_open { 356.0 } else { 16.0 };
         div()
             .id("workspace-card-backdrop")
             .occlude()
             .absolute()
             .inset_0()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.workspace_card_popover_open = false;
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.workspace_card_popover_open = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .absolute()
@@ -658,6 +1613,7 @@ impl DiveApp {
         filename: Option<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = self.theme();
         div()
             .id("image-lightbox-backdrop")
             .occlude()
@@ -669,11 +1625,14 @@ impl DiveApp {
             .flex_col()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.lightbox_image = None;
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.lightbox_image = None;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .id("image-lightbox-card")
@@ -681,9 +1640,9 @@ impl DiveApp {
                     .max_h(px(640.0))
                     .p_2()
                     .rounded_xl()
-                    .bg(rgb(0x12141c))
+                    .bg(rgb(theme.surface_overlay))
                     .border_1()
-                    .border_color(rgba(0xffffff22))
+                    .border_color(rgb(theme.border_strong))
                     .shadow_2xl()
                     .flex()
                     .flex_col()
@@ -697,17 +1656,31 @@ impl DiveApp {
                             .items_center()
                             .justify_between()
                             .gap_4()
-                            .child(div().text_xs().text_color(rgb(0x9ca3af)).child(filename.unwrap_or_else(|| "Image Preview".into())))
                             .child(
-                                icon_btn("image-lightbox-close", 24.0)
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                        this.lightbox_image = None;
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::X, 14.0, 0x9ca3af)),
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(filename.unwrap_or_else(|| "Image Preview".into())),
+                            )
+                            .child(
+                                icon_btn_hover("image-lightbox-close", 24.0, theme.row_hover)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.lightbox_image = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(icon(Icon::X, 14.0, theme.text_muted)),
                             ),
                     )
-                    .child(img(image).max_w(px(920.0)).max_h(px(580.0)).rounded_lg().object_fit(ObjectFit::Contain)),
+                    .child(
+                        img(image)
+                            .max_w(px(920.0))
+                            .max_h(px(580.0))
+                            .rounded_lg()
+                            .object_fit(ObjectFit::Contain),
+                    ),
             )
     }
 }

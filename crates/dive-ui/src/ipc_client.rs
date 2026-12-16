@@ -29,33 +29,52 @@ impl IpcClient {
         }
     }
 
+    pub fn is_socket_ready(&self) -> bool {
+        UnixStream::connect(&self.socket_path).is_ok()
+    }
+
     pub fn call(&self, request: &LocalIpcRequest) -> Result<LocalIpcResponse, String> {
-        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
-            format!(
-                "Daemon offline ({}): {e}",
-                self.socket_path.display()
-            )
-        })?;
+        let mut results = self.call_batch(std::slice::from_ref(request))?;
+        results
+            .pop()
+            .ok_or_else(|| "empty response from daemon".into())
+    }
+
+    /// Execute multiple `LocalIpcRequest`s over a single persistent Unix socket connection.
+    pub fn call_batch(
+        &self,
+        requests: &[LocalIpcRequest],
+    ) -> Result<Vec<LocalIpcResponse>, String> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .map_err(|e| format!("Daemon offline ({}): {e}", self.socket_path.display()))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-        let mut payload =
-            serde_json::to_string(request).map_err(|e| format!("serialize error: {e}"))?;
-        payload.push('\n');
+        let mut payload = String::new();
+        for req in requests {
+            let line = serde_json::to_string(req).map_err(|e| format!("serialize error: {e}"))?;
+            payload.push_str(&line);
+            payload.push('\n');
+        }
         stream
             .write_all(payload.as_bytes())
             .map_err(|e| format!("write error: {e}"))?;
         stream.flush().map_err(|e| format!("flush error: {e}"))?;
 
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read error: {e}"))?;
-        if line.trim().is_empty() {
-            return Err("empty response from daemon".into());
+        let mut responses = Vec::with_capacity(requests.len());
+        for _ in 0..requests.len() {
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .map_err(|e| format!("read error: {e}"))?;
+            if line.trim().is_empty() {
+                return Err("empty response from daemon".into());
+            }
+            let resp = serde_json::from_str(&line).map_err(|e| format!("decode error: {e}"))?;
+            responses.push(resp);
         }
-        serde_json::from_str(&line).map_err(|e| format!("decode error: {e}"))
+        Ok(responses)
     }
 
     /// Execute a streaming IPC request (e.g. `SendPromptStream`), invoking `on_frame` for each
@@ -70,12 +89,8 @@ impl IpcClient {
     where
         F: FnMut(LocalIpcResponse),
     {
-        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
-            format!(
-                "Daemon offline ({}): {e}",
-                self.socket_path.display()
-            )
-        })?;
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .map_err(|e| format!("Daemon offline ({}): {e}", self.socket_path.display()))?;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -109,9 +124,7 @@ impl IpcClient {
                         terminal => return Ok(StreamCallOutcome::Completed(terminal)),
                     }
                 }
-                Err(e)
-                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     if cancel.load(Ordering::Relaxed) {
                         return Ok(StreamCallOutcome::Cancelled);
                     }
@@ -147,12 +160,12 @@ impl IpcClient {
 }
 
 fn find_dive_binary() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("dive");
-            if sibling.exists() {
-                return sibling;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("dive");
+        if sibling.exists() {
+            return sibling;
         }
     }
     PathBuf::from("dive")

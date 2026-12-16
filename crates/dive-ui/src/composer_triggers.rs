@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerKind {
+    Mention,
+    Session,
     File,
     Skill,
     Command,
@@ -11,6 +13,8 @@ pub enum TriggerKind {
 impl TriggerKind {
     pub fn heading(self) -> &'static str {
         match self {
+            TriggerKind::Mention => "SESSIONS & FILES",
+            TriggerKind::Session => "SESSIONS",
             TriggerKind::File => "FILES",
             TriggerKind::Skill => "SKILLS",
             TriggerKind::Command => "COMMANDS",
@@ -41,7 +45,7 @@ pub fn parse_active_trigger(text: &str) -> Option<ActiveTrigger> {
 
     match prefix {
         '@' => Some(ActiveTrigger {
-            kind: TriggerKind::File,
+            kind: TriggerKind::Mention,
             query,
             token_start,
         }),
@@ -113,22 +117,22 @@ fn parse_skill_markdown(dir_name: &str, raw: &str) -> SkillEntry {
     let mut description = String::new();
     let mut body = raw.trim();
 
-    if let Some(rest) = body.strip_prefix("---") {
-        if let Some(end_idx) = rest.find("\n---") {
-            let fm = &rest[..end_idx];
-            for line in fm.lines() {
-                if let Some((k, v)) = line.split_once(':') {
-                    let k = k.trim();
-                    let v = v.trim().trim_matches('"').trim_matches('\'');
-                    if k == "name" && !v.is_empty() {
-                        name = v.to_string();
-                    } else if k == "description" && !v.is_empty() {
-                        description = v.to_string();
-                    }
+    if let Some(rest) = body.strip_prefix("---")
+        && let Some(end_idx) = rest.find("\n---")
+    {
+        let fm = &rest[..end_idx];
+        for line in fm.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim().trim_matches('"').trim_matches('\'');
+                if k == "name" && !v.is_empty() {
+                    name = v.to_string();
+                } else if k == "description" && !v.is_empty() {
+                    description = v.to_string();
                 }
             }
-            body = rest[end_idx + 4..].trim();
         }
+        body = rest[end_idx + 4..].trim();
     }
 
     if description.is_empty() {
@@ -199,16 +203,13 @@ pub fn expand_skills_in_prompt(prompt: &str, skills: &[SkillEntry]) -> String {
     let mut seen = HashSet::new();
     for token in prompt.split_whitespace() {
         if let Some(rest) = token.strip_prefix('$') {
-            let cleaned = rest.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
-            if !cleaned.is_empty() {
-                if let Some(skill) = skills
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(cleaned))
-                {
-                    if seen.insert(skill.name.to_ascii_lowercase()) {
-                        matched.push(skill);
-                    }
-                }
+            let cleaned =
+                rest.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+            if !cleaned.is_empty()
+                && let Some(skill) = skills.iter().find(|s| s.name.eq_ignore_ascii_case(cleaned))
+                && seen.insert(skill.name.to_ascii_lowercase())
+            {
+                matched.push(skill);
             }
         }
     }
@@ -321,13 +322,13 @@ pub fn collect_project_files(root: &Path) -> Vec<String> {
                 if !IGNORED_DIRS.iter().any(|&ig| ig == file_name) {
                     stack.push(path);
                 }
-            } else if path.is_file() {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    out.push(rel.to_string_lossy().into_owned());
-                    if out.len() >= MAX_FILES {
-                        out.sort();
-                        return out;
-                    }
+            } else if path.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().into_owned());
+                if out.len() >= MAX_FILES {
+                    out.sort();
+                    return out;
                 }
             }
         }
@@ -337,56 +338,171 @@ pub fn collect_project_files(root: &Path) -> Vec<String> {
 }
 
 #[derive(Debug, Clone)]
+pub struct SessionCandidateInput {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub badge_text: String,
+    pub badge_bg: u32,
+    pub badge_fg: u32,
+    pub same_project: bool,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionRefMeta {
+    pub raw_token: String,
+    pub title: String,
+    pub badge_text: String,
+    pub badge_bg: u32,
+    pub badge_fg: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct CompletionCandidate {
     pub kind: TriggerKind,
     pub label: String,
     pub detail: String,
     pub insert_text: String,
     pub slash_cmd: Option<SlashCommand>,
+    pub session_ref: Option<SessionRefMeta>,
+}
+
+/// Find every `@session:<hex_prefix_or_uuid>` occurrence in `text` with its exact byte range.
+pub fn find_session_ref_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = b"@session:";
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let start = i + needle.len();
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_hexdigit() || bytes[end] == b'-')
+                && end - start < 36
+            {
+                end += 1;
+            }
+            let raw = lower[start..end].trim_end_matches('-');
+            if raw.len() >= 6 {
+                let trimmed_end = start + raw.len();
+                out.push((i..trimmed_end, raw.to_string()));
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 pub fn build_candidates(
     trigger: &ActiveTrigger,
     files: &[String],
+    sessions: &[SessionCandidateInput],
     skills: &[SkillEntry],
 ) -> Vec<CompletionCandidate> {
-    let q = trigger.query.to_ascii_lowercase();
+    let q = trigger.query.to_lowercase();
     match trigger.kind {
-        TriggerKind::File => {
-            let mut scored: Vec<(u8, &String)> = files
+        TriggerKind::Mention | TriggerKind::Session | TriggerKind::File => {
+            let (sessions_only, session_q) = if let Some(rest) = q.strip_prefix("session:") {
+                (true, rest)
+            } else {
+                (false, q.as_str())
+            };
+
+            let mut matched_sessions: Vec<(u8, usize, &SessionCandidateInput)> = sessions
                 .iter()
-                .filter_map(|path| {
-                    let lower = path.to_ascii_lowercase();
-                    let basename = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-                    if q.is_empty() {
-                        Some((2, path))
-                    } else if basename.starts_with(&q) {
-                        Some((0, path))
-                    } else if lower.contains(&q) {
-                        Some((1, path))
+                .enumerate()
+                .filter_map(|(idx, s)| {
+                    let title_lower = s.title.to_lowercase();
+                    let id_lower = s.id.to_ascii_lowercase();
+                    if session_q.is_empty() {
+                        let rank = if s.same_project && !s.archived {
+                            0
+                        } else if !s.archived {
+                            1
+                        } else {
+                            2
+                        };
+                        Some((rank, idx, s))
+                    } else if id_lower.starts_with(session_q) || title_lower.starts_with(session_q)
+                    {
+                        Some((0, idx, s))
+                    } else if title_lower.contains(session_q) || id_lower.contains(session_q) {
+                        Some((if s.archived { 2 } else { 1 }, idx, s))
                     } else {
                         None
                     }
                 })
                 .collect();
-            scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())));
-            scored
-                .into_iter()
-                .take(10)
-                .map(|(_, path)| {
-                    let (dir, file) = match path.rsplit_once('/') {
-                        Some((d, f)) => (d.to_string(), f.to_string()),
-                        None => (String::new(), path.clone()),
-                    };
-                    CompletionCandidate {
-                        kind: TriggerKind::File,
-                        label: file,
-                        detail: dir,
-                        insert_text: format!("@{path} "),
-                        slash_cmd: None,
-                    }
-                })
-                .collect()
+            matched_sessions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            let mut matched_files: Vec<(u8, &String)> = if sessions_only {
+                Vec::new()
+            } else {
+                files
+                    .iter()
+                    .filter_map(|path| {
+                        let lower = path.to_ascii_lowercase();
+                        let basename = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+                        if q.is_empty() {
+                            Some((2, path))
+                        } else if basename.starts_with(&q) {
+                            Some((0, path))
+                        } else if lower.contains(&q) {
+                            Some((1, path))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            matched_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())));
+
+            let session_limit = if sessions_only || matched_files.is_empty() {
+                10
+            } else {
+                5
+            };
+            let file_limit = if matched_sessions.is_empty() { 10 } else { 7 };
+
+            let mut out = Vec::with_capacity(session_limit + file_limit);
+            for (_, _, s) in matched_sessions.into_iter().take(session_limit) {
+                let short_id = &s.id[..s.id.len().min(8)];
+                let raw_token = format!("@session:{short_id}");
+                out.push(CompletionCandidate {
+                    kind: TriggerKind::Session,
+                    label: s.title.clone(),
+                    detail: s.detail.clone(),
+                    insert_text: format!("{raw_token} "),
+                    slash_cmd: None,
+                    session_ref: Some(SessionRefMeta {
+                        raw_token,
+                        title: s.title.clone(),
+                        badge_text: s.badge_text.clone(),
+                        badge_bg: s.badge_bg,
+                        badge_fg: s.badge_fg,
+                    }),
+                });
+            }
+            for (_, path) in matched_files.into_iter().take(file_limit) {
+                let (dir, file) = match path.rsplit_once('/') {
+                    Some((d, f)) => (d.to_string(), f.to_string()),
+                    None => (String::new(), path.clone()),
+                };
+                out.push(CompletionCandidate {
+                    kind: TriggerKind::File,
+                    label: file,
+                    detail: dir,
+                    insert_text: format!("@{path} "),
+                    slash_cmd: None,
+                    session_ref: None,
+                });
+            }
+            out
         }
         TriggerKind::Skill => skills
             .iter()
@@ -402,6 +518,7 @@ pub fn build_candidates(
                 detail: s.description.clone(),
                 insert_text: format!("${} ", s.name),
                 slash_cmd: None,
+                session_ref: None,
             })
             .collect(),
         TriggerKind::Command => SlashCommand::ALL
@@ -418,14 +535,10 @@ pub fn build_candidates(
                 detail: c.description().into(),
                 insert_text: format!("/{}", c.name()),
                 slash_cmd: Some(c),
+                session_ref: None,
             })
             .collect(),
     }
-}
-
-pub fn apply_completion(text: &str, token_start: usize, insert_text: &str) -> String {
-    let prefix = &text[..token_start.min(text.len())];
-    format!("{prefix}{insert_text}")
 }
 
 #[cfg(test)]
@@ -435,7 +548,7 @@ mod tests {
     #[test]
     fn parses_file_skill_and_slash_triggers() {
         let f = parse_active_trigger("check @crates/dive").unwrap();
-        assert_eq!(f.kind, TriggerKind::File);
+        assert_eq!(f.kind, TriggerKind::Mention);
         assert_eq!(f.query, "crates/dive");
         assert_eq!(f.token_start, 6);
 
@@ -451,6 +564,32 @@ mod tests {
         assert!(parse_active_trigger("path a/b").is_none());
         // Trailing space closes trigger.
         assert!(parse_active_trigger("@Cargo.toml ").is_none());
+
+        // Session candidates match by Chinese title or UUID prefix and carry inline badge metadata.
+        let sessions = vec![SessionCandidateInput {
+            id: "51e58571-5192-4b0b-918b-bbb821395e7f".into(),
+            title: "Harness compact 上下文分析".into(),
+            detail: "dive · 51e58571".into(),
+            badge_text: "DE".into(),
+            badge_bg: 0x3a3216,
+            badge_fg: 0xfacc15,
+            same_project: true,
+            archived: false,
+        }];
+        let files = vec!["crates/dive-harness/src/context.rs".into()];
+        let trig = parse_active_trigger("看看 @compact").unwrap();
+        let cands = build_candidates(&trig, &files, &sessions, &[]);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].kind, TriggerKind::Session);
+        assert_eq!(
+            cands[0].session_ref.as_ref().unwrap().raw_token,
+            "@session:51e58571"
+        );
+
+        let spans = find_session_ref_spans("帮我看@session:51e58571和 @session:04687d8a-49e7");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].1, "51e58571");
+        assert_eq!(spans[1].1, "04687d8a-49e7");
     }
 
     #[test]

@@ -19,17 +19,16 @@
 
 - **Layer 0 (Contracts, zero heavy deps)**
   - `dive-proto`: Domain types (`WhaleId`, `OceanId`, `IslandEndpoint`, `Thread`, `Turn`, `Event`, `Capability`, `Presence`, RPC messages, ALPN constants).
-- **Layer 1 (Infrastructure primitives — depend ONLY on `dive-proto`, never on each other)**
-  - `dive-net`: P2P networking via `iroh` + `iroh-gossip` with custom `Island` relay support.
-  - `dive-auth`: Ed25519 identity, signed Ocean invite tokens, zero-trust ACL policy gate, host approval state machine.
-  - `dive-sandbox`: Execution isolation (`SandboxRunner` trait, path confinement to worktree, env secret scrubbing, OS sandbox backends).
-  - `dive-workspace`: Git worktree lifecycle, diff generation, file watching.
-  - `dive-llm`: DeepSeek-native model provider (`reasoning_content` management, prefix-cache stabilization, tool-call JSON repair, Inference Pool routing).
-  - `dive-store`: SQLite append-only event log, peer state, audit trail.
-- **Layer 2 (Core orchestration — pure logic, trait-injected, no direct OS/network I/O)**
-  - `dive-harness`: Agent loop, tool registry, MCP client, multi-worktree Pod concurrency.
+- **Layer 1 (Infrastructure primitives — depend at most on `dive-proto`, never on each other)**
+  - `dive-net`: P2P networking via `iroh` + `iroh-gossip` with custom `Island` relay support and bounded RPC timeouts.
+  - `dive-auth`: Ed25519 identity, signed Ocean invite tokens, zero-trust ACL policy gate (capability + repo scope), host approval state machine.
+  - `dive-sandbox`: Execution isolation (`SandboxRunner` trait, symlink-safe worktree path confinement, env secret scrubbing, `LocalProcessSandbox`).
+  - `dive-llm`: Multi-protocol model provider (OpenAI/DeepSeek + Anthropic Messages, `reasoning_content` management, prefix-cache stabilization, tool-call JSON repair, SSE streaming).
+  - `dive-store`: SQLite WAL append-only event log, thread lifecycle, audit trail.
+- **Layer 2 (Core orchestration — trait-injected agent loop & sandbox-confined tools)**
+  - `dive-harness`: Agent loop, tool registry, optional `ToolAuthorizer` host-approval hook, built-in workspace tools constrained by `SandboxPolicy` + `SandboxRunner`.
 - **Layer 3 (Runtime assembly)**
-  - `dive-server`: Whale daemon assembling Layers 0–2. **Security invariant**: all remote `dive-net` traffic MUST pass through `dive-auth` before reaching `dive-llm`, `dive-workspace`, `dive-sandbox`, or `dive-harness`.
+  - `dive-server`: Whale daemon assembling Layers 0–2 (`config`, `rpc`, `local_ipc`, `ipc`). **Security invariant**: all remote `dive-net` traffic MUST pass through `dive-auth` before reaching `dive-llm`, `dive-sandbox`, `dive-store`, or `dive-harness`.
   - `dive-island`: Lightweight standalone relay node (`iroh-relay`) that forwards E2E-encrypted traffic without visibility into payloads.
 - **Layer 4 (Thin clients — communicate with `dive-server` exclusively via `dive-proto`)**
   - `dive-cli`: CLI entrypoint (`dive up`, `dive island`, `dive ocean create|join`, `dive status`).

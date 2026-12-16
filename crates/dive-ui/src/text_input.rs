@@ -1,9 +1,10 @@
+use crate::appearance::ThemePalette;
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, ElementId,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, Corners, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, Image, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla, point, prelude::*, px,
+    FontWeight, GlobalElementId, Image, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
+    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px,
     relative, rgb, rgba, size,
 };
 use std::ops::Range;
@@ -88,7 +89,11 @@ pub fn bind_input_keys(cx: &mut App) {
         KeyBinding::new("up", NavUp, Some("DiveTextInput")),
         KeyBinding::new("down", NavDown, Some("DiveTextInput")),
         KeyBinding::new("tab", NavTab, Some("DiveTextInput")),
-        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some("DiveTextInput")),
+        KeyBinding::new(
+            "ctrl-cmd-space",
+            ShowCharacterPalette,
+            Some("DiveTextInput"),
+        ),
     ]);
 }
 
@@ -132,15 +137,83 @@ fn is_image_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Horizontal spacer reserved at the start of an inline mention for its rounded monogram badge.
+pub const INLINE_BADGE_SPACER: &str = "\u{2003}\u{2002}";
+
+/// Atomic inline mention displayed directly inside [`TextInput`] (e.g. `[DE] Session Title`)
+/// while serializing back to `raw_token` (`@session:<id>`) on submit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineMention {
+    pub range: Range<usize>,
+    pub raw_token: String,
+    pub badge_text: String,
+    pub badge_bg: u32,
+    pub badge_fg: u32,
+    pub text_color: u32,
+}
+
+/// Paints a crisp compact rounded monogram badge (e.g. `[DE]`) aligned with a text line.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_inline_monogram_badge(
+    origin_x: Pixels,
+    line_top: Pixels,
+    line_height: Pixels,
+    badge_text: &str,
+    badge_bg: u32,
+    badge_fg: u32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let badge_w = px(18.0);
+    let badge_h = px(16.0);
+    let badge_y = line_top + (line_height - badge_h) / 2.0;
+    let badge_bounds = Bounds {
+        origin: point(origin_x, badge_y),
+        size: size(badge_w, badge_h),
+    };
+    let mut quad = fill(badge_bounds, rgb(badge_bg));
+    quad.corner_radii = Corners::all(px(4.0));
+    window.paint_quad(quad);
+
+    let mut font = window.text_style().font();
+    font.weight = FontWeight::BOLD;
+    let shaped = window.text_system().shape_line(
+        SharedString::from(badge_text.to_string()),
+        px(9.0),
+        &[TextRun {
+            len: badge_text.len(),
+            font,
+            color: rgb(badge_fg).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }],
+        None,
+    );
+    let glyph_h = px(11.0);
+    let tx = badge_bounds.left() + (badge_w - shaped.width) / 2.0;
+    let ty = badge_bounds.top() + (badge_h - glyph_h) / 2.0;
+    let _ = shaped.paint(
+        point(tx, ty),
+        glyph_h,
+        gpui::TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
 #[derive(Debug, Clone)]
 struct EditSnapshot {
     content: SharedString,
     selected_range: Range<usize>,
+    inline_mentions: Vec<InlineMention>,
 }
 
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
+    inline_mentions: Vec<InlineMention>,
     placeholder: SharedString,
     borderless: bool,
     compact: bool,
@@ -154,6 +227,11 @@ pub struct TextInput {
     is_selecting: bool,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
+    text_color_rgb: u32,
+    placeholder_color_rgb: u32,
+    bg_color_rgb: u32,
+    border_color_rgb: u32,
+    focus_color_rgb: u32,
 }
 
 impl EventEmitter<InputSubmitEvent> for TextInput {}
@@ -166,6 +244,7 @@ impl TextInput {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
+            inline_mentions: Vec::new(),
             placeholder: placeholder.into(),
             borderless: false,
             compact: false,
@@ -179,7 +258,21 @@ impl TextInput {
             is_selecting: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            text_color_rgb: 0xf3f4f6,
+            placeholder_color_rgb: 0x6b7280,
+            bg_color_rgb: 0x13151c,
+            border_color_rgb: 0x262936,
+            focus_color_rgb: 0x38bdf8,
         }
+    }
+
+    pub fn apply_theme(&mut self, palette: ThemePalette, cx: &mut Context<Self>) {
+        self.text_color_rgb = palette.text;
+        self.placeholder_color_rgb = palette.text_muted;
+        self.bg_color_rgb = palette.input_bg;
+        self.border_color_rgb = palette.border;
+        self.focus_color_rgb = palette.accent;
+        cx.notify();
     }
 
     pub fn borderless(mut self) -> Self {
@@ -201,6 +294,122 @@ impl TextInput {
         self.content.to_string()
     }
 
+    /// Returns the wire-ready text with every inline mention substituted back to its raw token
+    /// (e.g. `@session:df41f16e`).
+    pub fn resolved_text(&self) -> String {
+        if self.inline_mentions.is_empty() {
+            return self.content.to_string();
+        }
+        let s = self.content.as_ref();
+        let mut sorted = self.inline_mentions.clone();
+        sorted.sort_by_key(|m| m.range.start);
+        let mut out = String::with_capacity(s.len());
+        let mut pos = 0usize;
+        for m in sorted {
+            if m.range.start >= pos && m.range.end <= s.len() {
+                out.push_str(&s[pos..m.range.start]);
+                out.push_str(&m.raw_token);
+                pos = m.range.end;
+            }
+        }
+        if pos < s.len() {
+            out.push_str(&s[pos..]);
+        }
+        out
+    }
+
+    /// Replaces `[token_start..cursor]` with an atomic inline mention (`[DE] Session Title `)
+    /// right where the user typed `@...`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_inline_mention(
+        &mut self,
+        token_start: usize,
+        raw_token: String,
+        label: &str,
+        badge_text: String,
+        badge_bg: u32,
+        badge_fg: u32,
+        text_color: u32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = token_start.min(self.content.len());
+        let end = self.cursor_offset().max(start).min(self.content.len());
+        let display_token = format!("{INLINE_BADGE_SPACER}{label}");
+        let inserted = format!("{display_token} ");
+
+        self.push_undo();
+        self.adjust_mentions_for_edit(start..end, inserted.len());
+        let mut next = String::with_capacity(self.content.len() + inserted.len());
+        next.push_str(&self.content[..start]);
+        next.push_str(&inserted);
+        next.push_str(&self.content[end..]);
+        self.content = next.into();
+
+        self.inline_mentions.push(InlineMention {
+            range: start..(start + display_token.len()),
+            raw_token,
+            badge_text,
+            badge_bg,
+            badge_fg,
+            text_color,
+        });
+        self.inline_mentions.sort_by_key(|m| m.range.start);
+
+        let caret = start + inserted.len();
+        self.selected_range = caret..caret;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputChangedEvent {
+            text: self.content.to_string(),
+        });
+        cx.notify();
+    }
+
+    fn adjust_mentions_for_edit(&mut self, replaced: Range<usize>, inserted_len: usize) {
+        let delta = inserted_len as isize - (replaced.end as isize - replaced.start as isize);
+        self.inline_mentions.retain_mut(|m| {
+            if m.range.end <= replaced.start {
+                return true;
+            }
+            if m.range.start >= replaced.end {
+                m.range.start = (m.range.start as isize + delta).max(0) as usize;
+                m.range.end = (m.range.end as isize + delta).max(0) as usize;
+                return true;
+            }
+            false
+        });
+    }
+
+    /// Replaces `[start..cursor]` with plain text while keeping existing inline mentions intact.
+    pub fn replace_from(
+        &mut self,
+        start: usize,
+        replacement: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = start.min(self.content.len());
+        let e = self.cursor_offset().max(s).min(self.content.len());
+        self.push_undo();
+        self.adjust_mentions_for_edit(s..e, replacement.len());
+        let mut next = String::with_capacity(self.content.len() + replacement.len());
+        next.push_str(&self.content[..s]);
+        next.push_str(replacement);
+        next.push_str(&self.content[e..]);
+        self.content = next.into();
+        let caret = s + replacement.len();
+        self.selected_range = caret..caret;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputChangedEvent {
+            text: self.content.to_string(),
+        });
+        cx.notify();
+    }
+
     pub fn set_text(
         &mut self,
         text: impl Into<SharedString>,
@@ -211,6 +420,7 @@ impl TextInput {
         let len = s.len();
         self.push_undo();
         self.content = s;
+        self.inline_mentions.clear();
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -222,13 +432,18 @@ impl TextInput {
         let s: SharedString = text.into();
         let len = s.len();
         self.content = s;
+        self.inline_mentions.clear();
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
         cx.notify();
     }
 
-    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
         self.placeholder = placeholder.into();
         cx.notify();
     }
@@ -238,6 +453,7 @@ impl TextInput {
             self.push_undo();
         }
         self.content = "".into();
+        self.inline_mentions.clear();
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -253,6 +469,7 @@ impl TextInput {
         self.undo_stack.push(EditSnapshot {
             content: self.content.clone(),
             selected_range: self.selected_range.clone(),
+            inline_mentions: self.inline_mentions.clone(),
         });
         if self.undo_stack.len() > 100 {
             self.undo_stack.remove(0);
@@ -265,9 +482,11 @@ impl TextInput {
             self.redo_stack.push(EditSnapshot {
                 content: self.content.clone(),
                 selected_range: self.selected_range.clone(),
+                inline_mentions: self.inline_mentions.clone(),
             });
             self.content = prev.content;
             self.selected_range = prev.selected_range;
+            self.inline_mentions = prev.inline_mentions;
             self.selection_reversed = false;
             self.marked_range = None;
             window.notify_text_input_changed(&self.focus_handle);
@@ -283,9 +502,11 @@ impl TextInput {
             self.undo_stack.push(EditSnapshot {
                 content: self.content.clone(),
                 selected_range: self.selected_range.clone(),
+                inline_mentions: self.inline_mentions.clone(),
             });
             self.content = next.content;
             self.selected_range = next.selected_range;
+            self.inline_mentions = next.inline_mentions;
             self.selection_reversed = false;
             self.marked_range = None;
             window.notify_text_input_changed(&self.focus_handle);
@@ -297,7 +518,7 @@ impl TextInput {
     }
 
     fn submit(&mut self, _: &Submit, _window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.content.trim().to_string();
+        let text = self.resolved_text().trim().to_string();
         if !text.is_empty() || self.allow_empty_submit {
             cx.emit(InputSubmitEvent { text });
         }
@@ -338,7 +559,11 @@ impl TextInput {
     }
 
     fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.previous_word_boundary(self.cursor_offset()), window, cx);
+        self.move_to(
+            self.previous_word_boundary(self.cursor_offset()),
+            window,
+            cx,
+        );
     }
 
     fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
@@ -408,8 +633,20 @@ impl TextInput {
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            let prev = self.previous_boundary(self.cursor_offset());
-            if self.cursor_offset() == prev {
+            let cur = self.cursor_offset();
+            if let Some(m) = self
+                .inline_mentions
+                .iter()
+                .find(|m| cur > m.range.start && cur <= m.range.end)
+                .cloned()
+            {
+                self.selected_range = m.range.start..m.range.end;
+                self.selection_reversed = false;
+                self.replace_text_in_range(None, "", window, cx);
+                return;
+            }
+            let prev = self.previous_boundary(cur);
+            if cur == prev {
                 return;
             }
             self.select_to(prev, window, cx)
@@ -419,8 +656,20 @@ impl TextInput {
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            let next = self.next_boundary(self.cursor_offset());
-            if self.cursor_offset() == next {
+            let cur = self.cursor_offset();
+            if let Some(m) = self
+                .inline_mentions
+                .iter()
+                .find(|m| cur >= m.range.start && cur < m.range.end)
+                .cloned()
+            {
+                self.selected_range = m.range.start..m.range.end;
+                self.selection_reversed = false;
+                self.replace_text_in_range(None, "", window, cx);
+                return;
+            }
+            let next = self.next_boundary(cur);
+            if cur == next {
                 return;
             }
             self.select_to(next, window, cx)
@@ -589,7 +838,20 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left() + self.last_scroll_x)
+        let raw = line.closest_index_for_x(position.x - bounds.left() + self.last_scroll_x);
+        if let Some(m) = self
+            .inline_mentions
+            .iter()
+            .find(|m| raw > m.range.start && raw < m.range.end)
+        {
+            let mid = (m.range.start + m.range.end) / 2;
+            return if raw < mid {
+                m.range.start
+            } else {
+                m.range.end
+            };
+        }
+        raw
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -641,6 +903,13 @@ impl TextInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
+        if let Some(m) = self
+            .inline_mentions
+            .iter()
+            .find(|m| offset > m.range.start && offset <= m.range.end)
+        {
+            return m.range.start;
+        }
         self.content
             .grapheme_indices(true)
             .rev()
@@ -649,6 +918,13 @@ impl TextInput {
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
+        if let Some(m) = self
+            .inline_mentions
+            .iter()
+            .find(|m| offset >= m.range.start && offset < m.range.end)
+        {
+            return m.range.end;
+        }
         self.content
             .grapheme_indices(true)
             .find_map(|(idx, _)| (idx > offset).then_some(idx))
@@ -762,6 +1038,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
 
         self.push_undo();
+        self.adjust_mentions_for_edit(range.clone(), new_text.len());
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -789,6 +1066,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        self.adjust_mentions_for_edit(range.clone(), new_text.len());
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -876,6 +1154,7 @@ struct PrepaintState {
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
     scroll_x: Pixels,
+    badges: Vec<(Pixels, String, u32, u32)>,
 }
 
 impl Element for TextElement {
@@ -919,12 +1198,15 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(215. / 360., 0.25, 0.55, 0.65))
+            (
+                input.placeholder.clone(),
+                rgb(input.placeholder_color_rgb).into(),
+            )
         } else {
             (content, style.color)
         };
 
-        let run = TextRun {
+        let base_run = TextRun {
             len: display_text.len(),
             font: style.font(),
             color: text_color,
@@ -932,31 +1214,60 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
-            vec![
-                TextRun {
-                    len: marked_range.start,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: marked_range.end - marked_range.start,
-                    underline: Some(UnderlineStyle {
-                        color: Some(run.color),
+        let runs: Vec<TextRun> = if input.content.is_empty() {
+            vec![base_run]
+        } else {
+            let mut cuts = vec![0usize, display_text.len()];
+            for m in &input.inline_mentions {
+                if m.range.start < m.range.end && m.range.end <= display_text.len() {
+                    cuts.push(m.range.start);
+                    cuts.push(m.range.end);
+                }
+            }
+            if let Some(mr) = input.marked_range.as_ref()
+                && mr.start < mr.end
+                && mr.end <= display_text.len()
+            {
+                cuts.push(mr.start);
+                cuts.push(mr.end);
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+
+            let mut built = Vec::new();
+            for win in cuts.windows(2) {
+                let (s, e) = (win[0], win[1]);
+                if e <= s {
+                    continue;
+                }
+                let mut r = TextRun {
+                    len: e - s,
+                    ..base_run.clone()
+                };
+                if let Some(m) = input
+                    .inline_mentions
+                    .iter()
+                    .find(|m| s >= m.range.start && e <= m.range.end)
+                {
+                    r.color = rgb(m.text_color).into();
+                }
+                if let Some(mr) = input.marked_range.as_ref()
+                    && s >= mr.start
+                    && e <= mr.end
+                {
+                    r.underline = Some(UnderlineStyle {
+                        color: Some(r.color),
                         thickness: px(1.0),
                         wavy: false,
-                    }),
-                    ..run.clone()
-                },
-                TextRun {
-                    len: display_text.len() - marked_range.end,
-                    ..run
-                },
-            ]
-            .into_iter()
-            .filter(|r| r.len > 0)
-            .collect()
-        } else {
-            vec![run]
+                    });
+                }
+                built.push(r);
+            }
+            if built.is_empty() {
+                vec![base_run]
+            } else {
+                built
+            }
         };
 
         let font_size = style.font_size.to_pixels(window.rem_size());
@@ -976,6 +1287,24 @@ impl Element for TextElement {
             px(0.)
         };
 
+        let badges: Vec<(Pixels, String, u32, u32)> = if input.content.is_empty() {
+            Vec::new()
+        } else {
+            input
+                .inline_mentions
+                .iter()
+                .filter(|m| m.range.start < input.content.len())
+                .map(|m| {
+                    (
+                        bounds.left() + line.x_for_index(m.range.start) - scroll_x,
+                        m.badge_text.clone(),
+                        m.badge_bg,
+                        m.badge_fg,
+                    )
+                })
+                .collect()
+        };
+
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -984,20 +1313,20 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos - scroll_x, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(0x38bdf8),
+                    rgb(input.focus_color_rgb),
                 )),
             )
         } else {
             let sel_start = (line.x_for_index(selected_range.start) - scroll_x).max(px(0.));
-            let sel_end = (line.x_for_index(selected_range.end) - scroll_x)
-                .clamp(px(0.), bounds.size.width);
+            let sel_end =
+                (line.x_for_index(selected_range.end) - scroll_x).clamp(px(0.), bounds.size.width);
             (
                 Some(fill(
                     Bounds::from_corners(
                         point(bounds.left() + sel_start, bounds.top()),
                         point(bounds.left() + sel_end, bounds.bottom()),
                     ),
-                    rgba(0x38bdf844),
+                    rgba((input.focus_color_rgb << 8) | 0x44),
                 )),
                 None,
             )
@@ -1008,6 +1337,7 @@ impl Element for TextElement {
             cursor,
             selection,
             scroll_x,
+            badges,
         }
     }
 
@@ -1032,14 +1362,27 @@ impl Element for TextElement {
         }
         let line = prepaint.line.take().unwrap();
         let scroll_x = prepaint.scroll_x;
+        let line_h = window.line_height();
         let _ = line.paint(
             point(bounds.origin.x - scroll_x, bounds.origin.y),
-            window.line_height(),
+            line_h,
             gpui::TextAlign::Left,
             None,
             window,
             cx,
         );
+        for (bx, btext, bbg, bfg) in &prepaint.badges {
+            paint_inline_monogram_badge(
+                *bx,
+                bounds.origin.y,
+                line_h,
+                btext,
+                *bbg,
+                *bfg,
+                window,
+                cx,
+            );
+        }
 
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
@@ -1098,7 +1441,7 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .text_color(rgb(0xf3f4f6));
+            .text_color(rgb(self.text_color_rgb));
 
         let base = if self.compact {
             base.text_xs().line_height(px(18.))
@@ -1114,9 +1457,13 @@ impl Render for TextInput {
             }
         } else {
             base.rounded_lg()
-                .bg(rgb(0x13151c))
+                .bg(rgb(self.bg_color_rgb))
                 .border_1()
-                .border_color(if focused { rgb(0x3b82f6) } else { rgb(0x262936) })
+                .border_color(if focused {
+                    rgb(self.focus_color_rgb)
+                } else {
+                    rgb(self.border_color_rgb)
+                })
                 .px_3()
                 .py_2()
                 .child(TextElement { input: cx.entity() })

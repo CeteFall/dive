@@ -15,15 +15,15 @@ An open-source, multiplayer-native coding agent harness designed for **DeepSeek*
 Layer 4 (Thin Clients):   dive-cli, dive-ui (GPUI)
 Layer 3 (Runtime):        dive-server, dive-island
 Layer 2 (Orchestration):  dive-harness
-Layer 1 (Primitives):     dive-net | dive-auth | dive-sandbox | dive-workspace | dive-llm | dive-store
+Layer 1 (Primitives):     dive-net | dive-auth | dive-sandbox | dive-llm | dive-store
 Layer 0 (Contracts):      dive-proto
 ```
 
 ## Quick Start
 
 ```bash
-# Run all unit and end-to-end Island + Ocean integration tests (22 tests)
-cargo test
+# Run all unit and end-to-end Island + Ocean integration tests
+cargo test --workspace
 
 # Run a standalone zero-knowledge Island relay
 cargo run -p dive-cli -- island --bind 127.0.0.1:3340

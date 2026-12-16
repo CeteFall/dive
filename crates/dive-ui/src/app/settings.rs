@@ -1,6 +1,7 @@
 use super::helpers::*;
-use super::ui_kit::{icon_btn, pill_switch, settings_card};
+use super::ui_kit::{icon_btn_hover, pill_switch, settings_card};
 use super::*;
+use crate::appearance::{FontTarget, ThemeMode, ThemePreset, filter_system_fonts};
 use crate::icons::{Icon, icon, icon_rotated};
 use crate::keybindings::{KeybindingAction, format_keystroke_display};
 use dive_proto::{
@@ -8,38 +9,44 @@ use dive_proto::{
     SandboxMode, WhaleActivity, builtin_provider_presets, find_provider_preset,
 };
 use gpui::{
-    ClipboardItem, Context, Div, FontWeight, MouseButton, SharedString, Stateful, div, prelude::*,
-    px, rgb, rgba,
+    ClipboardItem, Context, Div, Focusable, FontWeight, MouseButton, SharedString, Stateful, div,
+    prelude::*, px, rgb, rgba,
 };
 use std::collections::HashSet;
 
-fn seg_strip() -> Div {
+fn seg_strip(theme: ThemePalette) -> Div {
     div()
         .flex_shrink_0()
         .p_0p5()
         .rounded_lg()
-        .bg(rgb(0x101218))
+        .bg(rgb(theme.surface_raised))
         .border_1()
-        .border_color(rgb(0x222532))
+        .border_color(rgb(theme.border))
         .flex()
         .flex_row()
         .gap_0p5()
 }
 
-fn seg_btn(id: impl Into<SharedString>, label: &'static str, selected: bool, warn: bool) -> Stateful<Div> {
+fn seg_btn(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    selected: bool,
+    warn: bool,
+    theme: ThemePalette,
+) -> Stateful<Div> {
     let bg = if selected && warn {
-        rgb(0x3a2410)
+        rgb(if theme.is_dark { 0x3a2410 } else { 0xfef3c7 })
     } else if selected {
-        rgb(0x252a38)
+        rgb(theme.row_active)
     } else {
         rgba(0x00000000)
     };
     let fg = if selected && warn {
-        rgb(0xfbbf24)
+        rgb(theme.warning)
     } else if selected {
-        rgb(0xf3f4f6)
+        rgb(theme.text)
     } else {
-        rgb(0x9ca3af)
+        rgb(theme.text_muted)
     };
     div()
         .id(id.into())
@@ -48,9 +55,13 @@ fn seg_btn(id: impl Into<SharedString>, label: &'static str, selected: bool, war
         .rounded_md()
         .cursor_pointer()
         .bg(bg)
-        .hover(move |s| s.bg(if selected { bg } else { rgb(0x1a1d27) }))
+        .hover(move |s| s.bg(if selected { bg } else { rgb(theme.row_hover) }))
         .text_xs()
-        .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+        .font_weight(if selected {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
         .text_color(fg)
         .child(label)
 }
@@ -72,12 +83,15 @@ fn settings_row(
     desc: impl Into<SharedString>,
     desc_color: u32,
     border_bottom: bool,
+    theme: ThemePalette,
     control: impl IntoElement,
 ) -> Div {
     div()
         .px_4()
         .py_3p5()
-        .when(border_bottom, |el| el.border_b_1().border_color(rgb(0x20232e)))
+        .when(border_bottom, |el| {
+            el.border_b_1().border_color(rgb(theme.border_subtle))
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -90,47 +104,98 @@ fn settings_row(
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xf3f4f6)).child(title))
-                .child(div().text_xs().text_color(rgb(desc_color)).child(desc.into())),
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(desc_color))
+                        .child(desc.into()),
+                ),
         )
         .child(control)
 }
 
 impl DiveApp {
-    pub(super) fn render_settings_modal(&self, active_tab: SettingsTab, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab_item = |tab: SettingsTab, tab_icon: Icon, label: &'static str, cx: &mut Context<Self>| {
-            let sel = active_tab == tab;
-            div()
-                .id(SharedString::from(format!("settings-tab-{label}")))
-                .px_2p5()
-                .py_1p5()
-                .rounded_md()
-                .cursor_pointer()
-                .bg(if sel { rgb(0x232631) } else { rgba(0x00000000) })
-                .hover(move |s| s.bg(if sel { rgb(0x232631) } else { rgb(0x1a1c24) }))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .font_weight(if sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                .text_color(if sel { rgb(0xf3f4f6) } else { rgb(0x9ca3af) })
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    this.settings_open = Some(tab);
-                    cx.notify();
-                }))
-                .child(icon(tab_icon, 13.5, if sel { 0xf3f4f6 } else { 0x6b7280 }))
-                .child(label)
-        };
+    pub(super) fn render_settings_modal(
+        &self,
+        active_tab: SettingsTab,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme();
+        let tab_item =
+            |tab: SettingsTab, tab_icon: Icon, label: &'static str, cx: &mut Context<Self>| {
+                let sel = active_tab == tab;
+                div()
+                    .id(SharedString::from(format!("settings-tab-{label}")))
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if sel {
+                        rgb(theme.row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| {
+                        s.bg(if sel {
+                            rgb(theme.row_active)
+                        } else {
+                            rgb(theme.row_hover)
+                        })
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .font_weight(if sel {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if sel {
+                        rgb(theme.text)
+                    } else {
+                        rgb(theme.text_muted)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_settings_open(Some(tab), cx);
+                        }),
+                    )
+                    .child(icon(
+                        tab_icon,
+                        13.5,
+                        if sel { theme.text } else { theme.text_faint },
+                    ))
+                    .child(label)
+            };
         let rail_lbl = |t: &'static str| {
-            div().px_2p5().pt_3().pb_1().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(0x6b7280)).child(t)
+            div()
+                .px_2p5()
+                .pt_3()
+                .pb_1()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_faint))
+                .child(t)
         };
 
         let body = match active_tab {
             SettingsTab::General => self.render_settings_general(cx).into_any_element(),
+            SettingsTab::Appearance => self.render_settings_appearance(cx).into_any_element(),
             SettingsTab::Keybindings => self.render_shortcuts_card(cx).into_any_element(),
-            SettingsTab::Models => self.render_settings_models(cx).into_any_element(),
-            SettingsTab::Ocean => self.render_settings_ocean(cx).into_any_element(),
+            SettingsTab::Providers => self.render_settings_providers(cx).into_any_element(),
+            SettingsTab::Execution => self.render_settings_execution(cx).into_any_element(),
+            SettingsTab::Mesh => self.render_settings_mesh(cx).into_any_element(),
+            SettingsTab::Access => self.render_settings_access(cx).into_any_element(),
         };
 
         let modal_p = anim_progress(self.modal_opened_at, 150.0);
@@ -145,11 +210,14 @@ impl DiveApp {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                cx.stop_propagation();
-                this.set_settings_open(None, cx);
-                this.focus_prompt(w, cx);
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.set_settings_open(None, cx);
+                    this.focus_prompt(w, cx);
+                }),
+            )
             .child(
                 div()
                     .id("settings-modal-dialog")
@@ -160,9 +228,9 @@ impl DiveApp {
                     .max_h_full()
                     .rounded_2xl()
                     .overflow_hidden()
-                    .bg(rgb(0x111216))
+                    .bg(rgb(theme.canvas))
                     .border_1()
-                    .border_color(rgba(0xffffff1a))
+                    .border_color(rgb(theme.border_strong))
                     .shadow_2xl()
                     .flex()
                     .flex_row()
@@ -172,23 +240,43 @@ impl DiveApp {
                             .w(px(212.0))
                             .flex_shrink_0()
                             .h_full()
-                            .bg(rgb(0x14151b))
+                            .bg(rgb(theme.sidebar))
                             .border_r_1()
-                            .border_color(rgb(0x21242e))
+                            .border_color(rgb(theme.border_subtle))
                             .px_2p5()
                             .py_3()
                             .flex()
                             .flex_col()
                             .gap_0p5()
+                            .child(rail_lbl("Preferences"))
                             .child(tab_item(SettingsTab::General, Icon::Sliders, "General", cx))
-                            .child(tab_item(SettingsTab::Keybindings, Icon::Keyboard, "Keybindings", cx))
-                            .child(rail_lbl("Agents"))
-                            .child(tab_item(SettingsTab::Models, Icon::Layers, "Models", cx))
-                            .child(rail_lbl("Connections"))
-                            .child(tab_item(SettingsTab::Ocean, Icon::Globe, "Ocean & Dive", cx)),
+                            .child(tab_item(
+                                SettingsTab::Appearance,
+                                Icon::Sparkles,
+                                "Appearance",
+                                cx,
+                            ))
+                            .child(tab_item(
+                                SettingsTab::Keybindings,
+                                Icon::Keyboard,
+                                "Keybindings",
+                                cx,
+                            ))
+                            .child(rail_lbl("Agent"))
+                            .child(tab_item(
+                                SettingsTab::Providers,
+                                Icon::Layers,
+                                "Providers",
+                                cx,
+                            ))
+                            .child(tab_item(SettingsTab::Execution, Icon::Zap, "Execution", cx))
+                            .child(rail_lbl("Ocean"))
+                            .child(tab_item(SettingsTab::Mesh, Icon::Globe, "Mesh", cx))
+                            .child(tab_item(SettingsTab::Access, Icon::Shield, "Access", cx)),
                     )
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_col()
                             .flex_1()
@@ -203,7 +291,7 @@ impl DiveApp {
                                     .w_full()
                                     .px_6()
                                     .border_b_1()
-                                    .border_color(rgb(0x1f222b))
+                                    .border_color(rgb(theme.border_subtle))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -215,37 +303,33 @@ impl DiveApp {
                                             .items_center()
                                             .gap_2()
                                             .text_sm()
-                                            .child(div().text_color(rgb(0x6b7280)).child("Settings"))
-                                            .child(div().text_color(rgb(0x4b5563)).child("/"))
-                                            .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(0xf3f4f6)).child(active_tab.title())),
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(theme.text_muted))
+                                                    .child("Settings"),
+                                            )
+                                            .child(
+                                                div().text_color(rgb(theme.text_faint)).child("/"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme.text))
+                                                    .child(active_tab.title()),
+                                            ),
                                     )
                                     .child(
-                                        icon_btn("close-settings-x", 26.0)
-                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                                                this.set_settings_open(None, cx);
-                                                this.focus_prompt(w, cx);
-                                            }))
-                                            .child(icon(Icon::X, 14.0, 0x9ca3af)),
+                                        icon_btn_hover("close-settings-x", 26.0, theme.row_hover)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, w, cx| {
+                                                    this.set_settings_open(None, cx);
+                                                    this.focus_prompt(w, cx);
+                                                }),
+                                            )
+                                            .child(icon(Icon::X, 14.0, theme.text_muted)),
                                     ),
                             )
-                            .when_some(self.toast.clone(), |el, (msg, is_err)| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .min_w_0()
-                                        .mx_6()
-                                        .mt_3()
-                                        .px_3p5()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .bg(if is_err { rgb(0x271418) } else { rgb(0x141e2e) })
-                                        .border_1()
-                                        .border_color(if is_err { rgba(0xef444455) } else { rgba(0x3b82f644) })
-                                        .text_xs()
-                                        .text_color(if is_err { rgb(0xfca5a5) } else { rgb(0xbfdbfe) })
-                                        .child(msg),
-                                )
-                            })
                             .child(
                                 div()
                                     .id("settings-content-scroll")
@@ -255,20 +339,82 @@ impl DiveApp {
                                     .overflow_y_scroll()
                                     .px_7()
                                     .py_5()
-                                    .child(div().w_full().min_w_0().flex().flex_col().gap_5().child(body)),
-                            ),
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_5()
+                                            .child(body),
+                                    ),
+                            )
+                            .when_some(self.toast.clone(), |el, (msg, is_err)| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(54.0))
+                                        .right(px(24.0))
+                                        .max_w(px(340.0))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_lg()
+                                        .bg(rgb(theme.surface_overlay))
+                                        .border_1()
+                                        .border_color(rgb(theme.border_strong))
+                                        .shadow_lg()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div().flex_shrink_0().size(px(6.0)).rounded_full().bg(
+                                                rgb(if is_err {
+                                                    theme.error
+                                                } else {
+                                                    theme.text_muted
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(if is_err {
+                                                    rgb(theme.error)
+                                                } else {
+                                                    rgb(theme.text_secondary)
+                                                })
+                                                .child(msg),
+                                        ),
+                                )
+                            }),
                     ),
             )
     }
 
     fn render_settings_general(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         let group = |title: &'static str, card: Div| {
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child(title))
-                .child(card.rounded_xl().bg(rgb(0x16181f)).border_1().border_color(rgb(0x232632)).flex().flex_col())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.text))
+                        .child(title),
+                )
+                .child(
+                    card.rounded_xl()
+                        .bg(rgb(theme.surface))
+                        .border_1()
+                        .border_color(rgb(theme.border))
+                        .flex()
+                        .flex_col(),
+                )
         };
 
         div()
@@ -281,18 +427,19 @@ impl DiveApp {
                     .child(settings_row(
                         "Message style",
                         "Subtle uses compact inline rows; Standard shows full chat cards.",
-                        0x6b7280,
+                        theme.text_muted,
                         true,
-                        seg_strip()
+                        theme,
+                        seg_strip(theme)
                             .child(
-                                seg_btn("mode-Subtle", "Subtle", self.message_style == MessageStyle::Subtle, false)
+                                seg_btn("mode-Subtle", "Subtle", self.message_style == MessageStyle::Subtle, false, theme)
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                         this.message_style = MessageStyle::Subtle;
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                seg_btn("mode-Standard", "Standard", self.message_style == MessageStyle::Standard, false)
+                                seg_btn("mode-Standard", "Standard", self.message_style == MessageStyle::Standard, false, theme)
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                         this.message_style = MessageStyle::Standard;
                                         cx.notify();
@@ -302,9 +449,10 @@ impl DiveApp {
                     .child(settings_row(
                         "Expand reasoning by default",
                         "Automatically expand DeepSeek reasoning blocks in threads.",
-                        0x6b7280,
+                        theme.text_muted,
                         false,
-                        pill_switch("toggle-default-reasoning", self.expand_reasoning_by_default).on_mouse_down(
+                        theme,
+                        pill_switch("toggle-default-reasoning", self.expand_reasoning_by_default, theme).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 this.expand_reasoning_by_default = !this.expand_reasoning_by_default;
@@ -319,19 +467,20 @@ impl DiveApp {
                 div()
                     .child(settings_row(
                         "Sidebar view",
-                        "Settled shows flat Working cards & collapsible Settled history; Projects groups by folder.",
-                        0x6b7280,
+                        "Settled shows flat Active cards with collapsible Working & Settled shelves; Projects groups by folder.",
+                        theme.text_muted,
                         true,
-                        seg_strip()
+                        theme,
+                        seg_strip(theme)
                             .child(
-                                seg_btn("sidebar-view-Settled", "Settled", self.sidebar_view_mode == SidebarViewMode::Settled, false)
+                                seg_btn("sidebar-view-Settled", "Settled", self.sidebar_view_mode == SidebarViewMode::Settled, false, theme)
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                         this.sidebar_view_mode = SidebarViewMode::Settled;
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                seg_btn("sidebar-view-Projects", "Projects", self.sidebar_view_mode == SidebarViewMode::Projects, false)
+                                seg_btn("sidebar-view-Projects", "Projects", self.sidebar_view_mode == SidebarViewMode::Projects, false, theme)
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                         this.sidebar_view_mode = SidebarViewMode::Projects;
                                         cx.notify();
@@ -341,9 +490,10 @@ impl DiveApp {
                     .child(settings_row(
                         "Show sidebar",
                         "Toggle session navigation rail on the left (⌘B).",
-                        0x6b7280,
+                        theme.text_muted,
                         false,
-                        pill_switch("toggle-sidebar-setting", self.sidebar_open).on_mouse_down(
+                        theme,
+                        pill_switch("toggle-sidebar-setting", self.sidebar_open, theme).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| this.set_sidebar_open(!this.sidebar_open, cx)),
                         ),
@@ -351,7 +501,566 @@ impl DiveApp {
             ))
     }
 
+    fn render_settings_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let cfg = &self.appearance.config;
+        let cur_mode = cfg.mode;
+        let cur_preset = cfg.theme;
+
+        let mut theme_grid = div().flex().flex_row().flex_wrap().gap_2();
+        for preset in ThemePreset::ALL {
+            let pal = preset.palette(cur_mode);
+            let sel = preset == cur_preset;
+            let swatches = pal.swatches();
+            theme_grid = theme_grid.child(
+                div()
+                    .id(SharedString::from(format!("theme-preset-{}", preset.id())))
+                    .w(px(154.0))
+                    .p_2p5()
+                    .rounded_xl()
+                    .cursor_pointer()
+                    .bg(if sel {
+                        rgb(theme.row_active)
+                    } else {
+                        rgb(theme.surface_raised)
+                    })
+                    .border_1()
+                    .border_color(if sel {
+                        rgb(theme.accent)
+                    } else {
+                        rgb(theme.border)
+                    })
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_theme_preset(preset, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .w_full()
+                            .rounded_lg()
+                            .bg(rgb(pal.canvas))
+                            .border_1()
+                            .border_color(rgb(pal.border))
+                            .px_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(div().flex().flex_row().items_center().gap_1().children(
+                                swatches.into_iter().map(|c| {
+                                    div()
+                                        .size(px(11.0))
+                                        .rounded_full()
+                                        .bg(rgb(c))
+                                        .border_1()
+                                        .border_color(rgb(pal.border_strong))
+                                }),
+                            ))
+                            .when(sel, |el| el.child(icon(Icon::Check, 12.0, pal.accent))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if sel {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(theme.text))
+                            .child(preset.label()),
+                    ),
+            );
+        }
+
+        let render_font_row = |target: FontTarget,
+                               title: &'static str,
+                               desc: &'static str,
+                               border_top: bool,
+                               preview: Option<Div>,
+                               cx: &mut Context<Self>| {
+            let id_prefix = target.id();
+            let input = self.font_input(target).clone();
+            let query = input.read(cx).text().to_string();
+            let committed = self.appearance.font_value(target).to_string();
+            let size_val = self.appearance.font_size(target);
+            let is_open = self.open_font_picker == Some(target);
+            let customized = self.appearance.is_font_customized(target);
+
+            let combobox = div()
+                .w(px(220.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.open_font_picker != Some(target) {
+                                    this.open_font_picker = Some(target);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(input.clone()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("font-toggle-{id_prefix}")))
+                        .size(px(28.0))
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if is_open {
+                            rgb(theme.row_active)
+                        } else {
+                            rgb(theme.surface_raised)
+                        })
+                        .border_1()
+                        .border_color(if is_open {
+                            rgb(theme.accent)
+                        } else {
+                            rgb(theme.border)
+                        })
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, w, cx| {
+                                if this.open_font_picker == Some(target) {
+                                    this.close_font_picker_and_revert(w, cx);
+                                } else {
+                                    this.open_font_picker = Some(target);
+                                    let fh = this.font_input(target).focus_handle(cx);
+                                    w.focus(&fh, cx);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(icon(Icon::ChevronDown, 12.5, theme.text_muted)),
+                );
+
+            let stepper = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .p_0p5()
+                .rounded_lg()
+                .bg(rgb(theme.surface_raised))
+                .border_1()
+                .border_color(rgb(theme.border))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("size-{id_prefix}-dec")))
+                        .size(px(22.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(theme.text_secondary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.adjust_font_size(target, -1, cx)
+                            }),
+                        )
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .min_w(px(38.0))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text))
+                        .child(format!("{size_val} px")),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("size-{id_prefix}-inc")))
+                        .size(px(22.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(theme.text_secondary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| this.adjust_font_size(target, 1, cx)),
+                        )
+                        .child("+"),
+                );
+
+            let dropdown = is_open.then(|| {
+                let q = query.trim();
+                let q_lower = q.to_ascii_lowercase();
+                let matches = filter_system_fonts(&self.system_fonts, q);
+                let total_matches = matches.len();
+                let exact_match = matches.iter().any(|f| f.eq_ignore_ascii_case(q));
+                let show_default = q.is_empty()
+                    || "default".contains(&q_lower)
+                    || target.default_label().to_ascii_lowercase().contains(&q_lower);
+
+                let mut list = div()
+                    .id(SharedString::from(format!("font-list-{id_prefix}")))
+                    .max_h(px(216.0))
+                    .overflow_y_scroll()
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5();
+
+                if !q.is_empty() && !exact_match {
+                    let custom_val = q.to_string();
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("font-custom-{id_prefix}")))
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(rgb(theme.accent_surface))
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| {
+                                this.apply_font_choice(target, custom_val.clone(), w, cx);
+                            }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text))
+                                    .child(format!("Use \"{q}\"")),
+                            )
+                            .child(div().flex_shrink_0().text_size(px(10.0)).text_color(rgb(theme.accent)).child("Enter ↵")),
+                    );
+                }
+
+                if show_default {
+                    let sel = committed.is_empty();
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("font-opt-{id_prefix}-default")))
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if sel { rgb(theme.row_active) } else { rgba(0x00000000) })
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| {
+                                this.apply_font_choice(target, String::new(), w, cx);
+                            }))
+                            .child(div().text_xs().text_color(rgb(theme.text)).child(target.default_label()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(div().text_size(px(10.0)).text_color(rgb(theme.text_faint)).child("default"))
+                                    .when(sel, |el| el.child(icon(Icon::Check, 12.0, theme.accent))),
+                            ),
+                    );
+                }
+
+                for (idx, font) in matches.into_iter().take(120).enumerate() {
+                    let sel = committed.eq_ignore_ascii_case(font);
+                    let chosen = font.to_string();
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("font-opt-{id_prefix}-{idx}")))
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if sel { rgb(theme.row_active) } else { rgba(0x00000000) })
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| {
+                                this.apply_font_choice(target, chosen.clone(), w, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(SharedString::from(font.to_string()))
+                                    .text_xs()
+                                    .text_color(rgb(theme.text))
+                                    .child(font.to_string()),
+                            )
+                            .when(sel, |el| el.child(icon(Icon::Check, 12.0, theme.accent))),
+                    );
+                }
+
+                if total_matches == 0 && !show_default && q.is_empty() {
+                    list = list.child(div().px_2p5().py_2().text_xs().text_color(rgb(theme.text_muted)).child("No installed fonts found."));
+                } else if total_matches > 120 {
+                    list = list.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .text_size(px(10.0))
+                            .text_color(rgb(theme.text_faint))
+                            .child(format!("Showing 120 of {total_matches} installed fonts — type above to filter")),
+                    );
+                }
+
+                div()
+                    .w_full()
+                    .rounded_lg()
+                    .bg(rgb(theme.surface_overlay))
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .shadow_md()
+                    .child(list)
+            });
+
+            div()
+                .py_3()
+                .when(border_top, |el| {
+                    el.border_t_1().border_color(rgb(theme.border_subtle))
+                })
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme.text))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme.text_muted))
+                                        .child(desc),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .when(customized, |el| {
+                                    el.child(
+                                        icon_btn_hover(
+                                            format!("font-reset-{id_prefix}"),
+                                            24.0,
+                                            theme.row_hover,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, w, cx| {
+                                                this.reset_font(target, w, cx)
+                                            }),
+                                        )
+                                        .child(icon(
+                                            Icon::RotateCcw,
+                                            11.5,
+                                            theme.text_muted,
+                                        )),
+                                    )
+                                })
+                                .child(combobox)
+                                .child(stepper),
+                        ),
+                )
+                .when_some(dropdown, |el, dd| el.child(dd))
+                .when_some(preview, |el, pv| el.child(pv))
+        };
+
+        let code_preview = div()
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .bg(rgb(theme.code_bg))
+            .border_1()
+            .border_color(rgb(theme.border_subtle))
+            .font_family(SharedString::from(self.appearance.code_font().to_string()))
+            .text_size(px(cfg.code_font_size as f32))
+            .text_color(rgb(theme.code_fg))
+            .child("fn dive(ocean: &Ocean) -> Result<()> { Ok(()) }");
+
+        let terminal_preview = div()
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .bg(rgb(theme.terminal_bg))
+            .border_1()
+            .border_color(rgb(theme.border_subtle))
+            .font_family(SharedString::from(
+                self.appearance.terminal_font().to_string(),
+            ))
+            .text_size(px(cfg.terminal_font_size as f32))
+            .text_color(rgb(theme.terminal_fg))
+            .child("$ cargo test --workspace  # ok. 32 passed");
+
+        let ui_row = render_font_row(
+            FontTarget::Ui,
+            "Interface",
+            "Everything outside code blocks and the terminal.",
+            true,
+            None,
+            cx,
+        );
+        let code_row = render_font_row(
+            FontTarget::Code,
+            "Code",
+            "Code blocks, inline code, and Git diffs.",
+            true,
+            Some(code_preview),
+            cx,
+        );
+        let term_row = render_font_row(
+            FontTarget::Terminal,
+            "Terminal",
+            "Integrated PTY terminal shell.",
+            true,
+            Some(terminal_preview),
+            cx,
+        );
+
+        let any_font_custom = self.appearance.is_font_customized(FontTarget::Ui)
+            || self.appearance.is_font_customized(FontTarget::Code)
+            || self.appearance.is_font_customized(FontTarget::Terminal);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                settings_card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child("Theme"))
+                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Choose a color mode and built-in theme dialect.")),
+                            )
+                            .child(
+                                seg_strip(theme)
+                                    .child(
+                                        seg_btn("theme-mode-dark", "Dark", cur_mode == ThemeMode::Dark, false, theme)
+                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.set_theme_mode(ThemeMode::Dark, cx))),
+                                    )
+                                    .child(
+                                        seg_btn("theme-mode-light", "Light", cur_mode == ThemeMode::Light, false, theme)
+                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.set_theme_mode(ThemeMode::Light, cx))),
+                                    ),
+                            ),
+                    )
+                    .child(theme_grid),
+            )
+            .child(
+                settings_card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child("Typography"))
+                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Pick from installed system fonts or enter any font family name and press Enter.")),
+                            )
+                            .when(any_font_custom, |el| {
+                                el.child(
+                                    div()
+                                        .id("typography-reset-btn")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(rgb(theme.surface_raised))
+                                        .border_1()
+                                        .border_color(rgb(theme.border))
+                                        .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                        .text_xs()
+                                        .text_color(rgb(theme.text_secondary))
+                                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.reset_typography(w, cx)))
+                                        .child("Reset all"),
+                                )
+                            }),
+                    )
+                    .child(ui_row)
+                    .child(code_row)
+                    .child(term_row),
+            )
+    }
+
     fn render_shortcuts_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         let mut custom_rows = div().flex().flex_col().gap_1p5();
         for action in KeybindingAction::ALL {
             let is_rec = self.recording_keybinding == Some(action);
@@ -366,15 +1075,22 @@ impl DiveApp {
                     .gap_3()
                     .py_1p5()
                     .border_b_1()
-                    .border_color(rgb(0x1d202b))
+                    .border_color(rgb(theme.border_subtle))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(div().text_xs().text_color(rgb(0xd1d5db)).child(action.label()))
-                            .when(is_custom, |el| el.child(badge("Custom", 0x172554, 0x93c5fd))),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text))
+                                    .child(action.label()),
+                            )
+                            .when(is_custom, |el| {
+                                el.child(badge("Custom", theme.accent_surface, theme.accent))
+                            }),
                     )
                     .child(
                         div()
@@ -385,9 +1101,22 @@ impl DiveApp {
                             .gap_1p5()
                             .when(is_custom && !is_rec, |el| {
                                 el.child(
-                                    icon_btn(format!("kb-reset-{}", action.id()), 22.0)
-                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.reset_keybinding(action, cx)))
-                                        .child(icon(Icon::RotateCcw, 11.5, 0x8b92a5)),
+                                    icon_btn_hover(
+                                        format!("kb-reset-{}", action.id()),
+                                        22.0,
+                                        theme.row_hover,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.reset_keybinding(action, cx)
+                                        }),
+                                    )
+                                    .child(icon(
+                                        Icon::RotateCcw,
+                                        11.5,
+                                        theme.text_muted,
+                                    )),
                                 )
                             })
                             .child(
@@ -397,22 +1126,47 @@ impl DiveApp {
                                     .py_0p5()
                                     .rounded_md()
                                     .cursor_pointer()
-                                    .bg(if is_rec { rgb(0x1e3a5f) } else { rgb(0x11131a) })
+                                    .bg(if is_rec {
+                                        rgb(theme.accent_surface)
+                                    } else {
+                                        rgb(theme.surface_raised)
+                                    })
                                     .border_1()
-                                    .border_color(if is_rec { rgb(0x3b82f6) } else { rgb(0x252836) })
-                                    .hover(move |s| s.bg(if is_rec { rgb(0x1e3a5f) } else { rgb(0x1b1f2c) }))
-                                    .text_size(px(11.0))
-                                    .text_color(if is_rec { rgb(0xbfdbfe) } else { rgb(0xd1d5db) })
-                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| {
-                                        if this.recording_keybinding == Some(action) {
-                                            this.recording_keybinding = None;
+                                    .border_color(if is_rec {
+                                        rgb(theme.accent)
+                                    } else {
+                                        rgb(theme.border)
+                                    })
+                                    .hover(move |s| {
+                                        s.bg(if is_rec {
+                                            rgb(theme.accent_surface)
                                         } else {
-                                            this.recording_keybinding = Some(action);
-                                            w.focus(&this.focus_handle, cx);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(if is_rec { "Press shortcut... (Esc to cancel)".into() } else { display }),
+                                            rgb(theme.row_hover)
+                                        })
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(if is_rec {
+                                        rgb(theme.accent)
+                                    } else {
+                                        rgb(theme.text_secondary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, w, cx| {
+                                            if this.recording_keybinding == Some(action) {
+                                                this.recording_keybinding = None;
+                                            } else {
+                                                this.recording_keybinding = Some(action);
+                                                w.focus(&this.focus_handle, cx);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_rec {
+                                        "Press shortcut... (Esc to cancel)".into()
+                                    } else {
+                                        display
+                                    }),
                             ),
                     ),
             );
@@ -421,7 +1175,10 @@ impl DiveApp {
         let builtins = [
             ("Back to workspace / dismiss", "Esc"),
             ("Send message / run command", "Enter / ⌘ Enter"),
-            ("Switch session or settings tab 1–4", "⌘ 1 · ⌘ 2 · ⌘ 3 · ⌘ 4"),
+            (
+                "Switch session or settings tab 1–4",
+                "⌘ 1 · ⌘ 2 · ⌘ 3 · ⌘ 4",
+            ),
             ("Word / line edit in input", "⌥ ⌫ · ⌘ ⌫ · ⌥ ←/→ · ⌘ ←/→"),
             ("Undo / Redo in input", "⌘ Z  /  ⌘ ⇧ Z"),
         ];
@@ -435,9 +1192,25 @@ impl DiveApp {
                     .justify_between()
                     .py_1()
                     .border_b_1()
-                    .border_color(rgb(0x1d202b))
-                    .child(div().text_xs().text_color(rgb(0x9ca3af)).child(action))
-                    .child(div().px_2().py_0p5().rounded_md().bg(rgb(0x11131a)).border_1().border_color(rgb(0x222532)).text_size(px(10.5)).text_color(rgb(0x6b7280)).child(keys)),
+                    .border_color(rgb(theme.border_subtle))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(action),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(rgb(theme.surface_raised))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.text_muted))
+                            .child(keys),
+                    ),
             );
         }
 
@@ -446,7 +1219,7 @@ impl DiveApp {
             .flex_col()
             .gap_4()
             .child(
-                settings_card()
+                settings_card(theme)
                     .child(
                         div()
                             .flex()
@@ -459,8 +1232,8 @@ impl DiveApp {
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child("Custom Shortcuts"))
-                                    .child(div().text_xs().text_color(rgb(0x6b7280)).child("Click any keycap to record a new shortcut (requires ⌘, ⌃, ⌥, or F-key).")),
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child("Custom Shortcuts"))
+                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Click any keycap to record a new shortcut (requires ⌘, ⌃, ⌥, or F-key).")),
                             )
                             .when(self.keybindings.has_any_custom(), |el| {
                                 el.child(
@@ -470,19 +1243,19 @@ impl DiveApp {
                                         .px_2p5()
                                         .py_1()
                                         .rounded_md()
-                                        .bg(rgb(0x1b1e2a))
+                                        .bg(rgb(theme.surface_raised))
                                         .border_1()
-                                        .border_color(rgb(0x292d3e))
-                                        .hover(|s| s.bg(rgb(0x232738)))
+                                        .border_color(rgb(theme.border))
+                                        .hover(move |s| s.bg(rgb(theme.row_hover)))
                                         .cursor_pointer()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap_1()
                                         .text_xs()
-                                        .text_color(rgb(0xd1d5db))
+                                        .text_color(rgb(theme.text_secondary))
                                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.reset_all_keybindings(cx)))
-                                        .child(icon(Icon::RotateCcw, 11.5, 0x9ca3af))
+                                        .child(icon(Icon::RotateCcw, 11.5, theme.text_muted))
                                         .child("Reset all"),
                                 )
                             }),
@@ -490,15 +1263,91 @@ impl DiveApp {
                     .child(custom_rows),
             )
             .child(
-                settings_card()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child("Built-in Editing & Navigation"))
+                settings_card(theme)
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child("Built-in Editing & Navigation"))
                     .child(builtin_list),
             )
     }
 
-    fn render_settings_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_execution(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         let current_effort = self.runtime_settings.reasoning_effort;
         let current_sandbox = self.runtime_settings.sandbox_mode;
+
+        div().flex().flex_col().gap_5().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.text))
+                        .child("Reasoning & Sandbox"),
+                )
+                .child(
+                    div()
+                        .rounded_xl()
+                        .bg(rgb(theme.surface))
+                        .border_1()
+                        .border_color(rgb(theme.border))
+                        .flex()
+                        .flex_col()
+                        .child(settings_row(
+                            "Reasoning effort",
+                            "Controls thinking depth sent to reasoning-capable models.",
+                            theme.text_muted,
+                            true,
+                            theme,
+                            seg_strip(theme).children(ReasoningEffort::ALL.into_iter().map(|e| {
+                                seg_btn(
+                                    format!("set-effort-{}", e.label()),
+                                    e.label(),
+                                    current_effort == e,
+                                    false,
+                                    theme,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_reasoning_effort(e, false, cx)
+                                    }),
+                                )
+                            })),
+                        ))
+                        .child(settings_row(
+                            "Sandbox mode",
+                            current_sandbox.description(),
+                            if current_sandbox == SandboxMode::FullAccess {
+                                theme.warning
+                            } else {
+                                theme.text_muted
+                            },
+                            false,
+                            theme,
+                            seg_strip(theme).children(SandboxMode::ALL.into_iter().map(|m| {
+                                seg_btn(
+                                    format!("set-sandbox-{}", m.label()),
+                                    m.label(),
+                                    current_sandbox == m,
+                                    m == SandboxMode::FullAccess,
+                                    theme,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_sandbox_mode(m, false, cx)
+                                    }),
+                                )
+                            })),
+                        )),
+                ),
+        )
+    }
+
+    fn render_settings_providers(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         let active_pid = self.runtime_settings.active_provider_id.clone();
         let active_model = self.runtime_settings.active_model.clone();
         let can_delete = self.runtime_settings.providers.len() > 1;
@@ -521,104 +1370,204 @@ impl DiveApp {
                         .py_0p5()
                         .rounded_md()
                         .cursor_pointer()
-                        .bg(if sel { rgb(0x1e3a5f) } else { rgb(0x1b1e29) })
+                        .bg(if sel {
+                            rgb(theme.accent_surface)
+                        } else {
+                            rgb(theme.surface_raised)
+                        })
                         .border_1()
-                        .border_color(if sel { rgb(0x3b82f6) } else { rgb(0x282c3c) })
-                        .hover(move |s| s.bg(if sel { rgb(0x1e3a5f) } else { rgb(0x232736) }))
+                        .border_color(if sel {
+                            rgb(theme.accent)
+                        } else {
+                            rgb(theme.border)
+                        })
+                        .hover(move |s| {
+                            s.bg(if sel {
+                                rgb(theme.accent_surface)
+                            } else {
+                                rgb(theme.row_hover)
+                            })
+                        })
                         .text_size(px(11.0))
-                        .text_color(if sel { rgb(0xbfdbfe) } else { rgb(0xd1d5db) })
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                            this.select_provider(pid_c.clone(), Some(m_c.clone()), false, cx);
-                        }))
+                        .text_color(if sel {
+                            rgb(theme.accent)
+                        } else {
+                            rgb(theme.text_secondary)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_provider(pid_c.clone(), Some(m_c.clone()), false, cx);
+                            }),
+                        )
                         .child(m.clone()),
                 );
             }
 
             let (key_lbl, key_col) = if p.has_api_key {
-                ("Key saved", 0x34d399)
+                ("Key saved", theme.success)
             } else if is_local {
-                ("Local", 0x38bdf8)
+                ("Local", theme.accent)
             } else {
-                ("No key", 0x6b7280)
+                ("No key", theme.text_muted)
             };
 
-            provider_cards = provider_cards.child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(if is_active { rgb(0x181c26) } else { rgb(0x13151c) })
-                    .border_1()
-                    .border_color(if is_editing { rgb(0x3b82f6) } else if is_active { rgb(0x2f3b54) } else { rgb(0x212430) })
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1p5()
-                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child(p.name.clone()))
-                                    .when(is_active, |el| el.child(badge("Active", 0x172554, 0x93c5fd)))
-                                    .when(p.protocol == ProviderProtocol::Anthropic, |el| el.child(badge("Anthropic API", 0x2a1f3d, 0xc4b5fd)))
-                                    .when(p.preset_id.is_none(), |el| el.child(badge("Custom", 0x20232f, 0x9ca3af)))
-                                    .child(div().text_size(px(10.0)).text_color(rgb(key_col)).child(key_lbl)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .gap_1p5()
-                                    .when(!is_active, |el| {
-                                        el.child(
+            provider_cards =
+                provider_cards.child(
+                    div()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(if is_active {
+                            rgb(theme.surface_raised)
+                        } else {
+                            rgb(theme.surface)
+                        })
+                        .border_1()
+                        .border_color(if is_editing {
+                            rgb(theme.accent)
+                        } else if is_active {
+                            rgb(theme.border_strong)
+                        } else {
+                            rgb(theme.border)
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .child(
                                             div()
-                                                .id(SharedString::from(format!("use-prov-{}", p.id)))
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_md()
-                                                .bg(rgb(0x1f2433))
-                                                .hover(|s| s.bg(rgb(0x282f42)))
-                                                .cursor_pointer()
-                                                .text_size(px(11.0))
-                                                .text_color(rgb(0xd1d5db))
-                                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_provider(pid_use.clone(), None, false, cx)))
-                                                .child("Use"),
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme.text))
+                                                .child(p.name.clone()),
                                         )
-                                    })
-                                    .child(
-                                        icon_btn(format!("edit-prov-{}", p.id), 24.0)
-                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| this.load_provider_into_form(&p_edit, w, cx)))
-                                            .child(icon(Icon::Pencil, 12.5, 0x9ca3af)),
-                                    )
-                                    .when(can_delete, |el| {
-                                        el.child(
-                                            icon_btn(format!("del-prov-{}", p.id), 24.0)
-                                                .hover(|s| s.bg(rgb(0x3a1b20)))
-                                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.delete_provider(pid_del.clone(), cx)))
-                                                .child(icon(Icon::Trash, 12.5, 0xf87171)),
+                                        .when(is_active, |el| {
+                                            el.child(badge(
+                                                "Active",
+                                                theme.accent_surface,
+                                                theme.accent,
+                                            ))
+                                        })
+                                        .when(p.protocol == ProviderProtocol::Anthropic, |el| {
+                                            el.child(badge(
+                                                "Anthropic API",
+                                                theme.accent_surface,
+                                                theme.accent,
+                                            ))
+                                        })
+                                        .when(p.preset_id.is_none(), |el| {
+                                            el.child(badge(
+                                                "Custom",
+                                                theme.row_active,
+                                                theme.text_muted,
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(key_col))
+                                                .child(key_lbl),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .gap_1p5()
+                                        .when(!is_active, |el| {
+                                            el.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "use-prov-{}",
+                                                        p.id
+                                                    )))
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgb(theme.row_active))
+                                                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(theme.text))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.select_provider(
+                                                                pid_use.clone(),
+                                                                None,
+                                                                false,
+                                                                cx,
+                                                            )
+                                                        }),
+                                                    )
+                                                    .child("Use"),
+                                            )
+                                        })
+                                        .child(
+                                            icon_btn_hover(
+                                                format!("edit-prov-{}", p.id),
+                                                24.0,
+                                                theme.row_hover,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, w, cx| {
+                                                    this.load_provider_into_form(&p_edit, w, cx)
+                                                }),
+                                            )
+                                            .child(icon(Icon::Pencil, 12.5, theme.text_muted)),
                                         )
-                                    }),
-                            ),
-                    )
-                    .child(div().w_full().min_w_0().truncate().text_size(px(11.0)).text_color(rgb(0x6b7280)).child(p.base_url.clone()))
-                    .child(model_chips),
-            );
+                                        .when(can_delete, |el| {
+                                            el.child(
+                                                icon_btn_hover(
+                                                    format!("del-prov-{}", p.id),
+                                                    24.0,
+                                                    theme.error_surface,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.delete_provider(pid_del.clone(), cx)
+                                                    }),
+                                                )
+                                                .child(icon(Icon::Trash, 12.5, theme.error)),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme.text_muted))
+                                .child(p.base_url.clone()),
+                        )
+                        .child(model_chips),
+                );
         }
 
         let current_filter = self.provider_preset_filter;
-        let is_adding_custom = self.editing_provider_id.is_none() && self.editing_provider_preset_id.is_none();
+        let is_adding_custom =
+            self.editing_provider_id.is_none() && self.editing_provider_preset_id.is_none();
         let mut tiles: Vec<Option<ProviderPreset>> = builtin_provider_presets()
             .into_iter()
             .filter(|p| current_filter.matches(p.category))
@@ -632,8 +1581,12 @@ impl DiveApp {
             for tile in pair {
                 match tile {
                     Some(preset) => {
-                        let added = self.runtime_settings.providers.iter().any(|p| p.preset_id.as_deref() == Some(preset.id.as_str()) || p.id == preset.id);
-                        let sel = self.editing_provider_id.is_none() && self.editing_provider_preset_id.as_deref() == Some(preset.id.as_str());
+                        let added = self.runtime_settings.providers.iter().any(|p| {
+                            p.preset_id.as_deref() == Some(preset.id.as_str()) || p.id == preset.id
+                        });
+                        let sel = self.editing_provider_id.is_none()
+                            && self.editing_provider_preset_id.as_deref()
+                                == Some(preset.id.as_str());
                         let click = preset.clone();
                         row = row.child(
                             div()
@@ -644,14 +1597,29 @@ impl DiveApp {
                                 .py_2p5()
                                 .rounded_lg()
                                 .cursor_pointer()
-                                .bg(if sel { rgb(0x1b2336) } else { rgb(0x13151d) })
+                                .bg(if sel {
+                                    rgb(theme.accent_surface)
+                                } else {
+                                    rgb(theme.surface)
+                                })
                                 .border_1()
-                                .border_color(if sel { rgb(0x3b82f6) } else if added { rgb(0x252c3b) } else { rgb(0x202330) })
-                                .hover(|s| s.bg(rgb(0x1a1e2c)))
+                                .border_color(if sel {
+                                    rgb(theme.accent)
+                                } else if added {
+                                    rgb(theme.border_strong)
+                                } else {
+                                    rgb(theme.border)
+                                })
+                                .hover(move |s| s.bg(rgb(theme.row_hover)))
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| this.select_provider_preset(&click, w, cx)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.select_provider_preset(&click, w, cx)
+                                    }),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -667,16 +1635,51 @@ impl DiveApp {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .gap_1p5()
-                                                .child(div().truncate().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xf3f4f6)).child(preset.name.clone()))
-                                                .when(preset.protocol == ProviderProtocol::Anthropic, |el| el.child(badge("Anthropic", 0x2a1f3d, 0xc4b5fd))),
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(theme.text))
+                                                        .child(preset.name.clone()),
+                                                )
+                                                .when(
+                                                    preset.protocol == ProviderProtocol::Anthropic,
+                                                    |el| {
+                                                        el.child(badge(
+                                                            "Anthropic",
+                                                            theme.accent_surface,
+                                                            theme.accent,
+                                                        ))
+                                                    },
+                                                ),
                                         )
                                         .child(if added {
-                                            div().flex_shrink_0().flex().flex_row().items_center().gap_0p5().text_size(px(10.0)).text_color(rgb(0x34d399)).child(icon(Icon::Check, 11.0, 0x34d399)).child("Added").into_any_element()
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_0p5()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(theme.success))
+                                                .child(icon(Icon::Check, 11.0, theme.success))
+                                                .child("Added")
+                                                .into_any_element()
                                         } else {
-                                            icon(Icon::Plus, 12.0, 0x6b7280).into_any_element()
+                                            icon(Icon::Plus, 12.0, theme.text_muted)
+                                                .into_any_element()
                                         }),
                                 )
-                                .child(div().w_full().min_w_0().truncate().text_size(px(10.5)).text_color(rgb(0x6b7280)).child(preset.description.clone())),
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme.text_muted))
+                                        .child(preset.description.clone()),
+                                ),
                         );
                     }
                     None => {
@@ -689,24 +1692,51 @@ impl DiveApp {
                                 .py_2p5()
                                 .rounded_lg()
                                 .cursor_pointer()
-                                .bg(if is_adding_custom { rgb(0x1b2336) } else { rgb(0x141722) })
+                                .bg(if is_adding_custom {
+                                    rgb(theme.accent_surface)
+                                } else {
+                                    rgb(theme.surface)
+                                })
                                 .border_1()
-                                .border_color(if is_adding_custom { rgb(0x3b82f6) } else { rgb(0x2c3347) })
-                                .hover(|s| s.bg(rgb(0x1c2130)))
+                                .border_color(if is_adding_custom {
+                                    rgb(theme.accent)
+                                } else {
+                                    rgb(theme.border_strong)
+                                })
+                                .hover(move |s| s.bg(rgb(theme.row_hover)))
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.start_custom_provider_form(w, cx)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, w, cx| {
+                                        this.start_custom_provider_form(w, cx)
+                                    }),
+                                )
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap_1p5()
-                                        .child(icon(Icon::Plus, 12.5, 0x60a5fa))
-                                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0x93c5fd)).child("Custom Provider")),
+                                        .child(icon(Icon::Plus, 12.5, theme.accent))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme.accent))
+                                                .child("Custom Provider"),
+                                        ),
                                 )
-                                .child(div().w_full().min_w_0().truncate().text_size(px(10.5)).text_color(rgb(0x6b7280)).child("Any OpenAI-compatible or Anthropic URL")),
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme.text_muted))
+                                        .child("Any OpenAI-compatible or Anthropic URL"),
+                                ),
                         );
                     }
                 }
@@ -719,7 +1749,10 @@ impl DiveApp {
 
         let form_heading = match (&self.editing_provider_id, &self.editing_provider_preset_id) {
             (Some(id), _) => format!("Edit Provider ({id})"),
-            (None, Some(pid)) => format!("Add {}", find_provider_preset(pid).map_or_else(|| pid.clone(), |p| p.name)),
+            (None, Some(pid)) => format!(
+                "Add {}",
+                find_provider_preset(pid).map_or_else(|| pid.clone(), |p| p.name)
+            ),
             (None, None) => "Add Custom Provider".into(),
         };
         let current_models: HashSet<String> = self
@@ -743,13 +1776,36 @@ impl DiveApp {
                     .py_0p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(if in_input { rgb(0x1e3a5f) } else { rgb(0x141721) })
+                    .bg(if in_input {
+                        rgb(theme.accent_surface)
+                    } else {
+                        rgb(theme.surface_raised)
+                    })
                     .border_1()
-                    .border_color(if in_input { rgb(0x3b82f6) } else { rgb(0x282c3c) })
-                    .hover(move |s| s.bg(if in_input { rgb(0x1e3a5f) } else { rgb(0x202536) }))
+                    .border_color(if in_input {
+                        rgb(theme.accent)
+                    } else {
+                        rgb(theme.border)
+                    })
+                    .hover(move |s| {
+                        s.bg(if in_input {
+                            rgb(theme.accent_surface)
+                        } else {
+                            rgb(theme.row_hover)
+                        })
+                    })
                     .text_size(px(10.5))
-                    .text_color(if in_input { rgb(0xbfdbfe) } else { rgb(0x9ca3af) })
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| this.toggle_discovered_model_in_form(m_c.clone(), w, cx)))
+                    .text_color(if in_input {
+                        rgb(theme.accent)
+                    } else {
+                        rgb(theme.text_muted)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, w, cx| {
+                            this.toggle_discovered_model_in_form(m_c.clone(), w, cx)
+                        }),
+                    )
                     .child(format!("{} {m}", if in_input { "✓" } else { "+" })),
             );
         }
@@ -763,68 +1819,32 @@ impl DiveApp {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child("Execution"))
-                    .child(
-                        div()
-                            .rounded_xl()
-                            .bg(rgb(0x16181f))
-                            .border_1()
-                            .border_color(rgb(0x232632))
-                            .flex()
-                            .flex_col()
-                            .child(settings_row(
-                                "Reasoning effort",
-                                "Controls thinking depth sent to reasoning-capable models.",
-                                0x6b7280,
-                                true,
-                                seg_strip().children(ReasoningEffort::ALL.into_iter().map(|e| {
-                                    seg_btn(format!("set-effort-{}", e.label()), e.label(), current_effort == e, false)
-                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.set_reasoning_effort(e, false, cx)))
-                                })),
-                            ))
-                            .child(settings_row(
-                                "Sandbox mode",
-                                current_sandbox.description(),
-                                if current_sandbox == SandboxMode::FullAccess { 0xfbbf24 } else { 0x6b7280 },
-                                false,
-                                seg_strip().children(SandboxMode::ALL.into_iter().map(|m| {
-                                    seg_btn(format!("set-sandbox-{}", m.label()), m.label(), current_sandbox == m, m == SandboxMode::FullAccess)
-                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.set_sandbox_mode(m, false, cx)))
-                                })),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child(format!("Configured Providers ({})", self.runtime_settings.providers.len())))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child(format!("Configured Providers ({})", self.runtime_settings.providers.len())))
                             .child(
                                 div()
                                     .id("new-provider-btn")
                                     .px_2p5()
                                     .py_1()
                                     .rounded_md()
-                                    .bg(rgb(0x1b1e2a))
+                                    .bg(rgb(theme.surface_raised))
                                     .border_1()
-                                    .border_color(rgb(0x292d3e))
-                                    .hover(|s| s.bg(rgb(0x232738)))
+                                    .border_color(rgb(theme.border))
+                                    .hover(move |s| s.bg(rgb(theme.row_hover)))
                                     .cursor_pointer()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap_1()
                                     .text_xs()
-                                    .text_color(rgb(0xd1d5db))
+                                    .text_color(rgb(theme.text_secondary))
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.start_custom_provider_form(w, cx)))
-                                    .child(icon(Icon::Plus, 12.5, 0xd1d5db))
+                                    .child(icon(Icon::Plus, 12.5, theme.text_secondary))
                                     .child("Custom Provider"),
                             ),
                     )
@@ -842,9 +1862,9 @@ impl DiveApp {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child("Add Provider"))
-                            .child(seg_strip().children(ProviderPresetFilter::ALL.into_iter().map(|f| {
-                                seg_btn(format!("preset-filter-{}", f.label()), f.label(), current_filter == f, false)
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child("Add Provider"))
+                            .child(seg_strip(theme).children(ProviderPresetFilter::ALL.into_iter().map(|f| {
+                                seg_btn(format!("preset-filter-{}", f.label()), f.label(), current_filter == f, false, theme)
                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                         this.provider_preset_filter = f;
                                         cx.notify();
@@ -854,7 +1874,7 @@ impl DiveApp {
                     .child(preset_grid),
             )
             .child(
-                settings_card()
+                settings_card(theme)
                     .child(
                         div()
                             .flex()
@@ -862,7 +1882,7 @@ impl DiveApp {
                             .items_center()
                             .justify_between()
                             .gap_4()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child(form_heading))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child(form_heading))
                             .child(
                                 div()
                                     .id("models-save-btn")
@@ -892,17 +1912,17 @@ impl DiveApp {
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .child(div().text_xs().text_color(rgb(0x9ca3af)).child("API Protocol"))
-                                    .child(seg_strip().children(ProviderProtocol::ALL.into_iter().map(|proto| {
-                                        seg_btn(format!("set-proto-{}", proto.short_label()), proto.label(), self.editing_provider_protocol == proto, false)
+                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child("API Protocol"))
+                                    .child(seg_strip(theme).children(ProviderProtocol::ALL.into_iter().map(|proto| {
+                                        seg_btn(format!("set-proto-{}", proto.short_label()), proto.label(), self.editing_provider_protocol == proto, false, theme)
                                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.set_editing_provider_protocol(proto, cx)))
                                     }))),
                             )
-                            .child(div().text_size(px(10.5)).text_color(rgb(0x6b7280)).child(self.editing_provider_protocol.description())),
+                            .child(div().text_size(px(10.5)).text_color(rgb(theme.text_muted)).child(self.editing_provider_protocol.description())),
                     )
-                    .child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(0x9ca3af)).child("Provider Name")).child(self.provider_name_input.clone()))
-                    .child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(0x9ca3af)).child("Base URL")).child(self.base_url_input.clone()))
-                    .child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(0x9ca3af)).child("API Key")).child(self.api_key_input.clone()))
+                    .child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(theme.text_muted)).child("Provider Name")).child(self.provider_name_input.clone()))
+                    .child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(theme.text_muted)).child("Base URL")).child(self.base_url_input.clone()))
+                    .child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(theme.text_muted)).child("API Key")).child(self.api_key_input.clone()))
                     .child(
                         div()
                             .flex()
@@ -915,26 +1935,26 @@ impl DiveApp {
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .child(div().text_xs().text_color(rgb(0x9ca3af)).child("Models (comma-separated)"))
+                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Models (comma-separated)"))
                                     .child(
                                         div()
                                             .id("fetch-provider-models-btn")
                                             .px_2()
                                             .py_0p5()
                                             .rounded_md()
-                                            .bg(rgb(0x1b1e2a))
+                                            .bg(rgb(theme.surface_raised))
                                             .border_1()
-                                            .border_color(rgb(0x2a2f42))
-                                            .hover(|s| s.bg(rgb(0x232838)))
+                                            .border_color(rgb(theme.border))
+                                            .hover(move |s| s.bg(rgb(theme.row_hover)))
                                             .cursor_pointer()
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .gap_1()
                                             .text_size(px(11.0))
-                                            .text_color(if fetching { rgb(0x93c5fd) } else { rgb(0xd1d5db) })
+                                            .text_color(if fetching { rgb(theme.accent) } else { rgb(theme.text_secondary) })
                                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.fetch_provider_models_for_form(cx)))
-                                            .child(if fetching { icon_rotated(Icon::Loader, 11.5, 0x60a5fa, spin_rad) } else { icon(Icon::RefreshCw, 11.5, 0x9ca3af) })
+                                            .child(if fetching { icon_rotated(Icon::Loader, 11.5, theme.accent, spin_rad) } else { icon(Icon::RefreshCw, 11.5, theme.text_muted) })
                                             .child(if fetching { "Fetching..." } else { "Fetch Models" }),
                                     ),
                             )
@@ -946,7 +1966,7 @@ impl DiveApp {
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .child(div().text_size(px(10.5)).text_color(rgb(0x6b7280)).child(format!("Discovered models (click to toggle, showing {} of {}):", self.discovered_models.len().min(24), self.discovered_models.len())))
+                                        .child(div().text_size(px(10.5)).text_color(rgb(theme.text_muted)).child(format!("Discovered models (click to toggle, showing {} of {}):", self.discovered_models.len().min(24), self.discovered_models.len())))
                                         .child(discovered_chips),
                                 )
                             }),
@@ -954,21 +1974,30 @@ impl DiveApp {
             )
     }
 
-    fn render_settings_ocean(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let whale_id = self.profile.as_ref().map_or_else(|| "Daemon starting...".into(), |p| p.whale_id.to_string());
+    fn render_settings_mesh(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let whale_id = self
+            .profile
+            .as_ref()
+            .map_or_else(|| "Daemon starting...".into(), |p| p.whale_id.to_string());
         let whale_copy = whale_id.clone();
 
         let mut presence_rows = div().flex().flex_col().gap_1p5();
         if self.presence.is_empty() {
-            presence_rows = presence_rows.child(div().text_xs().text_color(rgb(0x6b7280)).child("No active Ocean peers discovered yet."));
+            presence_rows = presence_rows.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child("No active Ocean peers discovered yet."),
+            );
         } else {
             for ev in &self.presence {
                 let (state_text, dot) = match ev.activity {
-                    WhaleActivity::DivingIn => ("Joined", 0x38bdf8),
-                    WhaleActivity::Idle => ("Idle", 0x10b981),
+                    WhaleActivity::DivingIn => ("Joined", theme.accent),
+                    WhaleActivity::Idle => ("Idle", theme.success),
                     WhaleActivity::DeepThinking => ("Reasoning", 0x818cf8),
-                    WhaleActivity::Working => ("Working", 0x34d399),
-                    WhaleActivity::AwaitingApproval => ("Approval Needed", 0xf59e0b),
+                    WhaleActivity::Working => ("Working", theme.success),
+                    WhaleActivity::AwaitingApproval => ("Approval Needed", theme.warning),
                     WhaleActivity::ServingInference => ("Serving Inference", 0x22d3ee),
                 };
                 presence_rows = presence_rows.child(
@@ -976,9 +2005,9 @@ impl DiveApp {
                         .px_3()
                         .py_2()
                         .rounded_lg()
-                        .bg(rgb(0x13151c))
+                        .bg(rgb(theme.surface_raised))
                         .border_1()
-                        .border_color(rgb(0x222532))
+                        .border_color(rgb(theme.border))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -990,17 +2019,77 @@ impl DiveApp {
                                 .items_center()
                                 .gap_2()
                                 .child(div().size(px(6.5)).rounded_full().bg(rgb(dot)))
-                                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xf3f4f6)).child(ev.profile.display_name.clone()))
-                                .child(div().text_xs().text_color(rgb(0x6b7280)).child(format!("{}...", ev.profile.whale_id.short()))),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme.text))
+                                        .child(ev.profile.display_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme.text_muted))
+                                        .child(format!("{}...", ev.profile.whale_id.short())),
+                                ),
                         )
-                        .child(div().text_xs().text_color(rgb(0x9ca3af)).child(state_text)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme.text_secondary))
+                                .child(state_text),
+                        ),
                 );
             }
         }
 
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                settings_card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child("Whale Identity & Transport"))
+                            .child(
+                                icon_btn_hover("copy-whale-id", 26.0, theme.row_hover)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(whale_copy.clone()));
+                                        this.show_toast("Copied WhaleId to clipboard.", false, cx);
+                                    }))
+                                    .child(icon(Icon::Copy, 13.5, theme.text_muted)),
+                            ),
+                    )
+                    .child(div().w_full().min_w_0().truncate().text_xs().text_color(rgb(theme.text_muted)).child(whale_id))
+                    .child(div().text_xs().text_color(rgb(theme.text_faint)).child(format!(
+                        "Status: {} · Connected Islands: {} · Transport: Iroh QUIC + TLS 1.3",
+                        if self.daemon_online { "Online" } else { "Starting" },
+                        self.islands.len()
+                    ))),
+            )
+            .child(
+                settings_card(theme)
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child("Active Ocean Nodes"))
+                    .child(presence_rows),
+            )
+    }
+
+    fn render_settings_access(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+
         let mut peer_rows = div().flex().flex_col().gap_2();
         if self.peers.is_empty() {
-            peer_rows = peer_rows.child(div().text_xs().text_color(rgb(0x6b7280)).child("Zero-trust default: no external peers are authorized."));
+            peer_rows = peer_rows.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child("Zero-trust default: no external peers are authorized."),
+            );
         } else {
             for grant in &self.peers {
                 let peer_rev = grant.peer.clone();
@@ -1020,9 +2109,9 @@ impl DiveApp {
                         .px_3()
                         .py_2()
                         .rounded_lg()
-                        .bg(rgb(0x13151c))
+                        .bg(rgb(theme.surface_raised))
                         .border_1()
-                        .border_color(rgb(0x222532))
+                        .border_color(rgb(theme.border))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1033,8 +2122,13 @@ impl DiveApp {
                                 .flex_row()
                                 .items_center()
                                 .gap_2p5()
-                                .child(div().text_xs().text_color(rgb(0xe5e7eb)).child(format!("{}...", grant.peer.short())))
-                                .child(div().text_xs().text_color(rgb(0x93c5fd)).child(caps)),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme.text))
+                                        .child(format!("{}...", grant.peer.short())),
+                                )
+                                .child(div().text_xs().text_color(rgb(theme.accent)).child(caps)),
                         )
                         .child(
                             div()
@@ -1042,12 +2136,17 @@ impl DiveApp {
                                 .px_2()
                                 .py_0p5()
                                 .rounded_md()
-                                .bg(rgb(0x271418))
-                                .hover(|s| s.bg(rgb(0x3a1b20)))
+                                .bg(rgb(theme.error_surface))
+                                .hover(move |s| s.bg(rgb(theme.row_hover)))
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(0xfca5a5))
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.revoke_peer(peer_rev.clone(), cx)))
+                                .text_color(rgb(theme.error))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.revoke_peer(peer_rev.clone(), cx)
+                                    }),
+                                )
                                 .child("Revoke"),
                         ),
                 );
@@ -1055,9 +2154,18 @@ impl DiveApp {
         }
 
         let mut approval_rows = div().flex().flex_col().gap_2();
-        let pending: Vec<_> = self.approvals.iter().filter(|(_, d)| *d == ApprovalDecision::Pending).collect();
+        let pending: Vec<_> = self
+            .approvals
+            .iter()
+            .filter(|(_, d)| *d == ApprovalDecision::Pending)
+            .collect();
         if pending.is_empty() {
-            approval_rows = approval_rows.child(div().text_xs().text_color(rgb(0x6b7280)).child("No pending remote execution approvals."));
+            approval_rows = approval_rows.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child("No pending remote execution approvals."),
+            );
         } else {
             for (req, _) in pending {
                 let id = req.id;
@@ -1065,14 +2173,19 @@ impl DiveApp {
                     div()
                         .p_3()
                         .rounded_lg()
-                        .bg(rgb(0x221b0e))
+                        .bg(rgb(theme.surface_raised))
                         .border_1()
-                        .border_color(rgba(0xf59e0b55))
+                        .border_color(rgb(theme.warning))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_xs().text_color(rgb(0xfde68a)).child(format!("{} — {}", req.action, req.summary)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme.text))
+                                .child(format!("{} — {}", req.action, req.summary)),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -1088,7 +2201,16 @@ impl DiveApp {
                                         .text_xs()
                                         .text_color(rgb(0xffffff))
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.decide_approval(id, ApprovalDecision::Approved, cx)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.decide_approval(
+                                                    id,
+                                                    ApprovalDecision::Approved,
+                                                    cx,
+                                                )
+                                            }),
+                                        )
                                         .child("Approve"),
                                 )
                                 .child(
@@ -1101,7 +2223,16 @@ impl DiveApp {
                                         .text_xs()
                                         .text_color(rgb(0xffffff))
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.decide_approval(id, ApprovalDecision::Denied, cx)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.decide_approval(
+                                                    id,
+                                                    ApprovalDecision::Denied,
+                                                    cx,
+                                                )
+                                            }),
+                                        )
                                         .child("Deny"),
                                 ),
                         ),
@@ -1109,59 +2240,41 @@ impl DiveApp {
             }
         }
 
-        let grant_btn = |id: &'static str, label: &'static str, role: RolePreset, bg: u32, hv: u32, fg: u32, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .px_3()
-                .py_1p5()
-                .rounded_lg()
-                .bg(rgb(bg))
-                .hover(move |s| s.bg(rgb(hv)))
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(fg))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| this.grant_peer_role(role, w, cx)))
-                .child(label)
-        };
+        let grant_btn =
+            |id: &'static str, label: &'static str, role: RolePreset, cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .px_3()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(rgb(theme.surface_raised))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, w, cx| this.grant_peer_role(role, w, cx)),
+                    )
+                    .child(label)
+            };
 
         div()
             .flex()
             .flex_col()
             .gap_5()
             .child(
-                settings_card()
+                settings_card(theme)
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child("Dive Whale Identity & Ocean Mesh"))
-                            .child(
-                                icon_btn("copy-whale-id", 26.0)
-                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(whale_copy.clone()));
-                                        this.show_toast("Copied WhaleId to clipboard.", false, cx);
-                                    }))
-                                    .child(icon(Icon::Copy, 13.5, 0x9ca3af)),
-                            ),
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text))
+                            .child("Zero-Trust Peer Capabilities"),
                     )
-                    .child(div().w_full().min_w_0().truncate().text_xs().text_color(rgb(0x9ca3af)).child(whale_id))
-                    .child(div().text_xs().text_color(rgb(0x6b7280)).child(format!(
-                        "Status: {} · Connected Islands: {} · Transport: Iroh QUIC + TLS 1.3",
-                        if self.daemon_online { "Online" } else { "Starting" },
-                        self.islands.len()
-                    ))),
-            )
-            .child(
-                settings_card()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child("Active Ocean Nodes"))
-                    .child(presence_rows),
-            )
-            .child(
-                settings_card()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child("Zero-Trust Peer Capabilities"))
                     .child(peer_rows)
                     .child(self.peer_input.clone())
                     .child(
@@ -1169,14 +2282,35 @@ impl DiveApp {
                             .flex()
                             .flex_row()
                             .gap_2()
-                            .child(grant_btn("ocean-grant-infer", "Grant Inference", RolePreset::InferenceOnly, 0x1b2436, 0x232f47, 0x93c5fd, cx))
-                            .child(grant_btn("ocean-grant-collab", "Grant Collaborate", RolePreset::Collaborator, 0x142a24, 0x1a3830, 0x6ee7b7, cx))
-                            .child(grant_btn("ocean-grant-delegate", "Grant Delegate", RolePreset::TrustedDelegate, 0x261d34, 0x322645, 0xc4b5fd, cx)),
+                            .child(grant_btn(
+                                "ocean-grant-infer",
+                                "Grant Inference",
+                                RolePreset::InferenceOnly,
+                                cx,
+                            ))
+                            .child(grant_btn(
+                                "ocean-grant-collab",
+                                "Grant Collaborate",
+                                RolePreset::Collaborator,
+                                cx,
+                            ))
+                            .child(grant_btn(
+                                "ocean-grant-delegate",
+                                "Grant Delegate",
+                                RolePreset::TrustedDelegate,
+                                cx,
+                            )),
                     ),
             )
             .child(
-                settings_card()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child("Host Approvals"))
+                settings_card(theme)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text))
+                            .child("Host Approvals"),
+                    )
                     .child(approval_rows),
             )
     }

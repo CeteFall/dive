@@ -76,6 +76,16 @@ impl ImageAttachment {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub cache_hit_tokens: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
 /// Structured append-only event stream for a Thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -89,17 +99,13 @@ pub enum ThreadEvent {
         images: Vec<ImageAttachment>,
         timestamp: DateTime<Utc>,
     },
-    ReasoningDelta {
-        thread_id: ThreadId,
-        turn_id: TurnId,
-        delta: String,
-        timestamp: DateTime<Utc>,
-    },
     AssistantMessage {
         thread_id: ThreadId,
         turn_id: TurnId,
         content: String,
         reasoning_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
         timestamp: DateTime<Utc>,
     },
     ToolInvoked {
@@ -110,12 +116,27 @@ pub enum ThreadEvent {
         brief: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
         timestamp: DateTime<Utc>,
     },
     ToolCompleted {
         thread_id: ThreadId,
         turn_id: TurnId,
         result: ToolResult,
+        timestamp: DateTime<Utc>,
+    },
+    /// Persisted context-compaction checkpoint so subsequent LLM steps start from a stable,
+    /// prefix-cache-friendly summary while preserving full append-only audit history in SQLite.
+    Compacted {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        summary: String,
+        compacted_events: usize,
+        #[serde(default)]
+        estimated_tokens_before: u64,
+        #[serde(default)]
+        estimated_tokens_after: u64,
         timestamp: DateTime<Utc>,
     },
 }

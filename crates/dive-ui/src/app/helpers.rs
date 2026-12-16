@@ -2,14 +2,15 @@ use base64::Engine as _;
 use chrono::{DateTime, Local, Utc};
 use dive_proto::{
     ImageAttachment, ProjectEntry, ProviderCategory, ProviderProfile, ProviderProtocol,
-    ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, ThreadId, ThreadSummary, ToolCall,
-    ToolResult, TurnStreamChunk, WhaleId, find_provider_preset,
+    ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, ThreadEvent, ThreadId, ThreadSummary,
+    TokenUsage, ToolCall, ToolResult, TurnStreamChunk, WhaleId, find_provider_preset,
 };
 use gpui::{Image, ImageFormat};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const SIDEBAR_FULL_WIDTH: f32 = 252.0;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -18,18 +19,24 @@ pub const MAX_PENDING_IMAGES: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Appearance,
     Keybindings,
-    Models,
-    Ocean,
+    Providers,
+    Execution,
+    Mesh,
+    Access,
 }
 
 impl SettingsTab {
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Appearance => "Appearance",
             Self::Keybindings => "Keybindings",
-            Self::Models => "Models",
-            Self::Ocean => "Ocean & Dive",
+            Self::Providers => "Providers",
+            Self::Execution => "Execution",
+            Self::Mesh => "Ocean Mesh",
+            Self::Access => "Access & Approvals",
         }
     }
 }
@@ -47,11 +54,6 @@ pub enum SidebarViewMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuAnchor {
-    Sidebar,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidePanelTab {
     Changes,
     Activity,
@@ -60,8 +62,15 @@ pub enum SidePanelTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerPopover {
     ProviderModel,
-    Effort,
     Sandbox,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ModelPickerTab {
+    Favorites,
+    #[default]
+    All,
+    Provider(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,22 +135,10 @@ pub struct WorkspaceInfo {
 
 impl WorkspaceInfo {
     pub fn initial() -> Self {
-        let host = std::process::Command::new("scutil")
-            .args(["--get", "ComputerName"])
-            .output()
+        let host = std::env::var("HOSTNAME")
             .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::process::Command::new("hostname")
-                    .arg("-s")
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "Local Machine".into());
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Local".into());
         let candidates = [
             ("VS Code", "Visual Studio Code"),
             ("Cursor", "Cursor"),
@@ -170,6 +167,26 @@ impl WorkspaceInfo {
         }
     }
 
+    pub fn resolve_host_name() -> String {
+        std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::process::Command::new("hostname")
+                    .arg("-s")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "Local Machine".into())
+    }
+
     pub fn current_editor(&self) -> (&'static str, &'static str) {
         self.editors
             .get(self.selected_editor)
@@ -180,13 +197,12 @@ impl WorkspaceInfo {
 
 pub fn detect_project_scripts(root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(root.join("package.json")) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(obj) = val.get("scripts").and_then(|s| s.as_object()) {
-                for (name, _) in obj.iter().take(6) {
-                    out.push((name.clone(), format!("npm run {name}")));
-                }
-            }
+    if let Ok(raw) = std::fs::read_to_string(root.join("package.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(obj) = val.get("scripts").and_then(|s| s.as_object())
+    {
+        for (name, _) in obj.iter().take(6) {
+            out.push((name.clone(), format!("npm run {name}")));
         }
     }
     if root.join("Cargo.toml").exists() {
@@ -212,21 +228,6 @@ pub fn detect_project_scripts(root: &Path) -> Vec<(String, String)> {
     out
 }
 
-#[derive(Debug, Clone)]
-pub struct TerminalEntry {
-    pub command: String,
-    pub cwd_display: String,
-    pub output: String,
-    pub exit_code: Option<i32>,
-    pub running: bool,
-}
-
-pub enum TerminalEvent {
-    Output(String),
-    Cwd(PathBuf),
-    Finished(Option<i32>),
-}
-
 pub struct PendingImage {
     pub id: u64,
     pub attachment: ImageAttachment,
@@ -248,6 +249,10 @@ pub struct ActiveStreamState {
     pub step_briefs: Vec<String>,
     pub live_tools: Vec<LiveToolEntry>,
     pub reasoning_expanded: bool,
+    pub steps: usize,
+    pub live_usage: TokenUsage,
+    pub live_context_tokens: u64,
+    pub streamed_chars: usize,
     pub rx: mpsc::Receiver<TurnStreamChunk>,
 }
 
@@ -261,6 +266,7 @@ impl ActiveStreamState {
             changed = true;
             match chunk {
                 TurnStreamChunk::StepStarted { step } => {
+                    self.steps = self.steps.max(step + 1);
                     if step > 0
                         && !self.reasoning_full.is_empty()
                         && !self.reasoning_full.ends_with("\n\n")
@@ -268,8 +274,14 @@ impl ActiveStreamState {
                         self.reasoning_full.push_str("\n\n");
                     }
                 }
-                TurnStreamChunk::ReasoningDelta(d) => self.reasoning_full.push_str(&d),
-                TurnStreamChunk::ContentDelta(d) => self.content_full.push_str(&d),
+                TurnStreamChunk::ReasoningDelta(d) => {
+                    self.streamed_chars += d.chars().count();
+                    self.reasoning_full.push_str(&d);
+                }
+                TurnStreamChunk::ContentDelta(d) => {
+                    self.streamed_chars += d.chars().count();
+                    self.content_full.push_str(&d);
+                }
                 TurnStreamChunk::ToolInvoked(call) => {
                     // Intermediate assistant text emitted before tool calls is a step brief, not final answer.
                     let pending = self.content_full.trim();
@@ -278,10 +290,7 @@ impl ActiveStreamState {
                     }
                     self.content_full.clear();
                     self.content_shown_chars = 0;
-                    self.live_tools.push(LiveToolEntry {
-                        call,
-                        result: None,
-                    });
+                    self.live_tools.push(LiveToolEntry { call, result: None });
                 }
                 TurnStreamChunk::ToolCompleted(res) => {
                     if let Some(entry) = self
@@ -293,6 +302,15 @@ impl ActiveStreamState {
                         entry.result = Some(res);
                     }
                 }
+                TurnStreamChunk::Usage(u) => {
+                    self.live_usage.prompt_tokens += u.prompt_tokens;
+                    self.live_usage.completion_tokens += u.completion_tokens;
+                    self.live_usage.cache_hit_tokens += u.cache_hit_tokens;
+                    self.live_usage.duration_ms += u.duration_ms;
+                    if u.prompt_tokens + u.completion_tokens > 0 {
+                        self.live_context_tokens = u.prompt_tokens + u.completion_tokens;
+                    }
+                }
                 TurnStreamChunk::TitleGenerating => title_generating = true,
                 TurnStreamChunk::TitleUpdated(s) => title_updated = Some(s),
             }
@@ -301,13 +319,13 @@ impl ActiveStreamState {
         let r_total = self.reasoning_full.chars().count();
         if self.reasoning_shown_chars < r_total {
             let rem = r_total - self.reasoning_shown_chars;
-            self.reasoning_shown_chars += (rem / 4).max(3).min(rem);
+            self.reasoning_shown_chars += rem.div_ceil(3).max(6).min(rem);
             changed = true;
         }
         let c_total = self.content_full.chars().count();
         if self.content_shown_chars < c_total {
             let rem = c_total - self.content_shown_chars;
-            self.content_shown_chars += (rem / 5).max(2).min(rem);
+            self.content_shown_chars += rem.div_ceil(3).max(4).min(rem);
             changed = true;
         }
         (changed, title_updated, title_generating)
@@ -367,21 +385,310 @@ pub fn format_message_timestamp(ts: DateTime<Utc>) -> String {
 }
 
 pub fn format_relative_active_time(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let secs = (now - updated_at).num_seconds();
+    let secs = (now - updated_at).num_seconds().max(0);
     if secs < 60 {
         "now".into()
     } else if secs < 3_600 {
         format!("{}m", secs / 60)
     } else if secs < 86_400 {
         format!("{}h", secs / 3_600)
-    } else if secs < 86_400 * 7 {
-        format!("{}d", secs / 86_400)
     } else if secs < 86_400 * 30 {
-        format!("{}w", secs / (86_400 * 7))
+        format!("{}d", secs / 86_400)
     } else if secs < 86_400 * 365 {
         format!("{}mo", secs / (86_400 * 30))
     } else {
         format!("{}y", secs / (86_400 * 365))
+    }
+}
+
+pub fn format_working_duration(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h", secs / 3_600)
+    }
+}
+
+pub fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+pub fn model_context_window(model: &str) -> u64 {
+    let m = model.to_ascii_lowercase();
+    if m.contains("gemini") {
+        1_000_000
+    } else if m.contains("claude") {
+        200_000
+    } else if m.contains("gpt-4.1") || m.contains("gpt-5") {
+        400_000
+    } else {
+        128_000
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionTelemetry {
+    pub turns: usize,
+    pub steps: usize,
+    pub tok_per_sec: Option<u64>,
+    pub total_tokens: u64,
+    pub cache_hit_pct: u8,
+    pub context_pct: u8,
+}
+
+pub fn compute_session_telemetry(
+    events: &[ThreadEvent],
+    active_stream: Option<&ActiveStreamState>,
+    model: &str,
+) -> SessionTelemetry {
+    let mut turns = 0usize;
+    let mut steps = 0usize;
+    let mut prompt_sum = 0u64;
+    let mut completion_sum = 0u64;
+    let mut cache_hit_sum = 0u64;
+    let mut duration_ms_sum = 0u64;
+    let mut latest_context = 0u64;
+    let mut fallback_chars = 0u64;
+    let mut prev_was_tool_step = false;
+
+    for ev in events {
+        match ev {
+            ThreadEvent::UserMessage { content, .. } => {
+                turns += 1;
+                fallback_chars += content.chars().count() as u64;
+                prev_was_tool_step = false;
+            }
+            ThreadEvent::AssistantMessage {
+                content,
+                reasoning_summary,
+                usage,
+                ..
+            } => {
+                steps += 1;
+                fallback_chars += content.chars().count() as u64
+                    + reasoning_summary
+                        .as_ref()
+                        .map_or(0, |r| r.chars().count() as u64);
+                if let Some(u) = usage {
+                    prompt_sum += u.prompt_tokens;
+                    completion_sum += u.completion_tokens;
+                    cache_hit_sum += u.cache_hit_tokens;
+                    duration_ms_sum += u.duration_ms;
+                    if u.prompt_tokens + u.completion_tokens > 0 {
+                        latest_context = u.prompt_tokens + u.completion_tokens;
+                    }
+                }
+                prev_was_tool_step = false;
+            }
+            ThreadEvent::ToolInvoked {
+                call,
+                brief,
+                reasoning_content,
+                usage,
+                ..
+            } => {
+                if usage.is_some() || !prev_was_tool_step {
+                    steps += 1;
+                }
+                prev_was_tool_step = true;
+                fallback_chars += call.arguments_json.chars().count() as u64
+                    + brief.as_ref().map_or(0, |b| b.chars().count() as u64)
+                    + reasoning_content
+                        .as_ref()
+                        .map_or(0, |r| r.chars().count() as u64);
+                if let Some(u) = usage {
+                    prompt_sum += u.prompt_tokens;
+                    completion_sum += u.completion_tokens;
+                    cache_hit_sum += u.cache_hit_tokens;
+                    duration_ms_sum += u.duration_ms;
+                    if u.prompt_tokens + u.completion_tokens > 0 {
+                        latest_context = u.prompt_tokens + u.completion_tokens;
+                    }
+                }
+            }
+            ThreadEvent::ToolCompleted { result, .. } => {
+                fallback_chars += result.output.chars().count() as u64;
+                prev_was_tool_step = false;
+            }
+            ThreadEvent::Compacted {
+                summary,
+                estimated_tokens_after,
+                ..
+            } => {
+                fallback_chars = summary.chars().count() as u64;
+                if *estimated_tokens_after > 0 {
+                    latest_context = *estimated_tokens_after;
+                }
+                prev_was_tool_step = false;
+            }
+        }
+    }
+
+    let mut live_tps: Option<u64> = None;
+    if let Some(stream) = active_stream {
+        steps += stream.steps.max(1);
+        prompt_sum += stream.live_usage.prompt_tokens;
+        completion_sum += stream.live_usage.completion_tokens;
+        cache_hit_sum += stream.live_usage.cache_hit_tokens;
+        duration_ms_sum += stream.live_usage.duration_ms;
+        if stream.live_context_tokens > 0 {
+            latest_context = stream.live_context_tokens;
+        }
+        let elapsed_s = stream.started_at.elapsed().as_secs_f64();
+        let est_out = stream
+            .live_usage
+            .completion_tokens
+            .max((stream.streamed_chars as u64) / 3);
+        if elapsed_s >= 0.4 && est_out > 0 {
+            live_tps = Some((est_out as f64 / elapsed_s).round() as u64);
+        }
+        fallback_chars += stream.streamed_chars as u64;
+    }
+
+    let total_tokens = if prompt_sum + completion_sum > 0 {
+        prompt_sum + completion_sum
+    } else {
+        fallback_chars / 4
+    };
+    if latest_context == 0 && total_tokens > 0 {
+        latest_context = total_tokens;
+    }
+
+    let tok_per_sec = live_tps.or_else(|| {
+        if completion_sum > 0 && duration_ms_sum >= 100 {
+            Some(((completion_sum as f64) / (duration_ms_sum as f64 / 1000.0)).round() as u64)
+        } else {
+            None
+        }
+    });
+    let cache_hit_pct = cache_hit_sum
+        .saturating_mul(100)
+        .checked_div(prompt_sum)
+        .unwrap_or(0)
+        .min(100) as u8;
+    let ctx_win = model_context_window(model).max(1);
+    let context_pct = ((latest_context.saturating_mul(100)) / ctx_win).min(100) as u8;
+
+    SessionTelemetry {
+        turns,
+        steps,
+        tok_per_sec,
+        total_tokens,
+        cache_hit_pct,
+        context_pct,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarBucket {
+    Pinned,
+    Active,
+    Working,
+    Settled,
+    Projects,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RowAnim {
+    from_y: f32,
+    fade_in: bool,
+    started_at: Instant,
+}
+
+const SIDEBAR_MOTION_MS: f32 = 180.0;
+
+#[derive(Debug, Default)]
+pub struct SidebarMotion {
+    slots: HashMap<ThreadId, (SidebarBucket, f32)>,
+    anims: HashMap<ThreadId, RowAnim>,
+}
+
+impl SidebarMotion {
+    pub fn sync(&mut self, next: &[(ThreadId, SidebarBucket, f32)], now: Instant) -> bool {
+        self.prune(now);
+        if self.slots.is_empty() {
+            for &(tid, bucket, y) in next {
+                self.slots.insert(tid, (bucket, y));
+            }
+            return false;
+        }
+
+        let mut next_slots = HashMap::with_capacity(next.len());
+        for &(tid, bucket, new_y) in next {
+            next_slots.insert(tid, (bucket, new_y));
+            if let Some(&(old_bucket, old_y)) = self.slots.get(&tid) {
+                let rem_y = self.sample(tid, now).0;
+                if old_bucket == bucket {
+                    let delta = (old_y + rem_y) - new_y;
+                    if delta.abs() > 1.0 {
+                        self.anims.insert(
+                            tid,
+                            RowAnim {
+                                from_y: delta.clamp(-320.0, 320.0),
+                                fade_in: false,
+                                started_at: now,
+                            },
+                        );
+                    }
+                } else {
+                    // Cross-section move (Active <-> Working <-> Settled <-> Pinned): smooth fade-slide.
+                    let travel = if new_y >= old_y { -20.0 } else { 20.0 };
+                    self.anims.insert(
+                        tid,
+                        RowAnim {
+                            from_y: travel,
+                            fade_in: true,
+                            started_at: now,
+                        },
+                    );
+                }
+            } else {
+                // Newly visible row (created or shelf expanded).
+                self.anims.insert(
+                    tid,
+                    RowAnim {
+                        from_y: -14.0,
+                        fade_in: true,
+                        started_at: now,
+                    },
+                );
+            }
+        }
+        self.anims.retain(|tid, _| next_slots.contains_key(tid));
+        self.slots = next_slots;
+        !self.anims.is_empty()
+    }
+
+    pub fn sample(&self, tid: ThreadId, now: Instant) -> (f32, f32) {
+        let Some(anim) = self.anims.get(&tid) else {
+            return (0.0, 1.0);
+        };
+        let t = (now.saturating_duration_since(anim.started_at).as_secs_f32() * 1000.0
+            / SIDEBAR_MOTION_MS)
+            .clamp(0.0, 1.0);
+        let eased = ease_out_cubic(t);
+        let offset_y = anim.from_y * (1.0 - eased);
+        let opacity = if anim.fade_in { eased } else { 1.0 };
+        (offset_y, opacity)
+    }
+
+    pub fn prune(&mut self, now: Instant) {
+        self.anims.retain(|_, a| {
+            now.saturating_duration_since(a.started_at).as_secs_f32() * 1000.0 < SIDEBAR_MOTION_MS
+        });
+    }
+
+    pub fn has_active(&self) -> bool {
+        !self.anims.is_empty()
     }
 }
 
@@ -453,10 +760,11 @@ pub fn default_runtime_settings() -> RuntimeSettingsSnapshot {
 }
 
 pub fn shorten_home_path(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() && path.starts_with(&home) {
-            return format!("~{}", &path[home.len()..]);
-        }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && path.starts_with(&home)
+    {
+        return format!("~{}", &path[home.len()..]);
     }
     path.to_string()
 }
@@ -470,7 +778,10 @@ pub fn attachment_cache_key(att: &ImageAttachment) -> u64 {
     h.finish()
 }
 
-pub fn detect_image_format(path: Option<&Path>, bytes: &[u8]) -> Option<(ImageFormat, &'static str)> {
+pub fn detect_image_format(
+    path: Option<&Path>,
+    bytes: &[u8],
+) -> Option<(ImageFormat, &'static str)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some((ImageFormat::Png, "image/png"));
     }
@@ -532,7 +843,11 @@ pub fn load_image_from_path(path: &Path, id: u64) -> Result<PendingImage, String
     })
 }
 
-pub fn pending_from_gpui_image(image: Image, id: u64, index: usize) -> Result<PendingImage, String> {
+pub fn pending_from_gpui_image(
+    image: Image,
+    id: u64,
+    index: usize,
+) -> Result<PendingImage, String> {
     if image.bytes.is_empty() {
         return Err("Clipboard image is empty.".into());
     }
@@ -542,8 +857,8 @@ pub fn pending_from_gpui_image(image: Image, id: u64, index: usize) -> Result<Pe
             image.bytes.len() as f64 / (1024.0 * 1024.0)
         ));
     }
-    let (format, media_type) = detect_image_format(None, &image.bytes)
-        .unwrap_or((image.format, image.format.mime_type()));
+    let (format, media_type) =
+        detect_image_format(None, &image.bytes).unwrap_or((image.format, image.format.mime_type()));
     let data_base64 = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
     Ok(PendingImage {
         id,
@@ -590,15 +905,16 @@ pub fn anim_progress(started: Option<Instant>, duration_ms: f32) -> f32 {
 
 pub fn parse_hex_color(s: &str) -> Option<u32> {
     let t = s.trim().trim_start_matches('#');
-    (t.len() == 6).then(|| u32::from_str_radix(t, 16).ok()).flatten()
+    (t.len() == 6)
+        .then(|| u32::from_str_radix(t, 16).ok())
+        .flatten()
 }
 
 pub fn peer_accent_from_id(id: &WhaleId) -> u32 {
     const PALETTE: [u32; 6] = [0x34d399, 0x38bdf8, 0xa78bfa, 0xfbbf24, 0xf472b6, 0x2dd4bf];
-    let h = id
-        .0
-        .bytes()
-        .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+    let h =
+        id.0.bytes()
+            .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
     PALETTE[h % PALETTE.len()]
 }
 
@@ -656,11 +972,7 @@ pub fn clip_one_line(s: &str, max_chars: usize) -> String {
 
 /// Extract a concise single-line brief snippet from explicit brief text or reasoning fallback.
 pub fn extract_brief_snippet(text: &str, max_chars: usize) -> Option<String> {
-    let line = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
+    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
     let cleaned = clip_one_line(line, max_chars);
     (!cleaned.is_empty()).then_some(cleaned)
 }
@@ -683,6 +995,18 @@ pub fn describe_tool_call(call: &ToolCall) -> (String, String) {
             "Wrote".into(),
             clip_one_line(v["path"].as_str().unwrap_or(""), 72),
         ),
+        "edit_file" => (
+            "Edited".into(),
+            clip_one_line(v["path"].as_str().unwrap_or(""), 72),
+        ),
+        "web_search" => (
+            "Searched web".into(),
+            clip_one_line(v["query"].as_str().unwrap_or(""), 72),
+        ),
+        "web_fetch" => (
+            "Fetched".into(),
+            clip_one_line(v["url"].as_str().unwrap_or(""), 72),
+        ),
         "list_dir" => (
             "Listed".into(),
             clip_one_line(v["path"].as_str().unwrap_or("."), 72),
@@ -691,7 +1015,9 @@ pub fn describe_tool_call(call: &ToolCall) -> (String, String) {
             let path = v["path"].as_str().unwrap_or(".");
             let target = match (v["query"].as_str(), v["extension"].as_str()) {
                 (Some(q), _) if !q.is_empty() => format!("{q} in {path}"),
-                (_, Some(ext)) if !ext.is_empty() => format!("*.{} in {path}", ext.trim_start_matches('.')),
+                (_, Some(ext)) if !ext.is_empty() => {
+                    format!("*.{} in {path}", ext.trim_start_matches('.'))
+                }
                 _ => path.to_string(),
             };
             ("Found files".into(), clip_one_line(&target, 72))
@@ -699,7 +1025,10 @@ pub fn describe_tool_call(call: &ToolCall) -> (String, String) {
         "search_text" => {
             let q = v["query"].as_str().unwrap_or("");
             let path = v["path"].as_str().unwrap_or(".");
-            ("Searched".into(), clip_one_line(&format!("\"{q}\" in {path}"), 72))
+            (
+                "Searched".into(),
+                clip_one_line(&format!("\"{q}\" in {path}"), 72),
+            )
         }
         "run_command" => {
             let cmd = if let Some(c) = v["command"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -741,15 +1070,19 @@ where
         }
         match call.name.as_str() {
             "run_command" => commands += 1,
-            "read_file" => reads += 1,
-            "write_file" => writes += 1,
-            "search_text" => searches += 1,
+            "read_file" | "web_fetch" => reads += 1,
+            "write_file" | "edit_file" => writes += 1,
+            "search_text" | "web_search" => searches += 1,
             "list_dir" | "find_files" => explores += 1,
             _ => others += 1,
         }
     }
     let plural = |n: usize, one: &str, many: &str| {
-        if n == 1 { format!("{n} {one}") } else { format!("{n} {many}") }
+        if n == 1 {
+            format!("{n} {one}")
+        } else {
+            format!("{n} {many}")
+        }
     };
     let mut parts: Vec<String> = Vec::new();
     if commands > 0 {

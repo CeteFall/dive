@@ -1,15 +1,17 @@
 mod app;
+mod appearance;
 mod composer_triggers;
 mod icons;
 mod ipc_client;
 mod keybindings;
 mod markdown;
+mod selectable_text;
+mod terminal;
 mod text_input;
 
 use app::DiveApp;
 use gpui::{
-    App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px,
-    size,
+    App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 use ipc_client::IpcClient;
@@ -21,16 +23,16 @@ actions!(dive_app, [Quit, HideApp]);
 fn resolve_data_dir() -> PathBuf {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--data-dir" {
-            if let Some(dir) = args.next() {
-                return PathBuf::from(dir);
-            }
+        if arg == "--data-dir"
+            && let Some(dir) = args.next()
+        {
+            return PathBuf::from(dir);
         }
     }
-    if let Ok(env_dir) = std::env::var("DIVE_DATA_DIR") {
-        if !env_dir.trim().is_empty() {
-            return PathBuf::from(env_dir);
-        }
+    if let Ok(env_dir) = std::env::var("DIVE_DATA_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        return PathBuf::from(env_dir);
     }
     PathBuf::from(".dive")
 }

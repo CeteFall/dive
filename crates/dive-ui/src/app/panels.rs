@@ -1,212 +1,113 @@
 use super::helpers::*;
-use super::ui_kit::{divider, icon_btn};
+use super::ui_kit::{divider, icon_btn_hover};
 use super::*;
 use crate::icons::{Icon, icon, icon_rotated};
 use crate::keybindings::{KeybindingAction, format_keystroke_display};
-use crate::text_input::InputNavKey;
+use crate::terminal::TerminalView;
 use dive_proto::ThreadEvent;
-use gpui::{Context, Focusable, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{
+    Context, Focusable, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px, rgb,
+    rgba,
+};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 
 impl DiveApp {
-    pub(super) fn drain_terminal_events(&mut self, cx: &mut Context<Self>) {
-        let (mut done, mut grew) = (false, false);
-        if let Some(rx) = &self.terminal_rx {
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    TerminalEvent::Output(chunk) => {
-                        if let Some(last) = self.terminal_entries.last_mut() {
-                            last.output.push_str(&chunk);
-                            if last.output.len() > 64_000 {
-                                let trim = last.output.len() - 48_000;
-                                if let Some(nl) = last.output[trim..].find('\n') {
-                                    last.output.drain(..trim + nl + 1);
-                                }
-                            }
-                            grew = true;
-                        }
-                    }
-                    TerminalEvent::Cwd(dir) if dir.is_dir() => self.terminal_cwd = dir,
-                    TerminalEvent::Cwd(_) => {}
-                    TerminalEvent::Finished(code) => {
-                        if let Some(last) = self.terminal_entries.last_mut() {
-                            last.running = false;
-                            last.exit_code = code;
-                        }
-                        self.terminal_running_pid = None;
-                        done = true;
-                        grew = true;
-                    }
-                }
+    pub(super) fn active_terminal_is_focused(&self, w: &Window, cx: &App) -> bool {
+        self.terminal_open
+            && self
+                .terminals
+                .get(self.active_terminal_idx)
+                .is_some_and(|t| t.read(cx).focus_handle(cx).is_focused(w))
+    }
+
+    pub(super) fn sync_terminals_appearance(&mut self, cx: &mut Context<Self>) {
+        let palette = self.theme();
+        let font = SharedString::from(self.appearance.terminal_font().to_string());
+        let size = self.appearance.config.terminal_font_size as f32;
+        for term in &self.terminals {
+            term.update(cx, |t, cx| {
+                t.set_appearance(palette, font.clone(), size, cx)
+            });
+        }
+    }
+
+    pub(super) fn open_new_terminal_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self
+            .effective_project_dir()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let palette = self.theme();
+        let font = SharedString::from(self.appearance.terminal_font().to_string());
+        let size = self.appearance.config.terminal_font_size as f32;
+        let term = cx.new(|cx| TerminalView::new(cwd, palette, font, size, cx));
+        self.terminals.push(term.clone());
+        self.active_terminal_idx = self.terminals.len() - 1;
+        w.focus(&term.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_terminal_tab(
+        &mut self,
+        idx: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.terminals.len() {
+            return;
+        }
+        self.terminals.remove(idx);
+        if self.terminals.is_empty() {
+            self.active_terminal_idx = 0;
+            self.terminal_open = false;
+            self.focus_prompt(w, cx);
+        } else {
+            self.active_terminal_idx = self.active_terminal_idx.min(self.terminals.len() - 1);
+            if let Some(t) = self.terminals.get(self.active_terminal_idx) {
+                w.focus(&t.focus_handle(cx), cx);
             }
         }
-        if done {
-            self.terminal_rx = None;
-            self.refresh_workspace_info(cx);
-            if self.side_panel_open && self.side_panel_tab == SidePanelTab::Changes {
-                self.refresh_git_changes(cx);
-            }
-        }
-        if grew {
-            self.terminal_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn ensure_active_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.terminals.is_empty() {
+            self.open_new_terminal_tab(w, cx);
+        } else if let Some(t) = self.terminals.get(self.active_terminal_idx) {
+            w.focus(&t.focus_handle(cx), cx);
         }
     }
 
     pub(super) fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.terminal_open = !self.terminal_open;
         if self.terminal_open {
-            if let Some(proj) = self.effective_project_dir() {
-                if self.terminal_entries.is_empty() {
-                    self.terminal_cwd = proj;
-                }
-            }
-            w.focus(&self.terminal_input.focus_handle(cx), cx);
+            self.ensure_active_terminal(w, cx);
         } else {
             self.focus_prompt(w, cx);
         }
         cx.notify();
     }
 
-    pub(super) fn on_toggle_terminal(&mut self, _: &ToggleTerminal, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_toggle_terminal(
+        &mut self,
+        _: &ToggleTerminal,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.recording_keybinding.is_none() {
             self.toggle_terminal(w, cx);
         }
     }
 
-    pub(super) fn handle_terminal_history_nav(&mut self, key: InputNavKey, w: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal_history.is_empty() {
-            return;
+    pub(super) fn send_to_terminal(&mut self, input: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.terminal_open {
+            self.terminal_open = true;
         }
-        match key {
-            InputNavKey::Up => {
-                let next = self
-                    .terminal_history_idx
-                    .map_or(self.terminal_history.len() - 1, |i| i.saturating_sub(1));
-                self.terminal_history_idx = Some(next);
-                let cmd = self.terminal_history[next].clone();
-                self.terminal_input.update(cx, |i, cx| i.set_text(cmd, w, cx));
-            }
-            InputNavKey::Down => {
-                let Some(curr) = self.terminal_history_idx else { return };
-                if curr + 1 < self.terminal_history.len() {
-                    self.terminal_history_idx = Some(curr + 1);
-                    let cmd = self.terminal_history[curr + 1].clone();
-                    self.terminal_input.update(cx, |i, cx| i.set_text(cmd, w, cx));
-                } else {
-                    self.terminal_history_idx = None;
-                    self.terminal_input.update(cx, |i, cx| i.clear(w, cx));
-                }
-            }
-            InputNavKey::Tab => {}
-        }
-    }
-
-    pub(super) fn run_terminal_command(&mut self, raw: String, w: &mut Window, cx: &mut Context<Self>) {
-        let cmd = raw.trim().to_string();
-        if cmd.is_empty() {
-            return;
-        }
-        self.terminal_input.update(cx, |i, cx| i.clear(w, cx));
-        if self.terminal_history.last().map(String::as_str) != Some(cmd.as_str()) {
-            self.terminal_history.push(cmd.clone());
-            if self.terminal_history.len() > 100 {
-                let excess = self.terminal_history.len() - 100;
-                self.terminal_history.drain(..excess);
-            }
-        }
-        self.terminal_history_idx = None;
-
-        if cmd == "clear" {
-            self.terminal_entries.clear();
-            cx.notify();
-            return;
-        }
-        if self.terminal_rx.is_some() {
-            self.show_toast("A terminal command is already running. Stop it first.", true, cx);
-            return;
-        }
-
-        let cwd = if self.terminal_cwd.is_dir() {
-            self.terminal_cwd.clone()
-        } else {
-            self.effective_project_dir()
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        };
-        self.terminal_entries.push(TerminalEntry {
-            command: cmd.clone(),
-            cwd_display: shorten_home_path(&cwd.to_string_lossy()),
-            output: String::new(),
-            exit_code: None,
-            running: true,
-        });
-        if self.terminal_entries.len() > 80 {
-            let excess = self.terminal_entries.len() - 80;
-            self.terminal_entries.drain(..excess);
-        }
-
-        let (tx, rx) = mpsc::channel::<TerminalEvent>();
-        self.terminal_rx = Some(rx);
-        self.terminal_scroll.scroll_to_bottom();
-        self.ensure_anim_loop(cx);
-
-        let sentinel = "__DIVE_TERM_PWD__";
-        let wrapped = format!(
-            "{{\n{cmd}\n}} 2>&1\n__dive_ec=$?\nprintf '\\n{sentinel}%s\\n' \"$PWD\"\nexit $__dive_ec"
-        );
-        match Command::new("/bin/zsh")
-            .args(["-lc", &wrapped])
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => {
-                self.terminal_running_pid = Some(child.id());
-                let stdout = child.stdout.take();
-                std::thread::spawn(move || {
-                    if let Some(out) = stdout {
-                        for line in BufReader::new(out).lines().map_while(Result::ok) {
-                            if let Some(rest) = line.strip_prefix(sentinel) {
-                                let _ = tx.send(TerminalEvent::Cwd(PathBuf::from(rest.trim())));
-                            } else {
-                                let _ = tx.send(TerminalEvent::Output(format!("{line}\n")));
-                            }
-                        }
-                    }
-                    let _ = tx.send(TerminalEvent::Finished(child.wait().ok().and_then(|s| s.code())));
-                });
-            }
-            Err(err) => {
-                if let Some(last) = self.terminal_entries.last_mut() {
-                    last.output = format!("Failed to spawn shell: {err}\n");
-                    last.running = false;
-                    last.exit_code = Some(1);
-                }
-                self.terminal_rx = None;
-                self.terminal_running_pid = None;
-            }
+        self.ensure_active_terminal(w, cx);
+        if let Some(term) = self.terminals.get(self.active_terminal_idx) {
+            term.read(cx).write_bytes(input.as_bytes());
         }
         cx.notify();
-    }
-
-    pub(super) fn stop_terminal_command(&mut self, cx: &mut Context<Self>) {
-        if let Some(pid) = self.terminal_running_pid.take() {
-            let pid_s = pid.to_string();
-            let _ = Command::new("pkill").args(["-TERM", "-P", &pid_s]).status();
-            let _ = Command::new("kill").args(["-TERM", &pid_s]).status();
-            if let Some(last) = self.terminal_entries.last_mut() {
-                last.output.push_str("\n^C (terminated)\n");
-                last.running = false;
-                last.exit_code = Some(130);
-            }
-            self.terminal_rx = None;
-            cx.notify();
-        }
     }
 
     pub(super) fn toggle_side_panel(&mut self, cx: &mut Context<Self>) {
@@ -217,7 +118,12 @@ impl DiveApp {
         cx.notify();
     }
 
-    pub(super) fn on_toggle_side_panel(&mut self, _: &ToggleSidePanel, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_toggle_side_panel(
+        &mut self,
+        _: &ToggleSidePanel,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.recording_keybinding.is_none() {
             self.toggle_side_panel(cx);
         }
@@ -254,10 +160,14 @@ impl DiveApp {
                     let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
-                    let status_out = git(&["status", "--porcelain=v1", "-uall"]).unwrap_or_default();
+                    let status_out =
+                        git(&["status", "--porcelain=v1", "-uall"]).unwrap_or_default();
 
                     let mut numstat: HashMap<String, (usize, usize)> = HashMap::new();
-                    for args in [&["diff", "--numstat"][..], &["diff", "--cached", "--numstat"][..]] {
+                    for args in [
+                        &["diff", "--numstat"][..],
+                        &["diff", "--cached", "--numstat"][..],
+                    ] {
                         if let Some(out) = git(args) {
                             for line in out.lines() {
                                 let parts: Vec<&str> = line.split('\t').collect();
@@ -284,7 +194,11 @@ impl DiveApp {
                                 .to_string();
                             let (added, removed) = numstat.get(&path).copied().unwrap_or((0, 0));
                             GitChangedFile {
-                                status: if code.is_empty() { "M".into() } else { code.into() },
+                                status: if code.is_empty() {
+                                    "M".into()
+                                } else {
+                                    code.into()
+                                },
                                 path,
                                 added,
                                 removed,
@@ -315,7 +229,9 @@ impl DiveApp {
     }
 
     pub(super) fn load_git_file_diff(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(root) = self.effective_project_dir() else { return };
+        let Some(root) = self.effective_project_dir() else {
+            return;
+        };
         let untracked = self
             .git_changes
             .iter()
@@ -375,82 +291,108 @@ impl DiveApp {
     }
 
     pub(super) fn render_bottom_terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cwd_label = shorten_home_path(&self.terminal_cwd.to_string_lossy());
-        let is_running = self.terminal_rx.is_some();
-        let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
-        let shortcut = format_keystroke_display(self.keybindings.binding(KeybindingAction::ToggleTerminal));
+        let theme = self.theme();
+        let shortcut =
+            format_keystroke_display(self.keybindings.binding(KeybindingAction::ToggleTerminal));
+        let active_term = self.terminals.get(self.active_terminal_idx).cloned();
+        let cwd_label = active_term
+            .as_ref()
+            .map(|t| shorten_home_path(&t.read(cx).cwd().to_string_lossy()))
+            .unwrap_or_default();
+        let exited = active_term.as_ref().is_some_and(|t| t.read(cx).is_exited());
 
-        let mut rows = div().w_full().min_w_0().flex().flex_col().gap_2().font_family("Menlo");
-        if self.terminal_entries.is_empty() {
-            rows = rows.child(
+        let mut tabs = div().flex().flex_row().items_center().gap_1().min_w_0();
+        for (idx, term) in self.terminals.iter().enumerate() {
+            let sel = idx == self.active_terminal_idx;
+            let label = format!("{} {}", term.read(cx).title(), idx + 1);
+            let show_close = self.terminals.len() > 1;
+            tabs = tabs.child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(0x525866))
-                    .child(format!("Integrated shell in {cwd_label} — type a command below and press Enter.")),
-            );
-        } else {
-            for (idx, e) in self.terminal_entries.iter().enumerate() {
-                let mut block = div()
-                    .id(SharedString::from(format!("term-entry-{idx}")))
-                    .w_full()
-                    .min_w_0()
+                    .id(SharedString::from(format!("term-tab-{idx}")))
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if sel {
+                        rgb(theme.row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
                     .flex()
-                    .flex_col()
-                    .gap_0p5()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, w, cx| {
+                            this.active_terminal_idx = idx;
+                            if let Some(t) = this.terminals.get(idx) {
+                                w.focus(&t.focus_handle(cx), cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(
+                        Icon::Terminal,
+                        11.5,
+                        if sel { theme.accent } else { theme.text_muted },
+                    ))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(px(11.5))
-                            .child(div().flex_shrink_0().text_size(px(10.5)).text_color(rgb(0x525866)).child(e.cwd_display.clone()))
-                            .child(div().flex_shrink_0().text_color(rgb(0x34d399)).child("$"))
-                            .child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).text_color(rgb(0xf3f4f6)).child(e.command.clone()))
-                            .when(e.running, |el| el.child(icon_rotated(Icon::Loader, 11.5, 0x60a5fa, spin_rad)))
-                            .when_some(e.exit_code.filter(|&c| c != 0), |el, code| {
-                                el.child(
-                                    div()
-                                        .px_1p5()
-                                        .rounded_sm()
-                                        .bg(rgb(0x3a1b20))
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(0xfca5a5))
-                                        .child(format!("exit {code}")),
+                            .text_size(px(11.0))
+                            .font_weight(if sel {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if sel {
+                                rgb(theme.text)
+                            } else {
+                                rgb(theme.text_muted)
+                            })
+                            .child(label),
+                    )
+                    .when(show_close, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("term-tab-close-{idx}")))
+                                .size(px(14.0))
+                                .rounded_sm()
+                                .hover(move |s| s.bg(rgb(theme.border_strong)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, w, cx| {
+                                        cx.stop_propagation();
+                                        this.close_terminal_tab(idx, w, cx);
+                                    }),
                                 )
-                            }),
-                    );
-                if !e.output.is_empty() {
-                    block = block.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .pl_3()
-                            .text_size(px(11.5))
-                            .text_color(rgb(0xb8beca))
-                            .child(e.output.trim_end_matches('\n').to_string()),
-                    );
-                }
-                rows = rows.child(block);
-            }
+                                .child(icon(Icon::X, 9.5, theme.text_muted)),
+                        )
+                    }),
+            );
         }
 
         div()
             .flex_shrink_0()
             .w_full()
-            .h(px(220.0))
-            .bg(rgb(0x0b0d12))
+            .h(px(self.terminal_height_px))
+            .bg(rgb(theme.terminal_bg))
             .border_t_1()
-            .border_color(rgb(0x1f222d))
+            .border_color(rgb(theme.border))
             .flex()
             .flex_col()
             .child(
                 div()
-                    .h(px(30.0))
+                    .h(px(32.0))
                     .flex_shrink_0()
-                    .px_3()
+                    .px_2p5()
+                    .bg(rgb(theme.surface))
                     .border_b_1()
-                    .border_color(rgb(0x181b24))
+                    .border_color(rgb(theme.border_subtle))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -462,10 +404,29 @@ impl DiveApp {
                             .flex_row()
                             .items_center()
                             .min_w_0()
-                            .gap_2()
-                            .child(icon(Icon::Terminal, 13.0, 0x38bdf8))
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xe5e7eb)).child("Terminal"))
-                            .child(div().min_w_0().truncate().text_size(px(11.0)).text_color(rgb(0x6b7280)).child(cwd_label)),
+                            .gap_1p5()
+                            .child(tabs)
+                            .child(
+                                icon_btn_hover("term-new-tab", 22.0, theme.row_hover)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            this.open_new_terminal_tab(w, cx)
+                                        }),
+                                    )
+                                    .child(icon(Icon::Plus, 12.5, theme.text_muted)),
+                            )
+                            .when(!cwd_label.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .pl_1()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(theme.text_faint))
+                                        .child(cwd_label),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -474,85 +435,98 @@ impl DiveApp {
                             .items_center()
                             .flex_shrink_0()
                             .gap_1()
-                            .when(is_running, |el| {
-                                el.child(
-                                    div()
-                                        .id("term-stop-btn")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(rgb(0x3a1b20))
-                                        .hover(|s| s.bg(rgb(0x4c2128)))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(0xfca5a5))
-                                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.stop_terminal_command(cx)))
-                                        .child(icon(Icon::Square, 9.0, 0xf87171))
-                                        .child("Stop"),
-                                )
-                            })
+                            .child(
+                                div()
+                                    .id("term-restart-btn")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(if exited {
+                                        rgb(theme.accent)
+                                    } else {
+                                        rgb(theme.text_muted)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            let dir = this.effective_project_dir();
+                                            if let Some(t) = this
+                                                .terminals
+                                                .get(this.active_terminal_idx)
+                                                .cloned()
+                                            {
+                                                t.update(cx, |term, cx| term.restart(dir, cx));
+                                                w.focus(&t.focus_handle(cx), cx);
+                                            }
+                                        }),
+                                    )
+                                    .child("Restart"),
+                            )
                             .child(
                                 div()
                                     .id("term-clear-btn")
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .hover(|s| s.bg(rgb(0x1b1e28)))
+                                    .hover(move |s| s.bg(rgb(theme.row_hover)))
                                     .cursor_pointer()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(0x6b7280))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                        this.terminal_entries.clear();
-                                        cx.notify();
-                                    }))
+                                    .text_color(rgb(theme.text_muted))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            if let Some(t) = this
+                                                .terminals
+                                                .get(this.active_terminal_idx)
+                                                .cloned()
+                                            {
+                                                t.update(cx, |term, cx| term.clear(cx));
+                                                w.focus(&t.focus_handle(cx), cx);
+                                            }
+                                        }),
+                                    )
                                     .child("Clear"),
                             )
-                            .child(div().px_1p5().py_0p5().rounded_sm().bg(rgb(0x141720)).text_size(px(10.0)).text_color(rgb(0x525866)).child(shortcut))
                             .child(
-                                icon_btn("term-close-btn", 22.0)
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx)))
-                                    .child(icon(Icon::X, 12.5, 0x8b92a5)),
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(theme.surface_raised))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(theme.text_faint))
+                                    .child(shortcut),
+                            )
+                            .child(
+                                icon_btn_hover("term-close-btn", 22.0, theme.row_hover)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx)),
+                                    )
+                                    .child(icon(Icon::X, 12.5, theme.text_muted)),
                             ),
                     ),
             )
             .child(
                 div()
-                    .id("terminal-output-scroll")
-                    .track_scroll(&self.terminal_scroll)
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .overflow_y_scroll()
-                    .px_3p5()
-                    .py_2()
-                    .child(rows),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px_3p5()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(rgb(0x171a23))
-                    .bg(rgb(0x0d1016))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .font_family("Menlo")
-                    .child(div().flex_shrink_0().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x34d399)).child("$"))
-                    .child(div().flex_1().min_w_0().child(self.terminal_input.clone())),
+                    .w_full()
+                    .overflow_hidden()
+                    .when_some(active_term, |el, term| el.child(term)),
             )
     }
 
     pub(super) fn render_right_side_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         let active_tab = self.side_panel_tab;
         let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
-        let shortcut = format_keystroke_display(self.keybindings.binding(KeybindingAction::ToggleSidePanel));
+        let shortcut =
+            format_keystroke_display(self.keybindings.binding(KeybindingAction::ToggleSidePanel));
 
         let tab_btn = |tab: SidePanelTab, label: &'static str, cx: &mut Context<Self>| {
             let sel = active_tab == tab;
@@ -562,11 +536,29 @@ impl DiveApp {
                 .py_1()
                 .rounded_md()
                 .cursor_pointer()
-                .bg(if sel { rgb(0x222634) } else { rgba(0x00000000) })
-                .hover(move |s| s.bg(if sel { rgb(0x222634) } else { rgb(0x181b25) }))
+                .bg(if sel {
+                    rgb(theme.row_active)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(move |s| {
+                    s.bg(if sel {
+                        rgb(theme.row_active)
+                    } else {
+                        rgb(theme.row_hover)
+                    })
+                })
                 .text_xs()
-                .font_weight(if sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                .text_color(if sel { rgb(0xf3f4f6) } else { rgb(0x8b92a5) })
+                .font_weight(if sel {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if sel {
+                    rgb(theme.text)
+                } else {
+                    rgb(theme.text_muted)
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -591,9 +583,9 @@ impl DiveApp {
             .flex_shrink_0()
             .h_full()
             .overflow_hidden()
-            .bg(rgb(0x0c0e13))
+            .bg(rgb(theme.sidebar))
             .border_l_1()
-            .border_color(rgb(0x1c1e26))
+            .border_color(rgb(theme.border_subtle))
             .flex()
             .flex_col()
             .child(
@@ -602,7 +594,7 @@ impl DiveApp {
                     .flex_shrink_0()
                     .px_3()
                     .border_b_1()
-                    .border_color(rgb(0x1c1e26))
+                    .border_color(rgb(theme.border_subtle))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -623,11 +615,23 @@ impl DiveApp {
                             .flex_row()
                             .items_center()
                             .gap_1()
-                            .child(div().px_1p5().py_0p5().rounded_sm().bg(rgb(0x141720)).text_size(px(10.0)).text_color(rgb(0x525866)).child(shortcut))
                             .child(
-                                icon_btn("side-panel-close", 22.0)
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.toggle_side_panel(cx)))
-                                    .child(icon(Icon::X, 12.5, 0x8b92a5)),
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(theme.surface_raised))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(theme.text_faint))
+                                    .child(shortcut),
+                            )
+                            .child(
+                                icon_btn_hover("side-panel-close", 22.0, theme.row_hover)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.toggle_side_panel(cx)),
+                                    )
+                                    .child(icon(Icon::X, 12.5, theme.text_muted)),
                             ),
                     ),
             )
@@ -635,6 +639,7 @@ impl DiveApp {
     }
 
     fn render_changes_tab(&self, spin_rad: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         if self.effective_project_dir().is_none() {
             return div()
                 .flex_1()
@@ -644,24 +649,34 @@ impl DiveApp {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(icon(Icon::FileDiff, 20.0, 0x525866))
-                .child(div().text_xs().text_color(rgb(0x6b7280)).child("Attach a project to inspect Git changes."))
+                .child(icon(Icon::FileDiff, 20.0, theme.text_faint))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme.text_muted))
+                        .child("Attach a project to inspect Git changes."),
+                )
                 .into_any_element();
         }
 
         let mut file_rows = div().flex().flex_col().gap_0p5();
         if self.git_changes.is_empty() && !self.loading_git_changes {
             file_rows = file_rows.child(
-                div().px_2().py_3().text_xs().text_color(rgb(0x6b7280)).child("Working tree clean — no uncommitted changes."),
+                div()
+                    .px_2()
+                    .py_3()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child("Working tree clean — no uncommitted changes."),
             );
         } else {
             for f in &self.git_changes {
                 let sel = self.selected_diff_file.as_deref() == Some(f.path.as_str());
                 let path = f.path.clone();
                 let col = match f.status.as_str() {
-                    "??" | "A" => 0x34d399,
-                    "D" => 0xf87171,
-                    _ => 0xfbbf24,
+                    "??" | "A" => theme.success,
+                    "D" => theme.error,
+                    _ => theme.warning,
                 };
                 file_rows = file_rows.child(
                     div()
@@ -671,14 +686,23 @@ impl DiveApp {
                         .py_1()
                         .rounded_md()
                         .cursor_pointer()
-                        .bg(if sel { rgb(0x1e2433) } else { rgba(0x00000000) })
-                        .hover(|s| s.bg(rgb(0x1a1e2b)))
+                        .bg(if sel {
+                            rgb(theme.row_active)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.load_git_file_diff(path.clone(), cx)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.load_git_file_diff(path.clone(), cx)
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -687,8 +711,27 @@ impl DiveApp {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1p5()
-                                .child(div().flex_shrink_0().w(px(18.0)).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(col)).child(f.status.clone()))
-                                .child(div().min_w_0().truncate().text_xs().text_color(if sel { rgb(0xf3f4f6) } else { rgb(0xd1d5db) }).child(f.path.clone())),
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(18.0))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(col))
+                                        .child(f.status.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(if sel {
+                                            rgb(theme.text)
+                                        } else {
+                                            rgb(theme.text_secondary)
+                                        })
+                                        .child(f.path.clone()),
+                                ),
                         )
                         .when(f.added > 0 || f.removed > 0, |el| {
                             el.child(
@@ -698,29 +741,54 @@ impl DiveApp {
                                     .flex_row()
                                     .gap_1()
                                     .text_size(px(10.0))
-                                    .when(f.added > 0, |e| e.child(div().text_color(rgb(0x34d399)).child(format!("+{}", f.added))))
-                                    .when(f.removed > 0, |e| e.child(div().text_color(rgb(0xf87171)).child(format!("-{}", f.removed)))),
+                                    .when(f.added > 0, |e| {
+                                        e.child(
+                                            div()
+                                                .text_color(rgb(theme.success))
+                                                .child(format!("+{}", f.added)),
+                                        )
+                                    })
+                                    .when(f.removed > 0, |e| {
+                                        e.child(
+                                            div()
+                                                .text_color(rgb(theme.error))
+                                                .child(format!("-{}", f.removed)),
+                                        )
+                                    }),
                             )
                         }),
                 );
             }
         }
 
-        let mut diff_col = div().w_full().min_w_0().flex().flex_col().font_family("Menlo");
+        let code_font = SharedString::from(self.appearance.code_font().to_string());
+        let code_size = (self.appearance.config.code_font_size as f32 - 1.0).max(9.5);
+        let mut diff_col = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .font_family(code_font);
         if self.loading_git_diff {
-            diff_col = diff_col.child(div().p_2().text_xs().text_color(rgb(0x6b7280)).child("Loading diff..."));
+            diff_col = diff_col.child(
+                div()
+                    .p_2()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child("Loading diff..."),
+            );
         } else if self.selected_diff_file.is_some() {
             for line in self.selected_diff_text.lines().take(320) {
                 let (bg, fg) = if line.starts_with("+++") || line.starts_with("---") {
-                    (rgba(0x00000000), rgb(0x8b92a5))
+                    (rgba(0x00000000), rgb(theme.text_muted))
                 } else if line.starts_with('+') {
-                    (rgba(0x10b9811e), rgb(0x6ee7b7))
+                    (rgba(0x10b9811e), rgb(theme.success))
                 } else if line.starts_with('-') {
-                    (rgba(0xef44441e), rgb(0xfca5a5))
+                    (rgba(0xef44441e), rgb(theme.error))
                 } else if line.starts_with("@@") {
-                    (rgba(0x3b82f618), rgb(0x93c5fd))
+                    (rgba(0x3b82f618), rgb(theme.accent))
                 } else {
-                    (rgba(0x00000000), rgb(0x9ca3af))
+                    (rgba(0x00000000), rgb(theme.text_secondary))
                 };
                 diff_col = diff_col.child(
                     div()
@@ -729,9 +797,13 @@ impl DiveApp {
                         .px_2()
                         .py(px(0.5))
                         .bg(bg)
-                        .text_size(px(10.5))
+                        .text_size(px(code_size))
                         .text_color(fg)
-                        .child(if line.is_empty() { " ".into() } else { line.to_string() }),
+                        .child(if line.is_empty() {
+                            " ".into()
+                        } else {
+                            line.to_string()
+                        }),
                 );
             }
         }
@@ -747,7 +819,7 @@ impl DiveApp {
                     .px_3()
                     .py_2()
                     .border_b_1()
-                    .border_color(rgb(0x1a1d27))
+                    .border_color(rgb(theme.border_subtle))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -760,17 +832,32 @@ impl DiveApp {
                             .items_center()
                             .min_w_0()
                             .gap_1p5()
-                            .child(icon(Icon::GitBranch, 12.5, 0x60a5fa))
-                            .child(div().truncate().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xd1d5db)).child(self.git_branch.clone().unwrap_or_else(|| "git".into())))
-                            .child(div().text_size(px(10.5)).text_color(rgb(0x6b7280)).child(format!("({})", self.git_changes.len()))),
+                            .child(icon(Icon::GitBranch, 12.5, theme.accent))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text_secondary))
+                                    .child(self.git_branch.clone().unwrap_or_else(|| "git".into())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(format!("({})", self.git_changes.len())),
+                            ),
                     )
                     .child(
-                        icon_btn("side-panel-refresh-git", 22.0)
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.refresh_git_changes(cx)))
+                        icon_btn_hover("side-panel-refresh-git", 22.0, theme.row_hover)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.refresh_git_changes(cx)),
+                            )
                             .child(if self.loading_git_changes {
-                                icon_rotated(Icon::Loader, 12.0, 0x60a5fa, spin_rad)
+                                icon_rotated(Icon::Loader, 12.0, theme.accent, spin_rad)
                             } else {
-                                icon(Icon::RefreshCw, 12.0, 0x8b92a5)
+                                icon(Icon::RefreshCw, 12.0, theme.text_muted)
                             }),
                     ),
             )
@@ -782,7 +869,7 @@ impl DiveApp {
                     .overflow_y_scroll()
                     .p_2()
                     .border_b_1()
-                    .border_color(rgb(0x1a1d27))
+                    .border_color(rgb(theme.border_subtle))
                     .child(file_rows),
             )
             .child(
@@ -791,7 +878,7 @@ impl DiveApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .bg(rgb(0x0a0c11))
+                    .bg(rgb(theme.code_bg))
                     .py_2()
                     .child(diff_col),
             )
@@ -799,19 +886,22 @@ impl DiveApp {
     }
 
     fn render_activity_tab(&self) -> impl IntoElement {
+        let theme = self.theme();
         let mut rows = div().flex().flex_col().gap_1p5().p_3();
         let mut count = 0usize;
         for ev in &self.events {
             match ev {
-                ThreadEvent::ToolInvoked { call, timestamp, .. } => {
+                ThreadEvent::ToolInvoked {
+                    call, timestamp, ..
+                } => {
                     count += 1;
                     rows = rows.child(
                         div()
                             .p_2p5()
                             .rounded_lg()
-                            .bg(rgb(0x131620))
+                            .bg(rgb(theme.surface))
                             .border_1()
-                            .border_color(rgb(0x202433))
+                            .border_color(rgb(theme.border))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -821,18 +911,45 @@ impl DiveApp {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0x93c5fd)).child(call.name.clone()))
-                                    .child(div().text_size(px(10.0)).text_color(rgb(0x525866)).child(format_message_timestamp(*timestamp))),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.accent))
+                                            .child(call.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(theme.text_faint))
+                                            .child(format_message_timestamp(*timestamp)),
+                                    ),
                             )
-                            .child(div().truncate().text_size(px(10.5)).text_color(rgb(0x8b92a5)).child(call.arguments_json.clone())),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(call.arguments_json.clone()),
+                            ),
                     );
                 }
                 ThreadEvent::ToolCompleted { result, .. } => {
                     count += 1;
                     let (bg, border, col, ic) = if result.is_error {
-                        (0x241418, 0x4b1d24, 0xf87171, Icon::AlertTriangle)
+                        (
+                            theme.error_surface,
+                            theme.error,
+                            theme.error,
+                            Icon::AlertTriangle,
+                        )
                     } else {
-                        (0x0f1219, 0x1c202d, 0x34d399, Icon::Check)
+                        (
+                            theme.surface_raised,
+                            theme.border_subtle,
+                            theme.success,
+                            Icon::Check,
+                        )
                     };
                     rows = rows.child(
                         div()
@@ -854,16 +971,31 @@ impl DiveApp {
                                     .text_size(px(10.5))
                                     .text_color(rgb(col))
                                     .child(icon(ic, 11.0, col))
-                                    .child(format!("{} {}", result.name, if result.is_error { "error" } else { "result" })),
+                                    .child(format!(
+                                        "{} {}",
+                                        result.name,
+                                        if result.is_error { "error" } else { "result" }
+                                    )),
                             )
-                            .child(div().text_size(px(10.5)).text_color(rgb(0x6b7280)).child(take_chars(&result.output, 160))),
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(take_chars(&result.output, 160)),
+                            ),
                     );
                 }
                 _ => {}
             }
         }
         if count == 0 {
-            rows = rows.child(div().py_6().text_xs().text_color(rgb(0x6b7280)).child("No tool activity in this session yet."));
+            rows = rows.child(
+                div()
+                    .py_6()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child("No tool activity in this session yet."),
+            );
         }
         div()
             .id("side-panel-activity-scroll")
@@ -913,7 +1045,10 @@ impl DiveApp {
                         .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
                         .unwrap_or(0);
                     let (mut added, mut removed) = (0usize, 0usize);
-                    for args in [&["diff", "--numstat"][..], &["diff", "--cached", "--numstat"][..]] {
+                    for args in [
+                        &["diff", "--numstat"][..],
+                        &["diff", "--cached", "--numstat"][..],
+                    ] {
                         if let Some(out) = git(args) {
                             for line in out.lines() {
                                 let parts: Vec<&str> = line.split('\t').collect();
@@ -936,7 +1071,8 @@ impl DiveApp {
                             let title = v.get("title")?.as_str()?.to_string();
                             let url = v.get("url")?.as_str()?.to_string();
                             let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("OPEN");
-                            let is_draft = v.get("isDraft").and_then(|b| b.as_bool()).unwrap_or(false);
+                            let is_draft =
+                                v.get("isDraft").and_then(|b| b.as_bool()).unwrap_or(false);
                             let badge = if state.eq_ignore_ascii_case("MERGED") {
                                 "Merged"
                             } else if state.eq_ignore_ascii_case("CLOSED") {
@@ -993,7 +1129,10 @@ impl DiveApp {
         let res = if app_name == "Finder" {
             Command::new("open").arg(&dir).spawn()
         } else {
-            Command::new("open").args(["-a", app_name]).arg(&dir).spawn()
+            Command::new("open")
+                .args(["-a", app_name])
+                .arg(&dir)
+                .spawn()
         };
         self.workspace_card_popover_open = false;
         if let Err(e) = res {
@@ -1011,32 +1150,28 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn run_project_script(&mut self, cmd: String, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn run_project_script(
+        &mut self,
+        cmd: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.workspace_card_popover_open = false;
         self.workspace_scripts_expanded = false;
-        if !self.terminal_open {
-            self.toggle_terminal(w, cx);
-        }
-        self.run_terminal_command(cmd, w, cx);
+        self.send_to_terminal(&format!("{cmd}\r"), w, cx);
     }
 
     pub(super) fn trigger_commit_and_push(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.workspace_card_popover_open = false;
-        if !self.terminal_open {
-            self.toggle_terminal(w, cx);
-        }
         if self.workspace_info.changed_files == 0 {
-            self.run_terminal_command("git push".into(), w, cx);
+            self.send_to_terminal("git push\r", w, cx);
         } else {
-            self.terminal_input.update(cx, |i, cx| {
-                i.set_text("git add -A && git commit -s -S -m \"\" && git push", w, cx);
-            });
-            w.focus(&self.terminal_input.focus_handle(cx), cx);
-            cx.notify();
+            self.send_to_terminal("git add -A && git commit -s -S -m \"", w, cx);
         }
     }
 
     pub(super) fn render_workspace_info_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
         let info = &self.workspace_info;
         let has_proj = self.effective_project_dir().is_some();
         let (editor_label, _) = info.current_editor();
@@ -1045,7 +1180,13 @@ impl DiveApp {
             .branch
             .clone()
             .or_else(|| self.git_branch.clone())
-            .unwrap_or_else(|| if has_proj { "no git repo".into() } else { "No Project".into() });
+            .unwrap_or_else(|| {
+                if has_proj {
+                    "no git repo".into()
+                } else {
+                    "No Project".into()
+                }
+            });
 
         let mut card = div()
             .id("workspace-context-card")
@@ -1053,9 +1194,9 @@ impl DiveApp {
             .w(px(254.0))
             .p_2()
             .rounded_xl()
-            .bg(rgb(0x13151b))
+            .bg(rgb(theme.surface_overlay))
             .border_1()
-            .border_color(rgba(0xffffff18))
+            .border_color(rgb(theme.border_strong))
             .shadow_xl()
             .flex()
             .flex_col()
@@ -1078,13 +1219,22 @@ impl DiveApp {
                             .items_center()
                             .min_w_0()
                             .gap_2()
-                            .child(icon(Icon::Laptop, 13.5, 0x8b92a5))
-                            .child(div().truncate().text_xs().text_color(rgb(0x9ca3af)).child(info.host_name.clone())),
+                            .child(icon(Icon::Laptop, 13.5, theme.text_muted))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(info.host_name.clone()),
+                            ),
                     )
                     .child(
-                        icon_btn("ws-card-open-folder", 22.0)
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.open_project_in_finder(cx)))
-                            .child(icon(Icon::Folder, 13.0, 0x8b92a5)),
+                        icon_btn_hover("ws-card-open-folder", 22.0, theme.row_hover)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.open_project_in_finder(cx)),
+                            )
+                            .child(icon(Icon::Folder, 13.0, theme.text_muted)),
                     ),
             )
             // Row 2: Open in Editor + cycle chevron
@@ -1095,13 +1245,16 @@ impl DiveApp {
                     .py_1p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x1c1f2a)))
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.open_project_in_editor(cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.open_project_in_editor(cx)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1109,17 +1262,27 @@ impl DiveApp {
                             .items_center()
                             .min_w_0()
                             .gap_2()
-                            .child(icon(Icon::Code, 13.5, 0x38bdf8))
-                            .child(div().truncate().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xe5e7eb)).child(format!("Open in {editor_label}"))),
+                            .child(icon(Icon::Code, 13.5, theme.accent))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text))
+                                    .child(format!("Open in {editor_label}")),
+                            ),
                     )
                     .when(multi_editors, |el| {
                         el.child(
-                            icon_btn("ws-card-cycle-editor", 20.0)
-                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.cycle_workspace_editor(cx);
-                                }))
-                                .child(icon(Icon::ChevronDown, 12.0, 0x6b7280)),
+                            icon_btn_hover("ws-card-cycle-editor", 20.0, theme.row_hover)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cycle_workspace_editor(cx);
+                                    }),
+                                )
+                                .child(icon(Icon::ChevronDown, 12.0, theme.text_muted)),
                         )
                     }),
             )
@@ -1131,41 +1294,50 @@ impl DiveApp {
                     .py_1p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x1c1f2a)))
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                        if this.workspace_info.scripts.is_empty() {
-                            this.workspace_card_popover_open = false;
-                            if !this.terminal_open {
-                                this.toggle_terminal(w, cx);
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, w, cx| {
+                            if this.workspace_info.scripts.is_empty() {
+                                this.workspace_card_popover_open = false;
+                                if !this.terminal_open {
+                                    this.toggle_terminal(w, cx);
+                                }
+                            } else {
+                                this.workspace_scripts_expanded = !this.workspace_scripts_expanded;
+                                cx.notify();
                             }
-                        } else {
-                            this.workspace_scripts_expanded = !this.workspace_scripts_expanded;
-                            cx.notify();
-                        }
-                    }))
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(icon(Icon::Plus, 13.0, 0x8b92a5))
-                            .child(div().text_xs().text_color(rgb(0xd1d5db)).child(if info.scripts.is_empty() {
-                                "Run project script"
-                            } else {
-                                "Project scripts"
-                            })),
+                            .child(icon(Icon::Plus, 13.0, theme.text_muted))
+                            .child(div().text_xs().text_color(rgb(theme.text_secondary)).child(
+                                if info.scripts.is_empty() {
+                                    "Run project script"
+                                } else {
+                                    "Project scripts"
+                                },
+                            )),
                     )
                     .when(!info.scripts.is_empty(), |el| {
                         el.child(icon(
-                            if self.workspace_scripts_expanded { Icon::ChevronDown } else { Icon::ChevronRight },
+                            if self.workspace_scripts_expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
                             11.5,
-                            0x6b7280,
+                            theme.text_faint,
                         ))
                     }),
             );
@@ -1181,17 +1353,26 @@ impl DiveApp {
                         .py_1()
                         .rounded_md()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x1e2330)))
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| {
-                            this.run_project_script(run_cmd.clone(), w, cx);
-                        }))
-                        .child(div().truncate().text_size(px(11.0)).text_color(rgb(0xd1d5db)).child(name.clone()))
-                        .child(icon(Icon::Terminal, 11.0, 0x6b7280)),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, w, cx| {
+                                this.run_project_script(run_cmd.clone(), w, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme.text_secondary))
+                                .child(name.clone()),
+                        )
+                        .child(icon(Icon::Terminal, 11.0, theme.text_faint)),
                 );
             }
             card = card.child(s_list);
@@ -1199,7 +1380,7 @@ impl DiveApp {
 
         if has_proj {
             card = card
-                .child(divider())
+                .child(divider(theme))
                 // Row 4: Git branch + refresh
                 .child(
                     div()
@@ -1208,13 +1389,16 @@ impl DiveApp {
                         .py_1p5()
                         .rounded_md()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x1c1f2a)))
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.refresh_workspace_info(cx)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.refresh_workspace_info(cx)),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -1222,20 +1406,27 @@ impl DiveApp {
                                 .items_center()
                                 .min_w_0()
                                 .gap_2()
-                                .child(icon(Icon::GitBranch, 13.0, 0x8b92a5))
-                                .child(div().truncate().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xe5e7eb)).child(branch_label)),
+                                .child(icon(Icon::GitBranch, 13.0, theme.text_muted))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme.text))
+                                        .child(branch_label),
+                                ),
                         )
-                        .child(icon(Icon::RefreshCw, 11.0, 0x6b7280)),
+                        .child(icon(Icon::RefreshCw, 11.0, theme.text_faint)),
                 );
 
             // Row 5: Pull Request (when open PR exists for current branch)
             if let Some(pr) = &info.pr {
                 let pr_url = pr.url.clone();
                 let (badge_bg, badge_fg) = match pr.badge.as_str() {
-                    "Draft" => (0x252834, 0x9ca3af),
-                    "Merged" => (0x2a1f3d, 0xc4b5fd),
-                    "Closed" => (0x3a1b20, 0xfca5a5),
-                    _ => (0x1e2534, 0xd1d5db),
+                    "Draft" => (theme.row_active, theme.text_muted),
+                    "Merged" => (theme.accent_surface, theme.accent),
+                    "Closed" => (theme.error_surface, theme.error),
+                    _ => (theme.row_active, theme.text_secondary),
                 };
                 card = card.child(
                     div()
@@ -1244,23 +1435,38 @@ impl DiveApp {
                         .py_1p5()
                         .rounded_md()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x1c1f2a)))
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                            let _ = Command::new("open").arg(&pr_url).spawn();
-                            this.workspace_card_popover_open = false;
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                let _ = Command::new("open").arg(&pr_url).spawn();
+                                this.workspace_card_popover_open = false;
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_start()
                                 .gap_2()
-                                .child(div().pt_0p5().child(icon(Icon::GitPullRequest, 13.0, 0x9ca3af)))
-                                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(rgb(0xe5e7eb)).child(pr.title.clone())),
+                                .child(div().pt_0p5().child(icon(
+                                    Icon::GitPullRequest,
+                                    13.0,
+                                    theme.text_muted,
+                                )))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(theme.text))
+                                        .child(pr.title.clone()),
+                                ),
                         )
                         .child(
                             div()
@@ -1269,7 +1475,12 @@ impl DiveApp {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_size(px(11.0)).text_color(rgb(0x6b7280)).child(format!("#{}", pr.number)))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(theme.text_muted))
+                                        .child(format!("#{}", pr.number)),
+                                )
                                 .child(
                                     div()
                                         .px_1p5()
@@ -1294,23 +1505,31 @@ impl DiveApp {
                         .py_1p5()
                         .rounded_md()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x1c1f2a)))
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.trigger_commit_and_push(w, cx)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| this.trigger_commit_and_push(w, cx)),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(Icon::GitCommit, 13.5, 0x8b92a5))
-                                .child(div().text_xs().text_color(rgb(0xe5e7eb)).child("Commit & push")),
+                                .child(icon(Icon::GitCommit, 13.5, theme.text_muted))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme.text))
+                                        .child("Commit & push"),
+                                ),
                         )
-                        .child(icon(Icon::ChevronRight, 11.5, 0x6b7280)),
+                        .child(icon(Icon::ChevronRight, 11.5, theme.text_faint)),
                 )
                 // Row 7: Changes (+N -M) -> opens Right Side Panel Changes tab
                 .child(
@@ -1320,29 +1539,34 @@ impl DiveApp {
                         .py_1p5()
                         .rounded_md()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x1c1f2a)))
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                            this.workspace_card_popover_open = false;
-                            this.side_panel_tab = SidePanelTab::Changes;
-                            if !this.side_panel_open {
-                                this.toggle_side_panel(cx);
-                            } else {
-                                this.refresh_git_changes(cx);
-                            }
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.workspace_card_popover_open = false;
+                                this.side_panel_tab = SidePanelTab::Changes;
+                                if !this.side_panel_open {
+                                    this.toggle_side_panel(cx);
+                                } else {
+                                    this.refresh_git_changes(cx);
+                                }
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(icon(Icon::FileDiff, 13.0, 0x8b92a5))
-                                .child(div().text_xs().text_color(rgb(0xe5e7eb)).child("Changes")),
+                                .child(icon(Icon::FileDiff, 13.0, theme.text_muted))
+                                .child(
+                                    div().text_xs().text_color(rgb(theme.text)).child("Changes"),
+                                ),
                         )
                         .child(if info.added_lines > 0 || info.removed_lines > 0 {
                             div()
@@ -1352,11 +1576,23 @@ impl DiveApp {
                                 .gap_1()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(div().text_color(rgb(0x34d399)).child(format!("+{}", info.added_lines)))
-                                .child(div().text_color(rgb(0xf87171)).child(format!("-{}", info.removed_lines)))
+                                .child(
+                                    div()
+                                        .text_color(rgb(theme.success))
+                                        .child(format!("+{}", info.added_lines)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(theme.error))
+                                        .child(format!("-{}", info.removed_lines)),
+                                )
                                 .into_any_element()
                         } else {
-                            div().text_size(px(11.0)).text_color(rgb(0x6b7280)).child("Clean").into_any_element()
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme.text_faint))
+                                .child("Clean")
+                                .into_any_element()
                         }),
                 );
         }

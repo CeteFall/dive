@@ -1,11 +1,10 @@
 use crate::capability::{ApprovalDecision, ApprovalRequest, CapabilityGrant, RolePreset};
 use crate::identity::{IslandEndpoint, OceanId, WhaleId, WhaleProfile};
 use crate::presence::{PresenceEvent, WhaleActivity};
-use crate::runtime::{
-    ProviderProtocol, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode,
-};
+use crate::runtime::{ProviderProtocol, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode};
 use crate::thread::{
-    ImageAttachment, ModelRole, ThreadEvent, ThreadId, ThreadSummary, ToolCall, ToolResult,
+    ImageAttachment, ModelRole, ThreadEvent, ThreadId, ThreadSummary, TokenUsage, ToolCall,
+    ToolResult,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -28,6 +27,38 @@ pub struct InferenceMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
+}
+
+impl InferenceMessage {
+    pub fn text(role: ModelRole, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            images: vec![],
+            reasoning_content: None,
+            tool_call_id: None,
+            tool_calls: vec![],
+            is_error: false,
+        }
+    }
+
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        content: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Self {
+            role: ModelRole::Tool,
+            content: content.into(),
+            images: vec![],
+            reasoning_content: None,
+            tool_call_id: Some(tool_call_id.into()),
+            tool_calls: vec![],
+            is_error,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +76,8 @@ pub struct InferenceResponse {
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub prompt_cache_hit_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +268,7 @@ pub enum TurnStreamChunk {
     ContentDelta(String),
     ToolInvoked(ToolCall),
     ToolCompleted(ToolResult),
+    Usage(TokenUsage),
     TitleGenerating,
     TitleUpdated(ThreadSummary),
 }
@@ -284,14 +318,10 @@ mod tests {
         let req = RpcRequest::RunInference {
             request: InferenceRequest {
                 model: "deepseek-reasoner".into(),
-                messages: vec![InferenceMessage {
-                    role: ModelRole::User,
-                    content: "Explain Ocean mesh".into(),
-                    images: vec![],
-                    reasoning_content: None,
-                    tool_call_id: None,
-                    tool_calls: vec![],
-                }],
+                messages: vec![InferenceMessage::text(
+                    ModelRole::User,
+                    "Explain Ocean mesh",
+                )],
                 enable_reasoning: true,
                 max_tokens: Some(1024),
             },

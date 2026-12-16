@@ -7,9 +7,12 @@ mod sidebar;
 mod ui_kit;
 mod workspace;
 
+use crate::appearance::{AppearanceStore, FontTarget, ThemePalette};
 use crate::composer_triggers::{ActiveTrigger, CompletionCandidate, SkillEntry, discover_skills};
 use crate::ipc_client::IpcClient;
 use crate::keybindings::{KeybindingAction, KeybindingStore};
+use crate::selectable_text::{TextSelectContext, TextSelection};
+use crate::terminal::TerminalView;
 use crate::text_input::{
     InputChangedEvent, InputNavEvent, InputPasteImageEvent, InputSubmitEvent, TextInput,
 };
@@ -19,15 +22,14 @@ use dive_proto::{
 };
 use gpui::{
     App, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, KeyBinding, ScrollHandle,
-    SharedString, Window, actions, div, prelude::*, rgb,
+    SharedString, Window, actions, div, prelude::*, px, rgb,
 };
 use helpers::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 actions!(
@@ -50,6 +52,7 @@ actions!(
         SelectSlot4,
         RefreshDaemon,
         CloseWindow,
+        CopySelection,
     ]
 );
 
@@ -66,6 +69,7 @@ pub fn bind_workspace_keys(cx: &mut App, kb: &KeybindingStore) {
         KeyBinding::new("cmd-3", SelectSlot3, None),
         KeyBinding::new("cmd-4", SelectSlot4, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-c", CopySelection, None),
     ];
     if !cmd_k_taken {
         bindings.push(KeyBinding::new("cmd-k", FocusComposer, None));
@@ -73,21 +77,43 @@ pub fn bind_workspace_keys(cx: &mut App, kb: &KeybindingStore) {
 
     let dynamic: [(KeybindingAction, Box<dyn gpui::Action>); 11] = [
         (KeybindingAction::NewThread, Box::new(NewThread)),
-        (KeybindingAction::SearchSessions, Box::new(FocusSessionSearch)),
+        (
+            KeybindingAction::SearchSessions,
+            Box::new(FocusSessionSearch),
+        ),
         (KeybindingAction::ToggleSettings, Box::new(ToggleSettings)),
         (KeybindingAction::ToggleSidebar, Box::new(ToggleSidebar)),
         (KeybindingAction::ToggleTerminal, Box::new(ToggleTerminal)),
         (KeybindingAction::ToggleSidePanel, Box::new(ToggleSidePanel)),
         (KeybindingAction::FocusComposer, Box::new(FocusComposer)),
-        (KeybindingAction::ToggleMessageStyle, Box::new(ToggleMessageStyle)),
+        (
+            KeybindingAction::ToggleMessageStyle,
+            Box::new(ToggleMessageStyle),
+        ),
         (KeybindingAction::PrevThread, Box::new(PrevThread)),
         (KeybindingAction::NextThread, Box::new(NextThread)),
         (KeybindingAction::RefreshDaemon, Box::new(RefreshDaemon)),
     ];
 
     for (action_id, action_box) in dynamic {
-        let loaded = KeyBinding::load(kb.binding(action_id), action_box.boxed_clone(), None, false, None, cx)
-            .or_else(|_| KeyBinding::load(action_id.default_binding(), action_box, None, false, None, cx));
+        let loaded = KeyBinding::load(
+            kb.binding(action_id),
+            action_box.boxed_clone(),
+            None,
+            false,
+            None,
+            cx,
+        )
+        .or_else(|_| {
+            KeyBinding::load(
+                action_id.default_binding(),
+                action_box,
+                None,
+                false,
+                None,
+                cx,
+            )
+        });
         if let Ok(binding) = loaded {
             bindings.push(binding);
         }
@@ -107,14 +133,19 @@ pub struct DiveApp {
     sidebar_anim: Option<(f32, f32, Instant)>,
     sidebar_view_mode: SidebarViewMode,
     collapsed_projects: HashSet<String>,
-    show_archived: bool,
     working_section_collapsed: bool,
     settled_section_collapsed: bool,
-    working_visible_limit: usize,
     settled_visible_limit: usize,
-    thread_menu: Option<(ThreadId, MenuAnchor)>,
-    thread_menu_y: f32,
+    unread_threads: HashSet<ThreadId>,
+    sidebar_motion: SidebarMotion,
+    thread_menu: Option<(ThreadId, f32, f32)>,
     composer_popover: Option<ComposerPopover>,
+    model_search_input: Entity<TextInput>,
+    model_search_query: String,
+    model_picker_tab: ModelPickerTab,
+    model_picker_idx: usize,
+    effort_slider_bounds: Arc<Mutex<Option<(f32, f32)>>>,
+    effort_slider_dragging: bool,
     project_menu_open: bool,
     renaming_thread: Option<ThreadId>,
     generating_title: Option<ThreadId>,
@@ -122,6 +153,10 @@ pub struct DiveApp {
     expand_reasoning_by_default: bool,
     expanded_items: HashSet<usize>,
     scroll_handle: ScrollHandle,
+    auto_scroll_pinned: bool,
+    pending_scroll_to_bottom: bool,
+    last_user_scroll_at: Option<Instant>,
+    text_selection: TextSelection,
 
     // Live daemon state
     daemon_online: bool,
@@ -177,20 +212,21 @@ pub struct DiveApp {
     hovered_nav_turn: Option<usize>,
     last_jumped_turn: Option<usize>,
 
-    // Keybindings
+    // Keybindings & Appearance
     keybindings: KeybindingStore,
     recording_keybinding: Option<KeybindingAction>,
+    appearance: AppearanceStore,
+    system_fonts: Vec<String>,
+    open_font_picker: Option<FontTarget>,
+    ui_font_input: Entity<TextInput>,
+    code_font_input: Entity<TextInput>,
+    terminal_font_input: Entity<TextInput>,
 
-    // Bottom Terminal (⌘J)
+    // Bottom PTY Terminal (⌘J)
     terminal_open: bool,
-    terminal_cwd: PathBuf,
-    terminal_entries: Vec<TerminalEntry>,
-    terminal_history: Vec<String>,
-    terminal_history_idx: Option<usize>,
-    terminal_input: Entity<TextInput>,
-    terminal_scroll: ScrollHandle,
-    terminal_rx: Option<mpsc::Receiver<TerminalEvent>>,
-    terminal_running_pid: Option<u32>,
+    terminal_height_px: f32,
+    terminals: Vec<Entity<TerminalView>>,
+    active_terminal_idx: usize,
 
     // Right Side Panel (Changes & Activity) & Responsive Workspace Context Card
     side_panel_open: bool,
@@ -202,6 +238,7 @@ pub struct DiveApp {
     loading_git_changes: bool,
     loading_git_diff: bool,
     window_width_px: f32,
+    window_height_px: f32,
     workspace_card_pinned: bool,
     workspace_card_popover_open: bool,
     workspace_scripts_expanded: bool,
@@ -243,17 +280,21 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let prompt_input = cx.new(|cx| {
-            TextInput::new("Ask anything. @ files, $ skills, / commands", cx)
-                .borderless()
-                .allow_empty_submit()
-        });
-        let terminal_input = cx.new(|cx| {
-            TextInput::new("Run command in project directory...", cx)
-                .borderless()
-                .compact()
+            TextInput::new(
+                "Ask anything. @ files or sessions, $ skills, / commands",
+                cx,
+            )
+            .borderless()
+            .allow_empty_submit()
         });
         let sidebar_search_input = cx.new(|cx| {
             TextInput::new("Search", cx)
+                .borderless()
+                .compact()
+                .allow_empty_submit()
+        });
+        let model_search_input = cx.new(|cx| {
+            TextInput::new("Search models...", cx)
                 .borderless()
                 .compact()
                 .allow_empty_submit()
@@ -275,53 +316,153 @@ impl DiveApp {
             i
         });
 
-        cx.subscribe_in(&prompt_input, window, |this, _, ev: &InputSubmitEvent, w, cx| {
-            this.handle_prompt_submit(ev.text.clone(), w, cx);
-        })
+        cx.subscribe_in(
+            &prompt_input,
+            window,
+            |this, _, ev: &InputSubmitEvent, w, cx| {
+                this.handle_prompt_submit(ev.text.clone(), w, cx);
+            },
+        )
         .detach();
-        cx.subscribe_in(&prompt_input, window, |this, _, ev: &InputChangedEvent, _, cx| {
-            this.update_composer_autocomplete(&ev.text, cx);
-        })
+        cx.subscribe_in(
+            &prompt_input,
+            window,
+            |this, _, ev: &InputChangedEvent, _, cx| {
+                this.update_composer_autocomplete(&ev.text, cx);
+            },
+        )
         .detach();
-        cx.subscribe_in(&prompt_input, window, |this, _, ev: &InputNavEvent, w, cx| {
-            this.handle_composer_nav(ev.key, w, cx);
-        })
+        cx.subscribe_in(
+            &prompt_input,
+            window,
+            |this, _, ev: &InputNavEvent, w, cx| {
+                this.handle_composer_nav(ev.key, w, cx);
+            },
+        )
         .detach();
-        cx.subscribe_in(&prompt_input, window, |this, _, ev: &InputPasteImageEvent, _, cx| {
-            this.handle_pasted_images(ev.images.clone(), ev.paths.clone(), cx);
-        })
+        cx.subscribe_in(
+            &prompt_input,
+            window,
+            |this, _, ev: &InputPasteImageEvent, _, cx| {
+                this.handle_pasted_images(ev.images.clone(), ev.paths.clone(), cx);
+            },
+        )
         .detach();
-        cx.subscribe_in(&sidebar_search_input, window, |this, _, ev: &InputChangedEvent, _, cx| {
-            this.sidebar_search_query = ev.text.clone();
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &sidebar_search_input,
+            window,
+            |this, _, ev: &InputChangedEvent, _, cx| {
+                this.sidebar_search_query = ev.text.clone();
+                cx.notify();
+            },
+        )
         .detach();
-        cx.subscribe_in(&sidebar_search_input, window, |this, _, ev: &InputSubmitEvent, w, cx| {
-            let q = ev.text.trim().to_ascii_lowercase();
-            let hit = this
-                .threads
-                .iter()
-                .find(|t| !t.archived && (q.is_empty() || thread_matches_search_query(t, &this.runtime_settings.projects, &q)))
-                .or_else(|| this.threads.iter().find(|t| q.is_empty() || thread_matches_search_query(t, &this.runtime_settings.projects, &q)))
-                .map(|t| t.id);
-            if let Some(tid) = hit {
-                this.select_thread(tid, cx);
-                this.focus_prompt(w, cx);
-            }
-        })
+        cx.subscribe_in(
+            &sidebar_search_input,
+            window,
+            |this, _, ev: &InputSubmitEvent, w, cx| {
+                let q = ev.text.trim().to_ascii_lowercase();
+                let hit = this
+                    .threads
+                    .iter()
+                    .find(|t| {
+                        !t.archived
+                            && (q.is_empty()
+                                || thread_matches_search_query(
+                                    t,
+                                    &this.runtime_settings.projects,
+                                    &q,
+                                ))
+                    })
+                    .or_else(|| {
+                        this.threads.iter().find(|t| {
+                            q.is_empty()
+                                || thread_matches_search_query(
+                                    t,
+                                    &this.runtime_settings.projects,
+                                    &q,
+                                )
+                        })
+                    })
+                    .map(|t| t.id);
+                if let Some(tid) = hit {
+                    this.select_thread(tid, cx);
+                    this.focus_prompt(w, cx);
+                }
+            },
+        )
         .detach();
-        cx.subscribe_in(&rename_input, window, |this, _, ev: &InputSubmitEvent, w, cx| {
-            this.commit_rename(ev.text.clone(), w, cx);
-        })
+        cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, ev: &InputSubmitEvent, w, cx| {
+                this.commit_rename(ev.text.clone(), w, cx);
+            },
+        )
         .detach();
-        cx.subscribe_in(&terminal_input, window, |this, _, ev: &InputSubmitEvent, w, cx| {
-            this.run_terminal_command(ev.text.clone(), w, cx);
-        })
+        cx.subscribe_in(
+            &model_search_input,
+            window,
+            |this, _, ev: &InputChangedEvent, _, cx| {
+                this.model_search_query = ev.text.clone();
+                this.model_picker_idx = 0;
+                cx.notify();
+            },
+        )
         .detach();
-        cx.subscribe_in(&terminal_input, window, |this, _, ev: &InputNavEvent, w, cx| {
-            this.handle_terminal_history_nav(ev.key, w, cx);
-        })
+        cx.subscribe_in(
+            &model_search_input,
+            window,
+            |this, _, ev: &InputNavEvent, _, cx| {
+                this.handle_model_picker_nav(ev.key, cx);
+            },
+        )
         .detach();
+        cx.subscribe_in(
+            &model_search_input,
+            window,
+            |this, _, _ev: &InputSubmitEvent, w, cx| {
+                this.accept_model_picker_selection(w, cx);
+            },
+        )
+        .detach();
+
+        let appearance = AppearanceStore::load_default();
+        let system_fonts = Vec::new();
+
+        let make_font_input = |target: FontTarget, window: &mut Window, cx: &mut Context<Self>| {
+            let initial = appearance.font_value(target).to_string();
+            let input = cx.new(|cx| {
+                let mut i = TextInput::new(target.default_label(), cx)
+                    .compact()
+                    .allow_empty_submit();
+                if !initial.is_empty() {
+                    i.set_text(initial, window, cx);
+                }
+                i
+            });
+            cx.subscribe_in(
+                &input,
+                window,
+                move |this, _, _ev: &InputChangedEvent, _, cx| {
+                    this.open_font_picker = Some(target);
+                    cx.notify();
+                },
+            )
+            .detach();
+            cx.subscribe_in(
+                &input,
+                window,
+                move |this, _, ev: &InputSubmitEvent, w, cx| {
+                    this.apply_font_choice(target, ev.text.clone(), w, cx);
+                },
+            )
+            .detach();
+            input
+        };
+        let ui_font_input = make_font_input(FontTarget::Ui, window, cx);
+        let code_font_input = make_font_input(FontTarget::Code, window, cx);
+        let terminal_font_input = make_font_input(FontTarget::Terminal, window, cx);
 
         let mut app = Self {
             focus_handle: cx.focus_handle(),
@@ -333,14 +474,19 @@ impl DiveApp {
             sidebar_anim: None,
             sidebar_view_mode: SidebarViewMode::Settled,
             collapsed_projects: HashSet::new(),
-            show_archived: false,
             working_section_collapsed: false,
-            settled_section_collapsed: false,
-            working_visible_limit: 10,
+            settled_section_collapsed: true,
             settled_visible_limit: 10,
+            unread_threads: HashSet::new(),
+            sidebar_motion: SidebarMotion::default(),
             thread_menu: None,
-            thread_menu_y: 86.0,
             composer_popover: None,
+            model_search_input,
+            model_search_query: String::new(),
+            model_picker_tab: ModelPickerTab::All,
+            model_picker_idx: 0,
+            effort_slider_bounds: Arc::new(Mutex::new(None)),
+            effort_slider_dragging: false,
             project_menu_open: false,
             renaming_thread: None,
             generating_title: None,
@@ -348,6 +494,10 @@ impl DiveApp {
             expand_reasoning_by_default: false,
             expanded_items: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
+            auto_scroll_pinned: true,
+            pending_scroll_to_bottom: false,
+            last_user_scroll_at: None,
+            text_selection: TextSelection::new(),
             daemon_online: false,
             initial_sync_done: false,
             loading_thread: None,
@@ -396,15 +546,16 @@ impl DiveApp {
             last_jumped_turn: None,
             keybindings,
             recording_keybinding: None,
+            appearance,
+            system_fonts,
+            open_font_picker: None,
+            ui_font_input,
+            code_font_input,
+            terminal_font_input,
             terminal_open: false,
-            terminal_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            terminal_entries: Vec::new(),
-            terminal_history: Vec::new(),
-            terminal_history_idx: None,
-            terminal_input,
-            terminal_scroll: ScrollHandle::new(),
-            terminal_rx: None,
-            terminal_running_pid: None,
+            terminal_height_px: 260.0,
+            terminals: Vec::new(),
+            active_terminal_idx: 0,
             side_panel_open: false,
             side_panel_tab: SidePanelTab::Changes,
             git_branch: None,
@@ -414,6 +565,7 @@ impl DiveApp {
             loading_git_changes: false,
             loading_git_diff: false,
             window_width_px: 1200.0,
+            window_height_px: 800.0,
             workspace_card_pinned: true,
             workspace_card_popover_open: false,
             workspace_scripts_expanded: false,
@@ -429,19 +581,40 @@ impl DiveApp {
             sending_prompt: false,
             toast: None,
         };
+        app.sync_appearance(cx);
         app.ensure_anim_loop(cx);
         app.start_sync_loop(cx);
         app.refresh_from_daemon(cx);
         app.refresh_workspace_info(cx);
+        cx.spawn(async move |this, cx| {
+            let host = cx
+                .background_executor()
+                .spawn(async { WorkspaceInfo::resolve_host_name() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.workspace_info.host_name = host;
+                cx.notify();
+            });
+        })
+        .detach();
         app
+    }
+
+    pub(super) fn theme(&self) -> ThemePalette {
+        self.appearance.palette()
     }
 }
 
 impl Render for DiveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let vp_w: f32 = window.viewport_size().width.into();
-        if (vp_w - self.window_width_px).abs() > 0.5 {
+        window.set_rem_size(px(self.appearance.ui_rem_px()));
+        let theme = self.theme();
+        let ui_font = SharedString::from(self.appearance.ui_font().to_string());
+        let vp = window.viewport_size();
+        let (vp_w, vp_h): (f32, f32) = (vp.width.into(), vp.height.into());
+        if (vp_w - self.window_width_px).abs() > 0.5 || (vp_h - self.window_height_px).abs() > 0.5 {
             self.window_width_px = vp_w;
+            self.window_height_px = vp_h;
             if self.workspace_card_can_dock() && self.workspace_card_popover_open {
                 self.workspace_card_popover_open = false;
             }
@@ -451,13 +624,15 @@ impl Render for DiveApp {
         } else {
             1.0
         };
+        let sidebar = (self.sidebar_width_px > 0.5).then(|| self.render_sidebar(cx));
 
         div()
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0x111217))
-            .text_color(rgb(0xf3f4f6))
+            .font_family(ui_font)
+            .bg(rgb(theme.canvas))
+            .text_color(rgb(theme.text))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -480,6 +655,7 @@ impl Render for DiveApp {
             .on_action(cx.listener(Self::on_select_slot_4))
             .on_action(cx.listener(Self::on_refresh_daemon))
             .on_action(cx.listener(Self::on_close_window))
+            .on_action(cx.listener(Self::on_copy_selection))
             .child(
                 div()
                     .flex()
@@ -487,18 +663,33 @@ impl Render for DiveApp {
                     .size_full()
                     .overflow_hidden()
                     .opacity(bg_opacity)
-                    .when(self.sidebar_width_px > 0.5, |el| el.child(self.render_sidebar(cx)))
+                    .when_some(sidebar, |el, sb| el.child(sb))
                     .child(self.render_workspace_view(cx))
-                    .when(self.side_panel_open, |el| el.child(self.render_right_side_panel(cx))),
+                    .when(self.side_panel_open, |el| {
+                        el.child(self.render_right_side_panel(cx))
+                    }),
             )
-            .when(self.project_menu_open, |el| el.child(self.render_project_menu_overlay(cx)))
-            .when(self.workspace_card_popover_open && !self.workspace_card_can_dock(), |el| {
-                el.child(self.render_workspace_card_popover_overlay(cx))
+            .when(self.project_menu_open, |el| {
+                el.child(self.render_project_menu_overlay(cx))
             })
-            .when_some(self.thread_menu, |el, (tid, anchor)| el.child(self.render_thread_menu_overlay(tid, anchor, cx)))
-            .when_some(self.composer_trigger.clone(), |el, trigger| el.child(self.render_composer_autocomplete_overlay(&trigger, cx)))
-            .when_some(self.composer_popover, |el, pop| el.child(self.render_composer_popover_overlay(pop, cx)))
-            .when_some(self.settings_open, |el, tab| el.child(self.render_settings_modal(tab, cx)))
-            .when_some(self.lightbox_image.clone(), |el, (image, filename)| el.child(self.render_lightbox_overlay(image, filename, cx)))
+            .when(
+                self.workspace_card_popover_open && !self.workspace_card_can_dock(),
+                |el| el.child(self.render_workspace_card_popover_overlay(cx)),
+            )
+            .when_some(self.thread_menu, |el, (tid, x, y)| {
+                el.child(self.render_thread_menu_overlay(tid, x, y, cx))
+            })
+            .when_some(self.composer_trigger.clone(), |el, trigger| {
+                el.child(self.render_composer_autocomplete_overlay(&trigger, cx))
+            })
+            .when_some(self.composer_popover, |el, pop| {
+                el.child(self.render_composer_popover_overlay(pop, cx))
+            })
+            .when_some(self.settings_open, |el, tab| {
+                el.child(self.render_settings_modal(tab, cx))
+            })
+            .when_some(self.lightbox_image.clone(), |el, (image, filename)| {
+                el.child(self.render_lightbox_overlay(image, filename, cx))
+            })
     }
 }

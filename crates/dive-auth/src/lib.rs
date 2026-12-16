@@ -107,10 +107,10 @@ impl WhaleKeypair {
 
 /// Verify an OceanInvite's cryptographic signature and expiration timestamp.
 pub fn verify_invite(invite: &OceanInvite, now: DateTime<Utc>) -> Result<(), AuthError> {
-    if let Some(exp) = invite.expires_at {
-        if now > exp {
-            return Err(AuthError::InviteExpired);
-        }
+    if let Some(exp) = invite.expires_at
+        && now > exp
+    {
+        return Err(AuthError::InviteExpired);
     }
 
     let pk_bytes = invite
@@ -173,11 +173,18 @@ impl PolicyGate {
 
     /// Enforce that `peer` holds `required` capability. Unknown peers only ever get denied
     /// unless explicitly granted (even `Presence` must be admitted via Ocean policy).
-    pub fn check(&self, peer: &WhaleId, required: Capability) -> Result<&CapabilityGrant, AuthError> {
-        let grant = self.grants.get(peer).ok_or_else(|| AuthError::PermissionDenied {
-            peer: peer.clone(),
-            capability: required,
-        })?;
+    pub fn check(
+        &self,
+        peer: &WhaleId,
+        required: Capability,
+    ) -> Result<&CapabilityGrant, AuthError> {
+        let grant = self
+            .grants
+            .get(peer)
+            .ok_or_else(|| AuthError::PermissionDenied {
+                peer: peer.clone(),
+                capability: required,
+            })?;
         if !grant.capabilities.contains(&required) {
             return Err(AuthError::PermissionDenied {
                 peer: peer.clone(),
@@ -331,7 +338,10 @@ mod tests {
             "cargo test --workspace",
             Some("wt-1".into()),
         );
-        assert_eq!(gate.approval_status(req.id), Some(ApprovalDecision::Pending));
+        assert_eq!(
+            gate.approval_status(req.id),
+            Some(ApprovalDecision::Pending)
+        );
         gate.decide_approval(req.id, ApprovalDecision::Approved)
             .unwrap();
         assert_eq!(

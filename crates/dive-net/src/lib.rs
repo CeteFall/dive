@@ -12,8 +12,12 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, warn};
+
+/// Default timeout applied to remote Whale RPC round-trips.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -27,6 +31,8 @@ pub enum NetError {
     Gossip(String),
     #[error("rpc transport error: {0}")]
     Transport(String),
+    #[error("rpc timed out after {0:?}")]
+    Timeout(Duration),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 }
@@ -63,9 +69,14 @@ impl ProtocolHandler for DiveRpcProtocol {
         let peer = WhaleId::from_public_key_bytes(remote_id.as_bytes());
         let (mut send, mut recv) = connection.accept_bi().await?;
 
-        let raw = recv
-            .read_to_end(4 * 1024 * 1024)
+        let raw = tokio::time::timeout(DEFAULT_RPC_TIMEOUT, recv.read_to_end(4 * 1024 * 1024))
             .await
+            .map_err(|_| {
+                AcceptError::from_err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "rpc read timed out",
+                ))
+            })?
             .map_err(AcceptError::from_err)?;
         let resp = match serde_json::from_slice::<RpcRequest>(&raw) {
             Ok(req) => self.handler.handle(peer, req).await,
@@ -80,8 +91,8 @@ impl ProtocolHandler for DiveRpcProtocol {
             .await
             .map_err(AcceptError::from_err)?;
         send.finish().map_err(AcceptError::from_err)?;
-        // Wait for the peer to finish reading the response stream and close the connection.
-        let _ = connection.closed().await;
+        // Wait briefly for the peer to finish reading the response stream and close cleanly.
+        let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
         Ok(())
     }
 }
@@ -106,12 +117,15 @@ impl WhaleNetwork {
         let mut builder = if !config.islands.is_empty() {
             let mut relay_urls = Vec::with_capacity(config.islands.len());
             for island in &config.islands {
-                let parsed: RelayUrl = island.url.as_str().parse().map_err(|e| {
-                    NetError::InvalidIslandUrl {
-                        url: island.url.to_string(),
-                        reason: format!("{e}"),
-                    }
-                })?;
+                let parsed: RelayUrl =
+                    island
+                        .url
+                        .as_str()
+                        .parse()
+                        .map_err(|e| NetError::InvalidIslandUrl {
+                            url: island.url.to_string(),
+                            reason: format!("{e}"),
+                        })?;
                 relay_urls.push(parsed);
             }
             let relay_map = RelayMap::from_iter(relay_urls);
@@ -135,9 +149,7 @@ impl WhaleNetwork {
         if rpc_handler.is_some() {
             alpns.push(ALPN_RPC.to_vec());
         }
-        builder = builder
-            .address_lookup(address_lookup.clone())
-            .alpns(alpns);
+        builder = builder.address_lookup(address_lookup.clone()).alpns(alpns);
 
         let endpoint = builder
             .bind()
@@ -197,12 +209,15 @@ impl WhaleNetwork {
         let id = whale_id_to_endpoint_id(peer)?;
         let mut addrs = Vec::with_capacity(islands.len() + direct_addrs.len());
         for island in islands {
-            let parsed: RelayUrl = island.url.as_str().parse().map_err(|e| {
-                NetError::InvalidIslandUrl {
-                    url: island.url.to_string(),
-                    reason: format!("{e}"),
-                }
-            })?;
+            let parsed: RelayUrl =
+                island
+                    .url
+                    .as_str()
+                    .parse()
+                    .map_err(|e| NetError::InvalidIslandUrl {
+                        url: island.url.to_string(),
+                        reason: format!("{e}"),
+                    })?;
             addrs.push(TransportAddr::Relay(parsed));
         }
         for sock in direct_addrs {
@@ -213,7 +228,8 @@ impl WhaleNetwork {
         Ok(endpoint_addr)
     }
 
-    /// Dial a remote Whale over E2E-encrypted QUIC (`ALPN_RPC`) and execute a single RPC call.
+    /// Dial a remote Whale over E2E-encrypted QUIC (`ALPN_RPC`) and execute a single RPC call
+    /// using [`DEFAULT_RPC_TIMEOUT`].
     pub async fn call_rpc(
         &self,
         peer: &WhaleId,
@@ -221,32 +237,50 @@ impl WhaleNetwork {
         direct_addrs: &[SocketAddr],
         request: &RpcRequest,
     ) -> Result<RpcResponse, NetError> {
+        self.call_rpc_with_timeout(peer, islands, direct_addrs, request, DEFAULT_RPC_TIMEOUT)
+            .await
+    }
+
+    /// Dial a remote Whale over E2E-encrypted QUIC (`ALPN_RPC`) with an explicit round-trip timeout.
+    pub async fn call_rpc_with_timeout(
+        &self,
+        peer: &WhaleId,
+        islands: &[IslandEndpoint],
+        direct_addrs: &[SocketAddr],
+        request: &RpcRequest,
+        timeout: Duration,
+    ) -> Result<RpcResponse, NetError> {
         let addr = self.register_peer(peer, islands, direct_addrs)?;
-        let conn = self
-            .endpoint
-            .connect(addr, ALPN_RPC)
-            .await
-            .map_err(|e| NetError::Transport(format!("connect failed: {e}")))?;
-
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| NetError::Transport(format!("open_bi failed: {e}")))?;
-
         let payload = serde_json::to_vec(request)?;
-        send.write_all(&payload)
-            .await
-            .map_err(|e| NetError::Transport(format!("write failed: {e}")))?;
-        send.finish()
-            .map_err(|e| NetError::Transport(format!("finish failed: {e}")))?;
 
-        let raw_resp = recv
-            .read_to_end(4 * 1024 * 1024)
-            .await
-            .map_err(|e| NetError::Transport(format!("read response failed: {e}")))?;
-        let resp: RpcResponse = serde_json::from_slice(&raw_resp)?;
-        conn.close(0u32.into(), b"done");
-        Ok(resp)
+        tokio::time::timeout(timeout, async {
+            let conn = self
+                .endpoint
+                .connect(addr, ALPN_RPC)
+                .await
+                .map_err(|e| NetError::Transport(format!("connect failed: {e}")))?;
+
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| NetError::Transport(format!("open_bi failed: {e}")))?;
+
+            send.write_all(&payload)
+                .await
+                .map_err(|e| NetError::Transport(format!("write failed: {e}")))?;
+            send.finish()
+                .map_err(|e| NetError::Transport(format!("finish failed: {e}")))?;
+
+            let raw_resp = recv
+                .read_to_end(4 * 1024 * 1024)
+                .await
+                .map_err(|e| NetError::Transport(format!("read response failed: {e}")))?;
+            let resp: RpcResponse = serde_json::from_slice(&raw_resp)?;
+            conn.close(0u32.into(), b"done");
+            Ok(resp)
+        })
+        .await
+        .map_err(|_| NetError::Timeout(timeout))?
     }
 
     /// Subscribe to an Ocean's gossip topic for live presence & splash animations.

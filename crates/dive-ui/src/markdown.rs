@@ -1,4 +1,6 @@
+use crate::appearance::ThemePalette;
 use crate::icons::{Icon, icon};
+use crate::selectable_text::{FileIconKind, LinkSpan, TextSelectContext};
 use gpui::{
     AnyElement, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, Hsla, MouseButton,
     SharedString, StrikethroughStyle, StyledText, UnderlineStyle, div, prelude::*, px, rgb, rgba,
@@ -45,12 +47,29 @@ pub fn shimmer_text(text: &str, elapsed_secs: f32, base_rgb: u32, peak_rgb: u32)
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MdBlock {
-    Heading { level: u8, text: String },
-    CodeBlock { lang: String, code: String },
-    DisplayMath { expr: String },
-    Blockquote { text: String },
-    ListItem { indent: usize, marker: String, text: String },
-    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
+    Heading {
+        level: u8,
+        text: String,
+    },
+    CodeBlock {
+        lang: String,
+        code: String,
+    },
+    DisplayMath {
+        expr: String,
+    },
+    Blockquote {
+        text: String,
+    },
+    ListItem {
+        indent: usize,
+        marker: String,
+        text: String,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
     Rule,
     Paragraph(String),
 }
@@ -72,18 +91,28 @@ fn parse_heading(line: &str) -> Option<(u8, String)> {
     if (1..=6).contains(&hashes) {
         let rest = &trimmed[hashes..];
         if rest.starts_with(' ') || rest.is_empty() {
-            return Some((hashes as u8, rest.trim().trim_end_matches('#').trim().to_string()));
+            return Some((
+                hashes as u8,
+                rest.trim().trim_end_matches('#').trim().to_string(),
+            ));
         }
     }
     None
 }
 
 fn parse_list_item(line: &str) -> Option<(usize, String, String)> {
-    let spaces = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let spaces = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
     let rest = &line[spaces..];
     for prefix in ["- [x] ", "- [X] ", "- [ ] "] {
         if let Some(body) = rest.strip_prefix(prefix) {
-            let mark = if prefix.contains('x') || prefix.contains('X') { "☑" } else { "☐" };
+            let mark = if prefix.contains('x') || prefix.contains('X') {
+                "☑"
+            } else {
+                "☐"
+            };
             return Some((spaces / 2, mark.into(), body.to_string()));
         }
     }
@@ -95,8 +124,15 @@ fn parse_list_item(line: &str) -> Option<(usize, String, String)> {
     let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits > 0 && digits <= 4 {
         let after = &rest[digits..];
-        if let Some(body) = after.strip_prefix(". ").or_else(|| after.strip_prefix(") ")) {
-            return Some((spaces / 2, format!("{}.", &rest[..digits]), body.to_string()));
+        if let Some(body) = after
+            .strip_prefix(". ")
+            .or_else(|| after.strip_prefix(") "))
+        {
+            return Some((
+                spaces / 2,
+                format!("{}.", &rest[..digits]),
+                body.to_string(),
+            ));
         }
     }
     None
@@ -138,7 +174,11 @@ fn parse_blocks(src: &str) -> Vec<MdBlock> {
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             let fence_char = trimmed.chars().next().unwrap();
             let fence_len = trimmed.chars().take_while(|&c| c == fence_char).count();
-            let lang = trimmed[fence_len..].trim().split_whitespace().next().unwrap_or("").to_string();
+            let lang = trimmed[fence_len..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
             i += 1;
             let mut code_lines = Vec::new();
             while i < lines.len() {
@@ -161,12 +201,15 @@ fn parse_blocks(src: &str) -> Vec<MdBlock> {
 
         // Display math block: $$ ... $$ or \[ ... \] (single-line or multi-line, streaming-safe).
         if let Some(after) = trimmed.strip_prefix("$$") {
-            if let Some(inner) = after.strip_suffix("$$") {
-                if !after.is_empty() && inner.len() + 2 == after.len() {
-                    blocks.push(MdBlock::DisplayMath { expr: inner.trim().to_string() });
-                    i += 1;
-                    continue;
-                }
+            if let Some(inner) = after.strip_suffix("$$")
+                && !after.is_empty()
+                && inner.len() + 2 == after.len()
+            {
+                blocks.push(MdBlock::DisplayMath {
+                    expr: inner.trim().to_string(),
+                });
+                i += 1;
+                continue;
             }
             let mut math_lines = Vec::new();
             if !after.trim().is_empty() {
@@ -185,12 +228,16 @@ fn parse_blocks(src: &str) -> Vec<MdBlock> {
                 math_lines.push(lines[i].to_string());
                 i += 1;
             }
-            blocks.push(MdBlock::DisplayMath { expr: math_lines.join("\n").trim().to_string() });
+            blocks.push(MdBlock::DisplayMath {
+                expr: math_lines.join("\n").trim().to_string(),
+            });
             continue;
         }
         if let Some(after) = trimmed.strip_prefix(r"\[") {
             if let Some(inner) = after.strip_suffix(r"\]") {
-                blocks.push(MdBlock::DisplayMath { expr: inner.trim().to_string() });
+                blocks.push(MdBlock::DisplayMath {
+                    expr: inner.trim().to_string(),
+                });
                 i += 1;
                 continue;
             }
@@ -211,7 +258,9 @@ fn parse_blocks(src: &str) -> Vec<MdBlock> {
                 math_lines.push(lines[i].to_string());
                 i += 1;
             }
-            blocks.push(MdBlock::DisplayMath { expr: math_lines.join("\n").trim().to_string() });
+            blocks.push(MdBlock::DisplayMath {
+                expr: math_lines.join("\n").trim().to_string(),
+            });
             continue;
         }
 
@@ -254,13 +303,19 @@ fn parse_blocks(src: &str) -> Vec<MdBlock> {
                 q_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
                 i += 1;
             }
-            blocks.push(MdBlock::Blockquote { text: q_lines.join("\n") });
+            blocks.push(MdBlock::Blockquote {
+                text: q_lines.join("\n"),
+            });
             continue;
         }
 
         // List item
         if let Some((indent, marker, text)) = parse_list_item(line) {
-            blocks.push(MdBlock::ListItem { indent, marker, text });
+            blocks.push(MdBlock::ListItem {
+                indent,
+                marker,
+                text,
+            });
             i += 1;
             continue;
         }
@@ -297,12 +352,136 @@ fn parse_blocks(src: &str) -> Vec<MdBlock> {
 // Inline Markdown + Inline LaTeX -> GPUI StyledText
 // ---------------------------------------------------------------------------
 
-fn render_inline_styled(src: &str, base_color: u32) -> StyledText {
+/// Parse a Markdown link `[label](url)` as a local file reference and format it cleanly as
+/// `filename.ext` or `filename.ext · L496–500` with its Material-style file icon kind.
+/// Returns `None` for web URLs (`http://`, `https://`, `mailto:`) or non-file targets.
+fn parse_file_link(label: &str, url: &str) -> Option<(String, FileIconKind)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("mailto:")
+        || trimmed.starts_with('#')
+    {
+        return None;
+    }
+
+    let is_explicit_file = trimmed.starts_with("file://")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("~/");
+
+    let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+
+    // Split optional `#L10` / `#L10-L20` fragment, then optional `:10` / `:10-20` suffix.
+    let (path_no_frag, frag) = match without_scheme.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (without_scheme, None),
+    };
+    let (clean_path, colon_loc) = split_colon_line_suffix(path_no_frag);
+
+    let basename = clean_path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())?;
+
+    // Require either an explicit path prefix or a recognized filename with extension.
+    let has_ext = basename
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && (1..=8).contains(&ext.len()));
+    if !is_explicit_file && !has_ext {
+        return None;
+    }
+
+    // Extract line range from URL fragment (`#L496-L500`), URL `:496-500`, or label `:496-500`.
+    let line_spec = frag
+        .and_then(format_line_spec)
+        .or_else(|| colon_loc.and_then(format_line_spec))
+        .or_else(|| {
+            let (_, lbl_loc) = split_colon_line_suffix(label.trim());
+            lbl_loc.and_then(format_line_spec)
+        });
+
+    let display = match line_spec {
+        Some(spec) => format!("{basename} · {spec}"),
+        None => basename.to_string(),
+    };
+    Some((display, FileIconKind::from_filename(basename)))
+}
+
+fn split_colon_line_suffix(s: &str) -> (&str, Option<&str>) {
+    let bytes = s.as_bytes();
+    // Look for `:<digits>` near the end (e.g. `foo.rs:70`, `foo.rs:496-500`, `foo.rs:70:4`).
+    for (idx, b) in bytes.iter().enumerate() {
+        if *b == b':' && idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_digit() {
+            let suffix = &s[idx + 1..];
+            if suffix
+                .bytes()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b':' | b'L' | b'l'))
+            {
+                return (&s[..idx], Some(suffix));
+            }
+        }
+    }
+    (s, None)
+}
+
+fn format_line_spec(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_start_matches(['L', 'l']);
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((start_raw, end_raw)) = s.split_once('-') {
+        let start: u32 = start_raw
+            .trim_start_matches(['L', 'l'])
+            .split(':')
+            .next()?
+            .parse()
+            .ok()?;
+        let end: u32 = end_raw
+            .trim_start_matches(['L', 'l'])
+            .split(':')
+            .next()?
+            .parse()
+            .ok()?;
+        return if end > start {
+            Some(format!("L{start}–{end}"))
+        } else {
+            Some(format!("L{start}"))
+        };
+    }
+    let line: u32 = s.split(':').next()?.parse().ok()?;
+    Some(format!("L{line}"))
+}
+
+fn render_inline_styled(
+    src: &str,
+    base_color: u32,
+    palette: ThemePalette,
+) -> (StyledText, SharedString, Vec<LinkSpan>) {
     let mut out = String::with_capacity(src.len());
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut links: Vec<LinkSpan> = Vec::new();
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+
+    let math_fg = if palette.is_dark { 0xd8b4fe } else { 0x6d28d9 };
+    let math_bg = if palette.is_dark {
+        0x1f2236aa
+    } else {
+        0xede9fecc
+    };
+    let code_bg = if palette.is_dark {
+        0x262933cc
+    } else {
+        0xe8eaefcc
+    };
+    // Calm, low-fatigue link teal (avoids overly saturated accent blue).
+    let link_fg = if palette.is_dark { 0x62a9bd } else { 0x2a6f82 };
+    let mut link_underline_col: Hsla = rgb(link_fg).into();
+    link_underline_col.a = if palette.is_dark { 0.45 } else { 0.42 };
 
     let push_styled = |out: &mut String,
                        highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
@@ -323,23 +502,23 @@ fn render_inline_styled(src: &str, base_color: u32) -> StyledText {
         // Escaped character
         if bytes[i] == b'\\' && i + 1 < len {
             // Inline LaTeX \( ... \)
-            if rest.starts_with(r"\(") {
-                if let Some(close) = rest[2..].find(r"\)") {
-                    let math = render_latex_inline(&rest[2..2 + close]);
-                    push_styled(
-                        &mut out,
-                        &mut highlights,
-                        &format!(" {math} "),
-                        HighlightStyle {
-                            color: Some(rgb(0xd8b4fe).into()),
-                            font_style: Some(FontStyle::Italic),
-                            background_color: Some(rgba(0x1f2236aa).into()),
-                            ..Default::default()
-                        },
-                    );
-                    i += 2 + close + 2;
-                    continue;
-                }
+            if let Some(after_open) = rest.strip_prefix(r"\(")
+                && let Some(close) = after_open.find(r"\)")
+            {
+                let math = render_latex_inline(&after_open[..close]);
+                push_styled(
+                    &mut out,
+                    &mut highlights,
+                    &format!(" {math} "),
+                    HighlightStyle {
+                        color: Some(rgb(math_fg).into()),
+                        font_style: Some(FontStyle::Italic),
+                        background_color: Some(rgba(math_bg).into()),
+                        ..Default::default()
+                    },
+                );
+                i += 2 + close + 2;
+                continue;
             }
             let next_ch = rest[1..].chars().next().unwrap();
             if matches!(next_ch, '*' | '_' | '`' | '[' | ']' | '$' | '\\' | '~') {
@@ -350,68 +529,68 @@ fn render_inline_styled(src: &str, base_color: u32) -> StyledText {
         }
 
         // Inline code: `...`
-        if bytes[i] == b'`' {
-            if let Some(end_rel) = rest[1..].find('`') {
-                let code = &rest[1..1 + end_rel];
-                push_styled(
-                    &mut out,
-                    &mut highlights,
-                    &format!(" {code} "),
-                    HighlightStyle {
-                        color: Some(rgb(0x93c5fd).into()),
-                        background_color: Some(rgba(0x23283acc).into()),
-                        ..Default::default()
-                    },
-                );
-                i += 1 + end_rel + 1;
-                continue;
-            }
+        if bytes[i] == b'`'
+            && let Some(end_rel) = rest[1..].find('`')
+        {
+            let code = &rest[1..1 + end_rel];
+            push_styled(
+                &mut out,
+                &mut highlights,
+                &format!(" {code} "),
+                HighlightStyle {
+                    color: Some(rgb(palette.text_secondary).into()),
+                    background_color: Some(rgba(code_bg).into()),
+                    ..Default::default()
+                },
+            );
+            i += 1 + end_rel + 1;
+            continue;
         }
 
         // Inline LaTeX: $...$ (avoid currency like "$100 " followed by space after opening $)
         if bytes[i] == b'$' && !rest.starts_with("$$") {
             let after_open = &rest[1..];
-            if !after_open.starts_with(' ') {
-                if let Some(end_rel) = find_closing_dollar(after_open) {
-                    let raw_math = &after_open[..end_rel];
-                    if !raw_math.trim().is_empty() && !raw_math.ends_with(' ') {
-                        let math = render_latex_inline(raw_math);
-                        push_styled(
-                            &mut out,
-                            &mut highlights,
-                            &format!(" {math} "),
-                            HighlightStyle {
-                                color: Some(rgb(0xd8b4fe).into()),
-                                font_style: Some(FontStyle::Italic),
-                                background_color: Some(rgba(0x1f2236aa).into()),
-                                ..Default::default()
-                            },
-                        );
-                        i += 1 + end_rel + 1;
-                        continue;
-                    }
+            if !after_open.starts_with(' ')
+                && let Some(end_rel) = find_closing_dollar(after_open)
+            {
+                let raw_math = &after_open[..end_rel];
+                if !raw_math.trim().is_empty() && !raw_math.ends_with(' ') {
+                    let math = render_latex_inline(raw_math);
+                    push_styled(
+                        &mut out,
+                        &mut highlights,
+                        &format!(" {math} "),
+                        HighlightStyle {
+                            color: Some(rgb(math_fg).into()),
+                            font_style: Some(FontStyle::Italic),
+                            background_color: Some(rgba(math_bg).into()),
+                            ..Default::default()
+                        },
+                    );
+                    i += 1 + end_rel + 1;
+                    continue;
                 }
             }
         }
 
         // Bold + Italic: ***...***
-        if rest.starts_with("***") {
-            if let Some(end_rel) = rest[3..].find("***") {
-                let inner = &rest[3..3 + end_rel];
-                push_styled(
-                    &mut out,
-                    &mut highlights,
-                    inner,
-                    HighlightStyle {
-                        color: Some(rgb(0xf9fafb).into()),
-                        font_weight: Some(FontWeight::BOLD),
-                        font_style: Some(FontStyle::Italic),
-                        ..Default::default()
-                    },
-                );
-                i += 3 + end_rel + 3;
-                continue;
-            }
+        if let Some(after_open) = rest.strip_prefix("***")
+            && let Some(end_rel) = after_open.find("***")
+        {
+            let inner = &after_open[..end_rel];
+            push_styled(
+                &mut out,
+                &mut highlights,
+                inner,
+                HighlightStyle {
+                    color: Some(rgb(palette.text).into()),
+                    font_weight: Some(FontWeight::BOLD),
+                    font_style: Some(FontStyle::Italic),
+                    ..Default::default()
+                },
+            );
+            i += 3 + end_rel + 3;
+            continue;
         }
 
         // Bold: **...** or __...__
@@ -425,7 +604,7 @@ fn render_inline_styled(src: &str, base_color: u32) -> StyledText {
                         &mut highlights,
                         inner,
                         HighlightStyle {
-                            color: Some(rgb(0xf9fafb).into()),
+                            color: Some(rgb(palette.text).into()),
                             font_weight: Some(FontWeight::SEMIBOLD),
                             ..Default::default()
                         },
@@ -437,71 +616,102 @@ fn render_inline_styled(src: &str, base_color: u32) -> StyledText {
         }
 
         // Strikethrough: ~~...~~
-        if rest.starts_with("~~") {
-            if let Some(end_rel) = rest[2..].find("~~") {
-                let inner = &rest[2..2 + end_rel];
+        if let Some(after_open) = rest.strip_prefix("~~")
+            && let Some(end_rel) = after_open.find("~~")
+        {
+            let inner = &after_open[..end_rel];
+            push_styled(
+                &mut out,
+                &mut highlights,
+                inner,
+                HighlightStyle {
+                    color: Some(rgb(palette.text_muted).into()),
+                    strikethrough: Some(StrikethroughStyle {
+                        thickness: px(1.0),
+                        color: Some(rgb(palette.text_muted).into()),
+                    }),
+                    ..Default::default()
+                },
+            );
+            i += 2 + end_rel + 2;
+            continue;
+        }
+
+        // Italic: *...*
+        if bytes[i] == b'*'
+            && !rest.starts_with("* ")
+            && let Some(end_rel) = rest[1..].find('*')
+        {
+            let inner = &rest[1..1 + end_rel];
+            if !inner.is_empty() && !inner.ends_with(' ') {
                 push_styled(
                     &mut out,
                     &mut highlights,
                     inner,
                     HighlightStyle {
-                        color: Some(rgb(0x6b7280).into()),
-                        strikethrough: Some(StrikethroughStyle {
-                            thickness: px(1.0),
-                            color: Some(rgb(0x6b7280).into()),
-                        }),
+                        color: Some(rgb(base_color).into()),
+                        font_style: Some(FontStyle::Italic),
                         ..Default::default()
                     },
                 );
-                i += 2 + end_rel + 2;
+                i += 1 + end_rel + 1;
                 continue;
             }
         }
 
-        // Italic: *...*
-        if bytes[i] == b'*' && !rest.starts_with("* ") {
-            if let Some(end_rel) = rest[1..].find('*') {
-                let inner = &rest[1..1 + end_rel];
-                if !inner.is_empty() && !inner.ends_with(' ') {
+        // Markdown link: [label](url)
+        if bytes[i] == b'['
+            && let Some(mid) = rest[1..].find("](")
+        {
+            let after_mid = &rest[1 + mid + 2..];
+            if let Some(end_paren) = after_mid.find(')') {
+                let label = &rest[1..1 + mid];
+                let url = &after_mid[..end_paren];
+                let start = out.len();
+                if let Some((display, icon_kind)) = parse_file_link(label, url) {
+                    // Reserve inline em+thin space slot for Material file icon; no harsh underline.
+                    out.push_str("\u{2003}\u{2009}");
                     push_styled(
                         &mut out,
                         &mut highlights,
-                        inner,
+                        &display,
                         HighlightStyle {
-                            color: Some(rgb(base_color).into()),
-                            font_style: Some(FontStyle::Italic),
+                            color: Some(rgb(link_fg).into()),
                             ..Default::default()
                         },
                     );
-                    i += 1 + end_rel + 1;
-                    continue;
-                }
-            }
-        }
-
-        // Markdown link: [label](url)
-        if bytes[i] == b'[' {
-            if let Some(mid) = rest[1..].find("](") {
-                let after_mid = &rest[1 + mid + 2..];
-                if let Some(end_paren) = after_mid.find(')') {
-                    let label = &rest[1..1 + mid];
+                    links.push(LinkSpan {
+                        byte_range: start..out.len(),
+                        target: url.to_string(),
+                        file_icon: Some(icon_kind),
+                        badge: None,
+                    });
+                } else {
                     push_styled(
                         &mut out,
                         &mut highlights,
                         label,
                         HighlightStyle {
-                            color: Some(rgb(0x60a5fa).into()),
+                            color: Some(rgb(link_fg).into()),
                             underline: Some(UnderlineStyle {
                                 thickness: px(1.0),
-                                color: Some(rgb(0x60a5fa).into()),
+                                color: Some(link_underline_col),
                                 wavy: false,
                             }),
                             ..Default::default()
                         },
                     );
-                    i += 1 + mid + 2 + end_paren + 1;
-                    continue;
+                    if !url.trim().is_empty() {
+                        links.push(LinkSpan {
+                            byte_range: start..out.len(),
+                            target: url.to_string(),
+                            file_icon: None,
+                            badge: None,
+                        });
+                    }
                 }
+                i += 1 + mid + 2 + end_paren + 1;
+                continue;
             }
         }
 
@@ -510,7 +720,9 @@ fn render_inline_styled(src: &str, base_color: u32) -> StyledText {
         i += ch.len_utf8();
     }
 
-    StyledText::new(SharedString::from(out)).with_highlights(highlights)
+    let plain = SharedString::from(out);
+    let styled = StyledText::new(plain.clone()).with_highlights(highlights);
+    (styled, plain, links)
 }
 
 fn find_closing_dollar(s: &str) -> Option<usize> {
@@ -540,10 +752,25 @@ fn find_closing_dollar(s: &str) -> Option<usize> {
 enum MathNode {
     Text(String),
     Frac(Vec<MathNode>, Vec<MathNode>),
-    Sqrt { index: Option<Vec<MathNode>>, body: Vec<MathNode> },
-    Script { base: Box<MathNode>, sub: Option<Vec<MathNode>>, sup: Option<Vec<MathNode>> },
-    BigOp { symbol: String, sub: Option<Vec<MathNode>>, sup: Option<Vec<MathNode>> },
-    Matrix { left: String, right: String, rows: Vec<Vec<Vec<MathNode>>> },
+    Sqrt {
+        index: Option<Vec<MathNode>>,
+        body: Vec<MathNode>,
+    },
+    Script {
+        base: Box<MathNode>,
+        sub: Option<Vec<MathNode>>,
+        sup: Option<Vec<MathNode>>,
+    },
+    BigOp {
+        symbol: String,
+        sub: Option<Vec<MathNode>>,
+        sup: Option<Vec<MathNode>>,
+    },
+    Matrix {
+        left: String,
+        right: String,
+        rows: Vec<Vec<Vec<MathNode>>>,
+    },
     Group(Vec<MathNode>),
 }
 
@@ -640,10 +867,18 @@ fn parse_math_nodes(src: &str) -> Vec<MathNode> {
             let arg = parse_math_nodes(&read_braced_arg(src, &mut pos));
             match nodes.last_mut() {
                 Some(MathNode::BigOp { sub, sup, .. }) => {
-                    if is_sup { *sup = Some(arg); } else { *sub = Some(arg); }
+                    if is_sup {
+                        *sup = Some(arg);
+                    } else {
+                        *sub = Some(arg);
+                    }
                 }
                 Some(MathNode::Script { sub, sup, .. }) => {
-                    if is_sup { *sup = Some(arg); } else { *sub = Some(arg); }
+                    if is_sup {
+                        *sup = Some(arg);
+                    } else {
+                        *sub = Some(arg);
+                    }
                 }
                 Some(_) => {
                     let base = Box::new(nodes.pop().unwrap());
@@ -692,7 +927,10 @@ fn parse_math_nodes(src: &str) -> Vec<MathNode> {
                 "begin" => {
                     let env = read_braced_arg(src, &mut pos);
                     let end_tag = format!(r"\end{{{env}}}");
-                    let body_end = src[pos..].find(&end_tag).map(|o| pos + o).unwrap_or(src.len());
+                    let body_end = src[pos..]
+                        .find(&end_tag)
+                        .map(|o| pos + o)
+                        .unwrap_or(src.len());
                     let body = &src[pos..body_end];
                     pos = (body_end + end_tag.len()).min(src.len());
                     let (left, right) = match env.as_str() {
@@ -708,7 +946,11 @@ fn parse_math_nodes(src: &str) -> Vec<MathNode> {
                         .split(r"\\")
                         .map(str::trim)
                         .filter(|r| !r.is_empty())
-                        .map(|row| row.split('&').map(|cell| parse_math_nodes(cell.trim())).collect())
+                        .map(|row| {
+                            row.split('&')
+                                .map(|cell| parse_math_nodes(cell.trim()))
+                                .collect()
+                        })
                         .collect();
                     nodes.push(MathNode::Matrix {
                         left: left.into(),
@@ -716,12 +958,36 @@ fn parse_math_nodes(src: &str) -> Vec<MathNode> {
                         rows,
                     });
                 }
-                "sum" => nodes.push(MathNode::BigOp { symbol: "∑".into(), sub: None, sup: None }),
-                "prod" => nodes.push(MathNode::BigOp { symbol: "∏".into(), sub: None, sup: None }),
-                "int" => nodes.push(MathNode::BigOp { symbol: "∫".into(), sub: None, sup: None }),
-                "iint" => nodes.push(MathNode::BigOp { symbol: "∬".into(), sub: None, sup: None }),
-                "oint" => nodes.push(MathNode::BigOp { symbol: "∮".into(), sub: None, sup: None }),
-                "lim" => nodes.push(MathNode::BigOp { symbol: "lim".into(), sub: None, sup: None }),
+                "sum" => nodes.push(MathNode::BigOp {
+                    symbol: "∑".into(),
+                    sub: None,
+                    sup: None,
+                }),
+                "prod" => nodes.push(MathNode::BigOp {
+                    symbol: "∏".into(),
+                    sub: None,
+                    sup: None,
+                }),
+                "int" => nodes.push(MathNode::BigOp {
+                    symbol: "∫".into(),
+                    sub: None,
+                    sup: None,
+                }),
+                "iint" => nodes.push(MathNode::BigOp {
+                    symbol: "∬".into(),
+                    sub: None,
+                    sup: None,
+                }),
+                "oint" => nodes.push(MathNode::BigOp {
+                    symbol: "∮".into(),
+                    sub: None,
+                    sup: None,
+                }),
+                "lim" => nodes.push(MathNode::BigOp {
+                    symbol: "lim".into(),
+                    sub: None,
+                    sup: None,
+                }),
                 "text" | "mathrm" | "operatorname" | "mathbf" | "boldsymbol" | "mathit" => {
                     let arg = read_braced_arg(src, &mut pos);
                     nodes.push(MathNode::Text(arg));
@@ -804,49 +1070,151 @@ fn parse_math_nodes(src: &str) -> Vec<MathNode> {
 fn latex_symbol(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         // Greek lowercase
-        "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ", "epsilon" => "ε",
-        "varepsilon" => "ε", "zeta" => "ζ", "eta" => "η", "theta" => "θ", "vartheta" => "ϑ",
-        "iota" => "ι", "kappa" => "κ", "lambda" => "λ", "mu" => "μ", "nu" => "ν", "xi" => "ξ",
-        "pi" => "π", "varpi" => "ϖ", "rho" => "ρ", "sigma" => "σ", "tau" => "τ",
-        "upsilon" => "υ", "phi" => "φ", "varphi" => "ϕ", "chi" => "χ", "psi" => "ψ", "omega" => "ω",
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "epsilon" => "ε",
+        "varepsilon" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" => "θ",
+        "vartheta" => "ϑ",
+        "iota" => "ι",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "pi" => "π",
+        "varpi" => "ϖ",
+        "rho" => "ρ",
+        "sigma" => "σ",
+        "tau" => "τ",
+        "upsilon" => "υ",
+        "phi" => "φ",
+        "varphi" => "ϕ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "omega" => "ω",
         // Greek uppercase
-        "Gamma" => "Γ", "Delta" => "Δ", "Theta" => "Θ", "Lambda" => "Λ", "Xi" => "Ξ",
-        "Pi" => "Π", "Sigma" => "Σ", "Upsilon" => "Υ", "Phi" => "Φ", "Psi" => "Ψ", "Omega" => "Ω",
+        "Gamma" => "Γ",
+        "Delta" => "Δ",
+        "Theta" => "Θ",
+        "Lambda" => "Λ",
+        "Xi" => "Ξ",
+        "Pi" => "Π",
+        "Sigma" => "Σ",
+        "Upsilon" => "Υ",
+        "Phi" => "Φ",
+        "Psi" => "Ψ",
+        "Omega" => "Ω",
         // Operators & relations
-        "times" => " × ", "cdot" => " · ", "div" => " ÷ ", "pm" => " ± ", "mp" => " ∓ ",
-        "circ" => " ∘ ", "oplus" => " ⊕ ", "otimes" => " ⊗ ", "star" => " ⋆ ",
-        "le" | "leq" => " ≤ ", "ge" | "geq" => " ≥ ", "ne" | "neq" => " ≠ ",
-        "approx" => " ≈ ", "equiv" => " ≡ ", "sim" => " ∼ ", "simeq" => " ≃ ", "cong" => " ≅ ",
-        "propto" => " ∝ ", "ll" => " ≪ ", "gg" => " ≫ ", "perp" => " ⊥ ", "parallel" => " ∥ ",
-        "in" => " ∈ ", "notin" => " ∉ ", "ni" => " ∋ ", "subset" => " ⊂ ", "subseteq" => " ⊆ ",
-        "supset" => " ⊃ ", "supseteq" => " ⊇ ", "cup" => " ∪ ", "cap" => " ∩ ", "setminus" => " ∖ ",
+        "times" => " × ",
+        "cdot" => " · ",
+        "div" => " ÷ ",
+        "pm" => " ± ",
+        "mp" => " ∓ ",
+        "circ" => " ∘ ",
+        "oplus" => " ⊕ ",
+        "otimes" => " ⊗ ",
+        "star" => " ⋆ ",
+        "le" | "leq" => " ≤ ",
+        "ge" | "geq" => " ≥ ",
+        "ne" | "neq" => " ≠ ",
+        "approx" => " ≈ ",
+        "equiv" => " ≡ ",
+        "sim" => " ∼ ",
+        "simeq" => " ≃ ",
+        "cong" => " ≅ ",
+        "propto" => " ∝ ",
+        "ll" => " ≪ ",
+        "gg" => " ≫ ",
+        "perp" => " ⊥ ",
+        "parallel" => " ∥ ",
+        "in" => " ∈ ",
+        "notin" => " ∉ ",
+        "ni" => " ∋ ",
+        "subset" => " ⊂ ",
+        "subseteq" => " ⊆ ",
+        "supset" => " ⊃ ",
+        "supseteq" => " ⊇ ",
+        "cup" => " ∪ ",
+        "cap" => " ∩ ",
+        "setminus" => " ∖ ",
         // Logic & arrows
-        "forall" => "∀", "exists" => "∃", "neg" | "lnot" => "¬", "land" => " ∧ ", "lor" => " ∨ ",
-        "to" | "rightarrow" => " → ", "leftarrow" => " ← ", "leftrightarrow" => " ↔ ",
-        "Rightarrow" | "implies" => " ⇒ ", "Leftarrow" => " ⇐ ", "Leftrightarrow" | "iff" => " ⇔ ",
-        "mapsto" => " ↦ ", "uparrow" => "↑", "downarrow" => "↓",
+        "forall" => "∀",
+        "exists" => "∃",
+        "neg" | "lnot" => "¬",
+        "land" => " ∧ ",
+        "lor" => " ∨ ",
+        "to" | "rightarrow" => " → ",
+        "leftarrow" => " ← ",
+        "leftrightarrow" => " ↔ ",
+        "Rightarrow" | "implies" => " ⇒ ",
+        "Leftarrow" => " ⇐ ",
+        "Leftrightarrow" | "iff" => " ⇔ ",
+        "mapsto" => " ↦ ",
+        "uparrow" => "↑",
+        "downarrow" => "↓",
         // Calculus / constants / misc
-        "infty" => "∞", "partial" => "∂", "nabla" => "∇", "emptyset" | "varnothing" => "∅",
-        "dots" | "ldots" => "…", "cdots" => "⋯", "vdots" => "⋮", "ddots" => "⋱",
-        "langle" => "⟨", "rangle" => "⟩", "lceil" => "⌈", "rceil" => "⌉", "lfloor" => "⌊", "rfloor" => "⌋",
-        "Vert" | "lVert" | "rVert" => "‖", "vert" | "lvert" | "rvert" => "|",
-        "sin" => "sin", "cos" => "cos", "tan" => "tan", "log" => "log", "ln" => "ln",
-        "exp" => "exp", "max" => "max", "min" => "min", "arg" => "arg", "det" => "det",
-        "dim" => "dim", "sup" => "sup", "inf" => "inf", "Pr" => "Pr", "softmax" => "softmax",
+        "infty" => "∞",
+        "partial" => "∂",
+        "nabla" => "∇",
+        "emptyset" | "varnothing" => "∅",
+        "dots" | "ldots" => "…",
+        "cdots" => "⋯",
+        "vdots" => "⋮",
+        "ddots" => "⋱",
+        "langle" => "⟨",
+        "rangle" => "⟩",
+        "lceil" => "⌈",
+        "rceil" => "⌉",
+        "lfloor" => "⌊",
+        "rfloor" => "⌋",
+        "Vert" | "lVert" | "rVert" => "‖",
+        "vert" | "lvert" | "rvert" => "|",
+        "sin" => "sin",
+        "cos" => "cos",
+        "tan" => "tan",
+        "log" => "log",
+        "ln" => "ln",
+        "exp" => "exp",
+        "max" => "max",
+        "min" => "min",
+        "arg" => "arg",
+        "det" => "det",
+        "dim" => "dim",
+        "sup" => "sup",
+        "inf" => "inf",
+        "Pr" => "Pr",
+        "softmax" => "softmax",
         _ => return None,
     })
 }
 
 fn blackboard_char(c: char) -> char {
     match c {
-        'R' => 'ℝ', 'N' => 'ℕ', 'Z' => 'ℤ', 'Q' => 'ℚ', 'C' => 'ℂ', 'E' => '𝔼', 'P' => 'ℙ',
+        'R' => 'ℝ',
+        'N' => 'ℕ',
+        'Z' => 'ℤ',
+        'Q' => 'ℚ',
+        'C' => 'ℂ',
+        'E' => '𝔼',
+        'P' => 'ℙ',
         _ => c,
     }
 }
 
 fn calligraphic_char(c: char) -> char {
     match c {
-        'O' => '𝒪', 'L' => 'ℒ', 'F' => 'ℱ', 'N' => '𝒩', 'H' => 'ℋ', 'D' => '𝒟', 'X' => '𝒳',
+        'O' => '𝒪',
+        'L' => 'ℒ',
+        'F' => 'ℱ',
+        'N' => '𝒩',
+        'H' => 'ℋ',
+        'D' => '𝒟',
+        'X' => '𝒳',
         _ => c,
     }
 }
@@ -855,10 +1223,25 @@ fn to_superscript(s: &str) -> Option<String> {
     let mut out = String::new();
     for c in s.chars() {
         let mapped = match c {
-            '0' => '⁰', '1' => '¹', '2' => '²', '3' => '³', '4' => '⁴',
-            '5' => '⁵', '6' => '⁶', '7' => '⁷', '8' => '⁸', '9' => '⁹',
-            '+' => '⁺', '-' | '−' => '⁻', '=' => '⁼', '(' => '⁽', ')' => '⁾',
-            'n' => 'ⁿ', 'i' => 'ⁱ', 'T' => 'ᵀ', ' ' => continue,
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            '9' => '⁹',
+            '+' => '⁺',
+            '-' | '−' => '⁻',
+            '=' => '⁼',
+            '(' => '⁽',
+            ')' => '⁾',
+            'n' => 'ⁿ',
+            'i' => 'ⁱ',
+            'T' => 'ᵀ',
+            ' ' => continue,
             _ => return None,
         };
         out.push(mapped);
@@ -870,11 +1253,32 @@ fn to_subscript(s: &str) -> Option<String> {
     let mut out = String::new();
     for c in s.chars() {
         let mapped = match c {
-            '0' => '₀', '1' => '₁', '2' => '₂', '3' => '₃', '4' => '₄',
-            '5' => '₅', '6' => '₆', '7' => '₇', '8' => '₈', '9' => '₉',
-            '+' => '₊', '-' | '−' => '₋', '=' => '₌', '(' => '₍', ')' => '₎',
-            'i' => 'ᵢ', 'j' => 'ⱼ', 'k' => 'ₖ', 'n' => 'ₙ', 'm' => 'ₘ', 'x' => 'ₓ', 'a' => 'ₐ',
-            'e' => 'ₑ', 'o' => 'ₒ', 't' => 'ₜ', ' ' => continue,
+            '0' => '₀',
+            '1' => '₁',
+            '2' => '₂',
+            '3' => '₃',
+            '4' => '₄',
+            '5' => '₅',
+            '6' => '₆',
+            '7' => '₇',
+            '8' => '₈',
+            '9' => '₉',
+            '+' => '₊',
+            '-' | '−' => '₋',
+            '=' => '₌',
+            '(' => '₍',
+            ')' => '₎',
+            'i' => 'ᵢ',
+            'j' => 'ⱼ',
+            'k' => 'ₖ',
+            'n' => 'ₙ',
+            'm' => 'ₘ',
+            'x' => 'ₓ',
+            'a' => 'ₐ',
+            'e' => 'ₑ',
+            'o' => 'ₒ',
+            't' => 'ₜ',
+            ' ' => continue,
             _ => return None,
         };
         out.push(mapped);
@@ -891,15 +1295,27 @@ fn nodes_to_unicode(nodes: &[MathNode]) -> String {
             MathNode::Frac(num, den) => {
                 let ns = nodes_to_unicode(num);
                 let ds = nodes_to_unicode(den);
-                let n_wrap = if ns.trim().contains(' ') { format!("({})", ns.trim()) } else { ns.trim().to_string() };
-                let d_wrap = if ds.trim().contains(' ') { format!("({})", ds.trim()) } else { ds.trim().to_string() };
+                let n_wrap = if ns.trim().contains(' ') {
+                    format!("({})", ns.trim())
+                } else {
+                    ns.trim().to_string()
+                };
+                let d_wrap = if ds.trim().contains(' ') {
+                    format!("({})", ds.trim())
+                } else {
+                    ds.trim().to_string()
+                };
                 out.push_str(&format!("{n_wrap}/{d_wrap}"));
             }
             MathNode::Sqrt { index, body } => {
                 let bs = nodes_to_unicode(body);
                 if let Some(idx) = index {
                     let is = nodes_to_unicode(idx);
-                    out.push_str(&format!("{}√({})", to_superscript(&is).unwrap_or(is), bs.trim()));
+                    out.push_str(&format!(
+                        "{}√({})",
+                        to_superscript(&is).unwrap_or(is),
+                        bs.trim()
+                    ));
                 } else {
                     out.push_str(&format!("√({})", bs.trim()));
                 }
@@ -912,7 +1328,9 @@ fn nodes_to_unicode(nodes: &[MathNode]) -> String {
                 }
                 if let Some(sp) = sup {
                     let s = nodes_to_unicode(sp);
-                    out.push_str(&to_superscript(&s).unwrap_or_else(|| format!("^{{{}}}", s.trim())));
+                    out.push_str(
+                        &to_superscript(&s).unwrap_or_else(|| format!("^{{{}}}", s.trim())),
+                    );
                 }
             }
             MathNode::BigOp { symbol, sub, sup } => {
@@ -923,7 +1341,9 @@ fn nodes_to_unicode(nodes: &[MathNode]) -> String {
                 }
                 if let Some(sp) = sup {
                     let s = nodes_to_unicode(sp);
-                    out.push_str(&to_superscript(&s).unwrap_or_else(|| format!("^{{{}}}", s.trim())));
+                    out.push_str(
+                        &to_superscript(&s).unwrap_or_else(|| format!("^{{{}}}", s.trim())),
+                    );
                 }
                 out.push(' ');
             }
@@ -931,7 +1351,12 @@ fn nodes_to_unicode(nodes: &[MathNode]) -> String {
                 out.push_str(left);
                 let rs: Vec<String> = rows
                     .iter()
-                    .map(|r| r.iter().map(|c| nodes_to_unicode(c).trim().to_string()).collect::<Vec<_>>().join(", "))
+                    .map(|r| {
+                        r.iter()
+                            .map(|c| nodes_to_unicode(c).trim().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
                     .collect();
                 out.push_str(&rs.join("; "));
                 out.push_str(right);
@@ -947,63 +1372,97 @@ pub fn render_latex_inline(raw: &str) -> String {
 }
 
 /// Render parsed math AST into crisp structured GPUI elements (stacked fractions, limits, roots, matrices).
-fn render_math_nodes(nodes: &[MathNode], size_px: f32) -> AnyElement {
-    let mut row = div().flex().flex_row().flex_wrap().items_center().gap(px(1.5));
+fn render_math_nodes(nodes: &[MathNode], size_px: f32, palette: ThemePalette) -> AnyElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(1.5));
     for node in nodes {
-        row = row.child(render_math_node(node, size_px));
+        row = row.child(render_math_node(node, size_px, palette));
     }
     row.into_any_element()
 }
 
-fn render_math_node(node: &MathNode, size_px: f32) -> AnyElement {
+fn render_math_node(node: &MathNode, size_px: f32, palette: ThemePalette) -> AnyElement {
     let sub_px = (size_px * 0.72).max(10.0);
+    let math_text = if palette.is_dark { 0xe9d5ff } else { 0x4c1d95 };
+    let math_op = if palette.is_dark { 0xc4b5fd } else { 0x6d28d9 };
+    let math_bar = if palette.is_dark { 0xa78bfa } else { 0x7c3aed };
     match node {
         MathNode::Text(t) => div()
             .text_size(px(size_px))
-            .text_color(rgb(0xe9d5ff))
+            .text_color(rgb(math_text))
             .child(t.clone())
             .into_any_element(),
-        MathNode::Group(inner) => render_math_nodes(inner, size_px),
+        MathNode::Group(inner) => render_math_nodes(inner, size_px, palette),
         MathNode::Frac(num, den) => div()
             .px_1()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .child(div().pb(px(1.5)).child(render_math_nodes(num, (size_px * 0.88).max(11.0))))
-            .child(div().w_full().min_w(px(14.0)).h(px(1.0)).bg(rgb(0xa78bfa)))
-            .child(div().pt(px(1.5)).child(render_math_nodes(den, (size_px * 0.88).max(11.0))))
+            .child(div().pb(px(1.5)).child(render_math_nodes(
+                num,
+                (size_px * 0.88).max(11.0),
+                palette,
+            )))
+            .child(div().w_full().min_w(px(14.0)).h(px(1.0)).bg(rgb(math_bar)))
+            .child(div().pt(px(1.5)).child(render_math_nodes(
+                den,
+                (size_px * 0.88).max(11.0),
+                palette,
+            )))
             .into_any_element(),
         MathNode::Sqrt { index, body } => div()
             .flex()
             .flex_row()
             .items_center()
             .when_some(index.as_ref(), |el, idx| {
-                el.child(div().pb(px(6.0)).pr(px(1.0)).child(render_math_nodes(idx, sub_px)))
+                el.child(
+                    div()
+                        .pb(px(6.0))
+                        .pr(px(1.0))
+                        .child(render_math_nodes(idx, sub_px, palette)),
+                )
             })
-            .child(div().text_size(px(size_px * 1.15)).text_color(rgb(0xc4b5fd)).child("√"))
+            .child(
+                div()
+                    .text_size(px(size_px * 1.15))
+                    .text_color(rgb(math_op))
+                    .child("√"),
+            )
             .child(
                 div()
                     .pt(px(1.0))
                     .px_1()
                     .border_t_1()
-                    .border_color(rgb(0xa78bfa))
-                    .child(render_math_nodes(body, size_px)),
+                    .border_color(rgb(math_bar))
+                    .child(render_math_nodes(body, size_px, palette)),
             )
             .into_any_element(),
         MathNode::Script { base, sub, sup } => {
             let mut scripts = div().flex().flex_col().justify_between();
             if let Some(sp) = sup {
-                scripts = scripts.child(div().pb(px(2.0)).child(render_math_nodes(sp, sub_px)));
+                scripts = scripts.child(
+                    div()
+                        .pb(px(2.0))
+                        .child(render_math_nodes(sp, sub_px, palette)),
+                );
             }
             if let Some(sb) = sub {
-                scripts = scripts.child(div().pt(px(2.0)).child(render_math_nodes(sb, sub_px)));
+                scripts = scripts.child(
+                    div()
+                        .pt(px(2.0))
+                        .child(render_math_nodes(sb, sub_px, palette)),
+                );
             }
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .child(render_math_node(base, size_px))
+                .child(render_math_node(base, size_px, palette))
                 .child(scripts)
                 .into_any_element()
         }
@@ -1013,21 +1472,29 @@ fn render_math_node(node: &MathNode, size_px: f32) -> AnyElement {
             .flex_col()
             .items_center()
             .justify_center()
-            .when_some(sup.as_ref(), |el, sp| el.child(render_math_nodes(sp, sub_px)))
+            .when_some(sup.as_ref(), |el, sp| {
+                el.child(render_math_nodes(sp, sub_px, palette))
+            })
             .child(
                 div()
-                    .text_size(px(if symbol == "lim" { size_px } else { size_px * 1.45 }))
-                    .text_color(rgb(0xc4b5fd))
+                    .text_size(px(if symbol == "lim" {
+                        size_px
+                    } else {
+                        size_px * 1.45
+                    }))
+                    .text_color(rgb(math_op))
                     .child(symbol.clone()),
             )
-            .when_some(sub.as_ref(), |el, sb| el.child(render_math_nodes(sb, sub_px)))
+            .when_some(sub.as_ref(), |el, sb| {
+                el.child(render_math_nodes(sb, sub_px, palette))
+            })
             .into_any_element(),
         MathNode::Matrix { left, right, rows } => {
             let mut grid = div().flex().flex_col().gap_1().px_1p5();
             for r in rows {
                 let mut r_el = div().flex().flex_row().items_center().gap_3();
                 for cell in r {
-                    r_el = r_el.child(render_math_nodes(cell, (size_px * 0.92).max(11.0)));
+                    r_el = r_el.child(render_math_nodes(cell, (size_px * 0.92).max(11.0), palette));
                 }
                 grid = grid.child(r_el);
             }
@@ -1037,11 +1504,21 @@ fn render_math_node(node: &MathNode, size_px: f32) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .when(!left.is_empty(), |el| {
-                    el.child(div().text_size(px(delim_h.min(34.0))).text_color(rgb(0x9ca3af)).child(left.clone()))
+                    el.child(
+                        div()
+                            .text_size(px(delim_h.min(34.0)))
+                            .text_color(rgb(palette.text_muted))
+                            .child(left.clone()),
+                    )
                 })
                 .child(grid)
                 .when(!right.is_empty(), |el| {
-                    el.child(div().text_size(px(delim_h.min(34.0))).text_color(rgb(0x9ca3af)).child(right.clone()))
+                    el.child(
+                        div()
+                            .text_size(px(delim_h.min(34.0)))
+                            .text_color(rgb(palette.text_muted))
+                            .child(right.clone()),
+                    )
                 })
                 .into_any_element()
         }
@@ -1052,14 +1529,61 @@ fn render_math_node(node: &MathNode, size_px: f32) -> AnyElement {
 // Lightweight Code Block Syntax Highlighting -> GPUI StyledText
 // ---------------------------------------------------------------------------
 
-fn highlight_code(code: &str, lang: &str) -> StyledText {
+fn highlight_code(code: &str, lang: &str, is_dark: bool) -> StyledText {
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let is_hash_comment = matches!(lang, "py" | "python" | "sh" | "bash" | "zsh" | "toml" | "yaml" | "yml");
+    let (comment_col, string_col, kw_col, num_col) = if is_dark {
+        (0x6b7280, 0x86efac, 0xc084fc, 0xfbbf24)
+    } else {
+        (0x6b7280, 0x15803d, 0x7c3aed, 0xb45309)
+    };
+    let is_hash_comment = matches!(
+        lang,
+        "py" | "python" | "sh" | "bash" | "zsh" | "toml" | "yaml" | "yml"
+    );
     let keywords: &[&str] = &[
-        "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "while", "loop",
-        "if", "else", "match", "return", "use", "mod", "async", "await", "const", "type", "where",
-        "def", "class", "import", "from", "with", "as", "try", "except", "None", "True", "False",
-        "function", "export", "interface", "true", "false", "null", "self", "Self", "Ok", "Err",
+        "fn",
+        "let",
+        "mut",
+        "pub",
+        "struct",
+        "enum",
+        "impl",
+        "trait",
+        "for",
+        "while",
+        "loop",
+        "if",
+        "else",
+        "match",
+        "return",
+        "use",
+        "mod",
+        "async",
+        "await",
+        "const",
+        "type",
+        "where",
+        "def",
+        "class",
+        "import",
+        "from",
+        "with",
+        "as",
+        "try",
+        "except",
+        "None",
+        "True",
+        "False",
+        "function",
+        "export",
+        "interface",
+        "true",
+        "false",
+        "null",
+        "self",
+        "Self",
+        "Ok",
+        "Err",
         "Some",
     ];
 
@@ -1073,7 +1597,7 @@ fn highlight_code(code: &str, lang: &str) -> StyledText {
             highlights.push((
                 i..end,
                 HighlightStyle {
-                    color: Some(rgb(0x6b7280).into()),
+                    color: Some(rgb(comment_col).into()),
                     font_style: Some(FontStyle::Italic),
                     ..Default::default()
                 },
@@ -1102,7 +1626,7 @@ fn highlight_code(code: &str, lang: &str) -> StyledText {
             highlights.push((
                 start..i,
                 HighlightStyle {
-                    color: Some(rgb(0x86efac).into()),
+                    color: Some(rgb(string_col).into()),
                     ..Default::default()
                 },
             ));
@@ -1119,7 +1643,7 @@ fn highlight_code(code: &str, lang: &str) -> StyledText {
                 highlights.push((
                     start..i,
                     HighlightStyle {
-                        color: Some(rgb(0xc084fc).into()),
+                        color: Some(rgb(kw_col).into()),
                         ..Default::default()
                     },
                 ));
@@ -1129,13 +1653,15 @@ fn highlight_code(code: &str, lang: &str) -> StyledText {
         // Number
         if bytes[i].is_ascii_digit() {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_') {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            {
                 i += 1;
             }
             highlights.push((
                 start..i,
                 HighlightStyle {
-                    color: Some(rgb(0xfbbf24).into()),
+                    color: Some(rgb(num_col).into()),
                     ..Default::default()
                 },
             ));
@@ -1152,23 +1678,186 @@ fn highlight_code(code: &str, lang: &str) -> StyledText {
 // Public Markdown + LaTeX Element Builder
 // ---------------------------------------------------------------------------
 
+/// Stabilizes an in-flight streaming Markdown string so half-typed inline syntax
+/// (`**bold`, `` `code ``, `***both`, `~~strike`, `[link](url`) renders in its target
+/// style immediately instead of flashing raw markers and re-wrapping when closing delimiters arrive.
+pub fn stabilize_streaming_markdown(src: &str) -> String {
+    if src.is_empty() {
+        return String::new();
+    }
+
+    // Do not alter content inside an unclosed fenced code block or display math block.
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_display_math = false;
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some((fc, flen)) = fence {
+            if t.chars().take_while(|&c| c == fc).count() >= flen
+                && t.trim_matches(fc).trim().is_empty()
+            {
+                fence = None;
+            }
+            continue;
+        }
+        if t.starts_with("```") || t.starts_with("~~~") {
+            let fc = t.chars().next().unwrap();
+            let flen = t.chars().take_while(|&c| c == fc).count();
+            fence = Some((fc, flen));
+            continue;
+        }
+        if let Some(after) = t.strip_prefix("$$") {
+            if in_display_math {
+                in_display_math = false;
+            } else if after.strip_suffix("$$").is_none() || after.is_empty() {
+                in_display_math = true;
+            }
+        } else if in_display_math && t.ends_with("$$") {
+            in_display_math = false;
+        }
+    }
+    if fence.is_some() || in_display_math {
+        return src.to_string();
+    }
+
+    let (prefix, tail) = match src.rfind('\n') {
+        Some(idx) => (&src[..=idx], &src[idx + 1..]),
+        None => ("", src),
+    };
+
+    let bytes = tail.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_code: Option<usize> = None;
+    let mut in_bold_italic: Option<usize> = None;
+    let mut in_bold: Option<usize> = None;
+    let mut in_strike: Option<usize> = None;
+    let mut in_link_url = false;
+
+    while i < len {
+        let rest = &tail[i..];
+        if in_code.is_none() && bytes[i] == b'\\' && i + 1 < len {
+            let next_ch = rest[1..].chars().next().unwrap();
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'`' {
+            in_code = if in_code.is_some() { None } else { Some(i) };
+            i += 1;
+            continue;
+        }
+        if in_code.is_some() {
+            let ch = rest.chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+        if rest.starts_with("***") {
+            in_bold_italic = if in_bold_italic.is_some() {
+                None
+            } else {
+                Some(i)
+            };
+            i += 3;
+            continue;
+        }
+        if rest.starts_with("**") {
+            in_bold = if in_bold.is_some() { None } else { Some(i) };
+            i += 2;
+            continue;
+        }
+        if rest.starts_with("~~") {
+            in_strike = if in_strike.is_some() { None } else { Some(i) };
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'['
+            && let Some(mid) = rest[1..].find("](")
+        {
+            let after_mid = &rest[1 + mid + 2..];
+            if let Some(end_paren) = after_mid.find(')') {
+                i += 1 + mid + 2 + end_paren + 1;
+                continue;
+            } else {
+                in_link_url = true;
+                break;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+
+    let mut out = String::with_capacity(src.len() + 6);
+    out.push_str(prefix);
+
+    if let Some(pos) = in_code {
+        if pos + 1 == len {
+            out.push_str(&tail[..pos]);
+        } else {
+            out.push_str(tail);
+            out.push('`');
+        }
+    } else if let Some(pos) = in_bold_italic {
+        if pos + 3 == len {
+            out.push_str(&tail[..pos]);
+        } else {
+            out.push_str(tail);
+            out.push_str("***");
+        }
+    } else if let Some(pos) = in_bold {
+        if pos + 2 == len {
+            out.push_str(&tail[..pos]);
+        } else if tail.ends_with('*') {
+            out.push_str(tail);
+            out.push('*');
+        } else {
+            out.push_str(tail);
+            out.push_str("**");
+        }
+    } else if let Some(pos) = in_strike {
+        if pos + 2 == len {
+            out.push_str(&tail[..pos]);
+        } else if tail.ends_with('~') {
+            out.push_str(tail);
+            out.push('~');
+        } else {
+            out.push_str(tail);
+            out.push_str("~~");
+        }
+    } else if in_link_url {
+        out.push_str(tail);
+        out.push(')');
+    } else if tail.ends_with('*') && !tail.ends_with("\\*") {
+        // Hide a lone trailing `*` (likely the first char of `**` or `*italic*`) until the next char arrives.
+        out.push_str(&tail[..len - 1]);
+    } else {
+        out.push_str(tail);
+    }
+
+    out
+}
+
 pub fn render_markdown<V: 'static>(
     id_prefix: &str,
     src: &str,
+    palette: ThemePalette,
+    code_font: &str,
+    code_font_size: f32,
+    select_ctx: &TextSelectContext,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let blocks = parse_blocks(src);
     let mut root = div().w_full().min_w_0().flex().flex_col().gap_2();
+    let code_font_ss = SharedString::from(code_font.to_string());
 
     for (b_idx, block) in blocks.into_iter().enumerate() {
         let el: AnyElement = match block {
             MdBlock::Heading { level, text } => {
                 let (sz, wt, col, pt) = match level {
-                    1 => (17.5, FontWeight::BOLD, 0xf9fafb, 6.0),
-                    2 => (15.5, FontWeight::SEMIBOLD, 0xf3f4f6, 5.0),
-                    3 => (14.2, FontWeight::SEMIBOLD, 0xe5e7eb, 3.0),
-                    _ => (13.5, FontWeight::MEDIUM, 0xd1d5db, 2.0),
+                    1 => (17.5, FontWeight::BOLD, palette.text, 6.0),
+                    2 => (15.5, FontWeight::SEMIBOLD, palette.text, 5.0),
+                    3 => (14.2, FontWeight::SEMIBOLD, palette.text_secondary, 3.0),
+                    _ => (13.5, FontWeight::MEDIUM, palette.text_secondary, 2.0),
                 };
+                let (styled, plain, links) = render_inline_styled(&text, col, palette);
                 div()
                     .w_full()
                     .min_w_0()
@@ -1176,27 +1865,47 @@ pub fn render_markdown<V: 'static>(
                     .text_size(px(sz))
                     .font_weight(wt)
                     .text_color(rgb(col))
-                    .child(render_inline_styled(&text, col))
+                    .child(select_ctx.wrap_styled_with_links(
+                        SharedString::from(format!("{id_prefix}-h-{b_idx}")),
+                        styled,
+                        plain,
+                        links,
+                    ))
                     .into_any_element()
             }
-            MdBlock::Paragraph(text) => div()
-                .w_full()
-                .min_w_0()
-                .text_sm()
-                .text_color(rgb(0xe5e7eb))
-                .child(render_inline_styled(&text, 0xe5e7eb))
-                .into_any_element(),
+            MdBlock::Paragraph(text) => {
+                let (styled, plain, links) =
+                    render_inline_styled(&text, palette.text_secondary, palette);
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(rgb(palette.text_secondary))
+                    .child(select_ctx.wrap_styled_with_links(
+                        SharedString::from(format!("{id_prefix}-p-{b_idx}")),
+                        styled,
+                        plain,
+                        links,
+                    ))
+                    .into_any_element()
+            }
             MdBlock::CodeBlock { lang, code } => {
                 let copy_code = code.clone();
-                let header_label = if lang.is_empty() { "code".to_string() } else { lang.clone() };
+                let header_label = if lang.is_empty() {
+                    "code".to_string()
+                } else {
+                    lang.clone()
+                };
+                let code_plain = SharedString::from(code.clone());
+                let code_styled = highlight_code(&code, &lang, palette.is_dark);
                 div()
                     .w_full()
                     .min_w_0()
                     .rounded_lg()
                     .overflow_hidden()
-                    .bg(rgb(0x0d0f15))
+                    .bg(rgb(palette.code_bg))
                     .border_1()
-                    .border_color(rgb(0x222635))
+                    .border_color(rgb(palette.border))
                     .flex()
                     .flex_col()
                     .child(
@@ -1204,9 +1913,9 @@ pub fn render_markdown<V: 'static>(
                             .w_full()
                             .px_3()
                             .py_1()
-                            .bg(rgb(0x131620))
+                            .bg(rgb(palette.code_header_bg))
                             .border_b_1()
-                            .border_color(rgb(0x1f2330))
+                            .border_color(rgb(palette.border_subtle))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1214,15 +1923,17 @@ pub fn render_markdown<V: 'static>(
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0x7c8496))
+                                    .text_color(rgb(palette.text_muted))
                                     .child(header_label),
                             )
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("{id_prefix}-code-copy-{b_idx}")))
+                                    .id(SharedString::from(format!(
+                                        "{id_prefix}-code-copy-{b_idx}"
+                                    )))
                                     .size(px(22.0))
                                     .rounded_md()
-                                    .hover(|s| s.bg(rgb(0x222634)))
+                                    .hover(move |s| s.bg(rgb(palette.row_hover)))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -1236,7 +1947,7 @@ pub fn render_markdown<V: 'static>(
                                             ));
                                         }),
                                     )
-                                    .child(icon(Icon::Copy, 12.0, 0x8b92a5)),
+                                    .child(icon(Icon::Copy, 12.0, palette.text_muted)),
                             ),
                     )
                     .child(
@@ -1245,12 +1956,17 @@ pub fn render_markdown<V: 'static>(
                             .w_full()
                             .min_w_0()
                             .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
                             .px_3()
                             .py_2p5()
-                            .font_family("Menlo")
-                            .text_xs()
-                            .text_color(rgb(0xd1d5db))
-                            .child(highlight_code(&code, &lang)),
+                            .font_family(code_font_ss.clone())
+                            .text_size(px(code_font_size))
+                            .text_color(rgb(palette.code_fg))
+                            .child(select_ctx.wrap_styled(
+                                SharedString::from(format!("{id_prefix}-code-txt-{b_idx}")),
+                                code_styled,
+                                code_plain,
+                            )),
                     )
                     .into_any_element()
             }
@@ -1262,51 +1978,73 @@ pub fn render_markdown<V: 'static>(
                     .px_4()
                     .py_3()
                     .rounded_lg()
-                    .bg(rgb(0x131622))
+                    .bg(rgb(palette.surface))
                     .border_1()
-                    .border_color(rgb(0x23283d))
+                    .border_color(rgb(palette.border))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .child(render_math_nodes(&nodes, 15.0))
+                    .child(render_math_nodes(&nodes, 15.0, palette))
                     .into_any_element()
             }
-            MdBlock::Blockquote { text } => div()
-                .w_full()
-                .min_w_0()
-                .pl_3()
-                .py_0p5()
-                .border_l_2()
-                .border_color(rgb(0x3b82f6))
-                .text_sm()
-                .text_color(rgb(0x9ca3af))
-                .child(render_inline_styled(&text, 0x9ca3af))
-                .into_any_element(),
-            MdBlock::ListItem { indent, marker, text } => div()
-                .w_full()
-                .min_w_0()
-                .pl(px((indent as f32) * 14.0))
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap_2()
-                .text_sm()
-                .text_color(rgb(0xe5e7eb))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .min_w(px(14.0))
-                        .text_color(rgb(0x6b7280))
-                        .child(marker),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(render_inline_styled(&text, 0xe5e7eb)),
-                )
-                .into_any_element(),
+            MdBlock::Blockquote { text } => {
+                let (styled, plain, links) =
+                    render_inline_styled(&text, palette.text_muted, palette);
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pl_3()
+                    .py_0p5()
+                    .border_l_2()
+                    .border_color(rgb(palette.accent))
+                    .text_sm()
+                    .text_color(rgb(palette.text_muted))
+                    .child(select_ctx.wrap_styled_with_links(
+                        SharedString::from(format!("{id_prefix}-q-{b_idx}")),
+                        styled,
+                        plain,
+                        links,
+                    ))
+                    .into_any_element()
+            }
+            MdBlock::ListItem {
+                indent,
+                marker,
+                text,
+            } => {
+                let (styled, plain, links) =
+                    render_inline_styled(&text, palette.text_secondary, palette);
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px((indent as f32) * 14.0))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(rgb(palette.text_secondary))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .min_w(px(14.0))
+                            .text_color(rgb(palette.text_muted))
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(select_ctx.wrap_styled_with_links(
+                                SharedString::from(format!("{id_prefix}-li-{b_idx}")),
+                                styled,
+                                plain,
+                                links,
+                            )),
+                    )
+                    .into_any_element()
+            }
             MdBlock::Table { headers, rows } => {
                 let mut tbl = div()
                     .w_full()
@@ -1314,17 +2052,18 @@ pub fn render_markdown<V: 'static>(
                     .rounded_lg()
                     .overflow_hidden()
                     .border_1()
-                    .border_color(rgb(0x232736))
+                    .border_color(rgb(palette.border))
                     .flex()
                     .flex_col();
                 let mut hdr = div()
                     .w_full()
-                    .bg(rgb(0x161923))
+                    .bg(rgb(palette.surface_raised))
                     .border_b_1()
-                    .border_color(rgb(0x232736))
+                    .border_color(rgb(palette.border))
                     .flex()
                     .flex_row();
-                for h in headers {
+                for (c_idx, h) in headers.into_iter().enumerate() {
+                    let (styled, plain, links) = render_inline_styled(&h, palette.text, palette);
                     hdr = hdr.child(
                         div()
                             .flex_1()
@@ -1333,19 +2072,32 @@ pub fn render_markdown<V: 'static>(
                             .py_1p5()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf3f4f6))
-                            .child(render_inline_styled(&h, 0xf3f4f6)),
+                            .text_color(rgb(palette.text))
+                            .child(select_ctx.wrap_styled_with_links(
+                                SharedString::from(format!("{id_prefix}-th-{b_idx}-{c_idx}")),
+                                styled,
+                                plain,
+                                links,
+                            )),
                     );
                 }
                 tbl = tbl.child(hdr);
                 for (r_idx, r) in rows.into_iter().enumerate() {
                     let mut r_el = div()
                         .w_full()
-                        .when(r_idx > 0, |el| el.border_t_1().border_color(rgb(0x1d202d)))
-                        .bg(if r_idx % 2 == 1 { rgb(0x12141c) } else { rgb(0x101218) })
+                        .when(r_idx > 0, |el| {
+                            el.border_t_1().border_color(rgb(palette.border_subtle))
+                        })
+                        .bg(if r_idx % 2 == 1 {
+                            rgb(palette.surface)
+                        } else {
+                            rgb(palette.canvas)
+                        })
                         .flex()
                         .flex_row();
-                    for cell in r {
+                    for (c_idx, cell) in r.into_iter().enumerate() {
+                        let (styled, plain, links) =
+                            render_inline_styled(&cell, palette.text_secondary, palette);
                         r_el = r_el.child(
                             div()
                                 .flex_1()
@@ -1353,15 +2105,27 @@ pub fn render_markdown<V: 'static>(
                                 .px_3()
                                 .py_1p5()
                                 .text_xs()
-                                .text_color(rgb(0xd1d5db))
-                                .child(render_inline_styled(&cell, 0xd1d5db)),
+                                .text_color(rgb(palette.text_secondary))
+                                .child(select_ctx.wrap_styled_with_links(
+                                    SharedString::from(format!(
+                                        "{id_prefix}-td-{b_idx}-{r_idx}-{c_idx}"
+                                    )),
+                                    styled,
+                                    plain,
+                                    links,
+                                )),
                         );
                     }
                     tbl = tbl.child(r_el);
                 }
                 tbl.into_any_element()
             }
-            MdBlock::Rule => div().w_full().h(px(1.0)).my_1().bg(rgb(0x232736)).into_any_element(),
+            MdBlock::Rule => div()
+                .w_full()
+                .h(px(1.0))
+                .my_1()
+                .bg(rgb(palette.border))
+                .into_any_element(),
         };
         root = root.child(el);
     }
@@ -1382,5 +2146,48 @@ mod tests {
         assert!(matches!(blocks[2], MdBlock::DisplayMath { .. }));
         assert!(matches!(blocks[3], MdBlock::CodeBlock { ref lang, .. } if lang == "rust"));
         assert!(render_latex_inline(r"\alpha^2 + \frac{1}{2}").contains("α²"));
+    }
+
+    #[test]
+    fn stabilizes_partial_streaming_inline_markdown() {
+        assert_eq!(stabilize_streaming_markdown("而*"), "而");
+        assert_eq!(stabilize_streaming_markdown("而**"), "而");
+        assert_eq!(stabilize_streaming_markdown("而**跨 t"), "而**跨 t**");
+        assert_eq!(
+            stabilize_streaming_markdown("而**跨 turn*"),
+            "而**跨 turn**"
+        );
+        assert_eq!(stabilize_streaming_markdown("调用 `foo_b"), "调用 `foo_b`");
+        assert_eq!(stabilize_streaming_markdown("调用 `"), "调用 ");
+        assert_eq!(
+            stabilize_streaming_markdown("查看 [文档](https://ex"),
+            "查看 [文档](https://ex)"
+        );
+        // Unclosed fenced code block must remain untouched.
+        let code = "```rust\nlet x = **a";
+        assert_eq!(stabilize_streaming_markdown(code), code);
+    }
+
+    #[test]
+    fn parses_file_links_with_line_ranges_and_material_icons() {
+        assert_eq!(
+            parse_file_link(
+                "actions.rs",
+                "file:///repo/crates/dive-ui/src/app/actions.rs#L496-L500"
+            ),
+            Some(("actions.rs · L496–500".into(), FileIconKind::Rust))
+        );
+        assert_eq!(
+            parse_file_link("mod.rs:70", "/repo/crates/dive-ui/src/app/mod.rs:70"),
+            Some(("mod.rs · L70".into(), FileIconKind::Rust))
+        );
+        assert_eq!(
+            parse_file_link("Cargo.toml", "Cargo.toml"),
+            Some(("Cargo.toml".into(), FileIconKind::Toml))
+        );
+        assert_eq!(
+            parse_file_link("GitHub", "https://github.com/CeteFall/dive"),
+            None
+        );
     }
 }

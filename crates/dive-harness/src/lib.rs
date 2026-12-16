@@ -1,9 +1,16 @@
+mod context;
 pub mod tools;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use context::{
+    COMPACTION_SYSTEM_PROMPT, TokenCalibrator, active_event_window,
+    build_deterministic_compaction_summary, effective_message_budget, estimate_messages_tokens,
+    estimate_text_tokens, estimate_tool_schemas_tokens, events_to_messages,
+    events_to_messages_with_refs, extract_session_refs, model_context_window,
+    render_events_for_compaction, should_persist_compaction,
+};
 use dive_llm::{CompletionRequest, LlmError, ModelProvider, StreamDelta, ToolSchema};
-pub use tools::{ListDirTool, ReadFileTool, RunCommandTool, WriteFileTool, register_default_tools};
 use dive_proto::{
     ImageAttachment, InferenceMessage, ModelRole, ReasoningEffort, ThreadEvent, ThreadId, ToolCall,
     ToolResult, TurnId, TurnStreamChunk, WhaleId,
@@ -11,9 +18,16 @@ use dive_proto::{
 use dive_sandbox::{SandboxPolicy, SandboxRunner};
 use dive_store::{EventStore, StoreError};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use thiserror::Error;
+use tokio::sync::{Notify, Semaphore};
+pub use tools::{
+    EditFileTool, ListDirTool, ReadFileTool, RunCommandTool, WebFetchTool, WebSearchTool,
+    WriteFileTool, register_default_tools, register_web_tools,
+};
 
 #[derive(Debug, Error)]
 pub enum HarnessError {
@@ -21,10 +35,48 @@ pub enum HarnessError {
     Llm(#[from] LlmError),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
+    #[error("store worker failed: {0}")]
+    StoreWorker(String),
     #[error("unknown tool: {0}")]
     UnknownTool(String),
     #[error("agent loop exceeded maximum steps ({0})")]
     MaxStepsExceeded(usize),
+    #[error("turn cancelled")]
+    Cancelled,
+}
+
+/// Lightweight cooperative cancellation handle shared between server/IPC and the agent loop.
+#[derive(Clone, Default)]
+pub struct CancelSignal {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
 }
 
 pub struct ToolContext<'a> {
@@ -32,10 +84,26 @@ pub struct ToolContext<'a> {
     pub policy: &'a SandboxPolicy,
 }
 
+const DEFAULT_MAX_TOOL_CONCURRENCY: usize = 6;
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn schema(&self) -> ToolSchema;
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    /// Argument-aware read-only check used by the parallel batch scheduler (e.g. `run_command`
+    /// with `git status` or `rg` is read-only even though the tool itself can run mutating shells).
+    fn is_read_only_call(&self, _args: &Value) -> bool {
+        self.is_read_only()
+    }
     async fn execute(&self, ctx: &ToolContext<'_>, args: Value) -> Result<String, String>;
+}
+
+/// Optional host authorization hook checked immediately before executing each tool call.
+#[async_trait]
+pub trait ToolAuthorizer: Send + Sync {
+    async fn authorize(&self, tool_name: &str, args: &Value) -> Result<(), String>;
 }
 
 #[derive(Default)]
@@ -72,10 +140,13 @@ pub struct HarnessEngine {
     sandbox: Arc<dyn SandboxRunner>,
     store: Arc<dyn EventStore>,
     registry: ToolRegistry,
+    tool_schemas: BTreeMap<String, ToolSchema>,
     system_prompt: String,
     model: String,
     reasoning_effort: ReasoningEffort,
     max_steps: Option<usize>,
+    context_window_override: Option<usize>,
+    max_tool_concurrency: usize,
 }
 
 impl HarnessEngine {
@@ -87,15 +158,19 @@ impl HarnessEngine {
         system_prompt: impl Into<String>,
         model: impl Into<String>,
     ) -> Self {
+        let tool_schemas = registry.schemas();
         Self {
             provider,
             sandbox,
             store,
             registry,
+            tool_schemas,
             system_prompt: system_prompt.into(),
             model: model.into(),
             reasoning_effort: ReasoningEffort::Medium,
             max_steps: None,
+            context_window_override: None,
+            max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
         }
     }
 
@@ -108,6 +183,12 @@ impl HarnessEngine {
     /// until the model finishes naturally or the user cancels, matching `deepseek-harness` / T3.
     pub fn with_max_steps(mut self, max_steps: Option<usize>) -> Self {
         self.max_steps = max_steps;
+        self
+    }
+
+    /// Optional explicit model context window override (in tokens).
+    pub fn with_context_window(mut self, context_window: Option<usize>) -> Self {
+        self.context_window_override = context_window;
         self
     }
 
@@ -155,114 +236,232 @@ impl HarnessEngine {
         policy: &SandboxPolicy,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
     ) -> Result<String, HarnessError> {
+        self.run_turn_authorized(thread_id, author, prompt, images, policy, None, on_chunk)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_authorized(
+        &self,
+        thread_id: ThreadId,
+        author: WhaleId,
+        prompt: impl Into<String>,
+        images: Vec<ImageAttachment>,
+        policy: &SandboxPolicy,
+        authorizer: Option<&dyn ToolAuthorizer>,
+        on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
+    ) -> Result<String, HarnessError> {
+        self.run_turn_cancellable(
+            thread_id, author, prompt, images, policy, authorizer, None, on_chunk,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_cancellable(
+        &self,
+        thread_id: ThreadId,
+        author: WhaleId,
+        prompt: impl Into<String>,
+        images: Vec<ImageAttachment>,
+        policy: &SandboxPolicy,
+        authorizer: Option<&dyn ToolAuthorizer>,
+        cancel: Option<&CancelSignal>,
+        on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
+    ) -> Result<String, HarnessError> {
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(HarnessError::Cancelled);
+        }
+
         let turn_id = TurnId::new();
         let prompt_str = prompt.into();
+        let mut history = self.load_events_async(thread_id).await?;
 
-        self.store.append_event(
-            thread_id,
-            &ThreadEvent::UserMessage {
+        let context_window = self
+            .context_window_override
+            .unwrap_or_else(|| model_context_window(&self.model));
+        let raw_budget =
+            effective_message_budget(context_window, &self.system_prompt, &self.tool_schemas);
+        let base_overhead_tokens = estimate_text_tokens(&self.system_prompt)
+            + estimate_tool_schemas_tokens(&self.tool_schemas);
+        let mut calibrator = TokenCalibrator::default();
+
+        // Persist a prefix-stable compaction checkpoint BEFORE appending the new user turn
+        // whenever active history + incoming prompt approaches the context budget.
+        if let Some(compacted_events) =
+            should_persist_compaction(&history, &prompt_str, images.len(), raw_budget)
+        {
+            let before_msgs = events_to_messages(&history, turn_id, usize::MAX / 2);
+            let before_tokens = estimate_messages_tokens(&before_msgs) as u64;
+            let summary = self
+                .summarize_history_for_compaction(&history, cancel)
+                .await?;
+            let after_tokens = estimate_text_tokens(&summary) as u64 + 16;
+            let compact_ev = ThreadEvent::Compacted {
                 thread_id,
                 turn_id,
-                author,
-                content: prompt_str,
-                images,
+                summary,
+                compacted_events,
+                estimated_tokens_before: before_tokens,
+                estimated_tokens_after: after_tokens,
                 timestamp: Utc::now(),
-            },
-        )?;
+            };
+            self.append_event_async(thread_id, compact_ev.clone())
+                .await?;
+            history.push(compact_ev);
+            tracing::info!(
+                thread_id = %thread_id.0,
+                compacted_events,
+                before_tokens,
+                after_tokens,
+                raw_budget,
+                "persisted conversation compaction checkpoint"
+            );
+        }
+
+        let user_ev = ThreadEvent::UserMessage {
+            thread_id,
+            turn_id,
+            author,
+            content: prompt_str,
+            images,
+            timestamp: Utc::now(),
+        };
+        self.append_event_async(thread_id, user_ev.clone()).await?;
+        history.push(user_ev);
+
+        let referenced_sessions = self
+            .resolve_referenced_sessions_async(thread_id, &history)
+            .await;
 
         let mut step = 0usize;
         loop {
-            if let Some(limit) = self.max_steps {
-                if step >= limit {
-                    // Graceful final tool-less synthesis before reporting step-cap exhaustion.
-                    on_chunk(TurnStreamChunk::StepStarted { step });
-                    let history = self.store.load_events(thread_id)?;
-                    let mut messages = events_to_messages(&history, turn_id);
-                    messages.push(InferenceMessage {
-                        role: ModelRole::User,
-                        content: "You have reached the step budget for this turn. Stop calling tools and provide a concise final response summarizing what you found so far.".into(),
-                        images: vec![],
-                        reasoning_content: None,
-                        tool_call_id: None,
-                        tool_calls: vec![],
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return Err(HarnessError::Cancelled);
+            }
+
+            let step_budget = calibrator.adjusted_budget(raw_budget);
+
+            if let Some(limit) = self.max_steps
+                && step >= limit
+            {
+                on_chunk(TurnStreamChunk::StepStarted { step });
+                let mut messages = events_to_messages_with_refs(
+                    &history,
+                    turn_id,
+                    &referenced_sessions,
+                    step_budget,
+                );
+                messages.push(InferenceMessage::text(
+                    ModelRole::User,
+                    "You have reached the step budget for this turn. Stop calling tools and provide a concise final response summarizing what you found so far.",
+                ));
+                let synth_started = Instant::now();
+                let synth_req = CompletionRequest {
+                    model: self.model.clone(),
+                    system_prompt: self.system_prompt.clone(),
+                    messages,
+                    tools: BTreeMap::new(),
+                    enable_reasoning: self.reasoning_effort != ReasoningEffort::Off,
+                    reasoning_effort: self.reasoning_effort,
+                    max_tokens: None,
+                };
+                if let Ok(resp) = self
+                    .call_provider_cancellable(&synth_req, cancel, on_chunk)
+                    .await
+                {
+                    let usage = resp.usage.map(|mut u| {
+                        u.duration_ms = synth_started.elapsed().as_millis() as u64;
+                        u
                     });
-                    if let Ok(resp) = self
-                        .provider
-                        .complete_stream(
-                            &CompletionRequest {
-                                model: self.model.clone(),
-                                system_prompt: self.system_prompt.clone(),
-                                messages,
-                                tools: BTreeMap::new(),
-                                enable_reasoning: self.reasoning_effort != ReasoningEffort::Off,
-                                reasoning_effort: self.reasoning_effort,
-                                max_tokens: None,
-                            },
-                            &|delta| match delta {
-                                StreamDelta::Reasoning(s) => {
-                                    on_chunk(TurnStreamChunk::ReasoningDelta(s))
-                                }
-                                StreamDelta::Content(s) => {
-                                    on_chunk(TurnStreamChunk::ContentDelta(s))
-                                }
-                                StreamDelta::CacheHitTokens(_) => {}
-                            },
-                        )
-                        .await
-                    {
-                        if !resp.content.trim().is_empty() {
-                            self.store.append_event(
-                                thread_id,
-                                &ThreadEvent::AssistantMessage {
-                                    thread_id,
-                                    turn_id,
-                                    content: resp.content.clone(),
-                                    reasoning_summary: resp.reasoning_content,
-                                    timestamp: Utc::now(),
-                                },
-                            )?;
-                            return Ok(resp.content);
-                        }
+                    if let Some(u) = usage {
+                        on_chunk(TurnStreamChunk::Usage(u));
                     }
-                    return Err(HarnessError::MaxStepsExceeded(limit));
+                    if !resp.content.trim().is_empty() {
+                        let asst_ev = ThreadEvent::AssistantMessage {
+                            thread_id,
+                            turn_id,
+                            content: resp.content.clone(),
+                            reasoning_summary: resp.reasoning_content,
+                            usage,
+                            timestamp: Utc::now(),
+                        };
+                        self.append_event_async(thread_id, asst_ev).await?;
+                        return Ok(resp.content);
+                    }
                 }
+                // Graceful fallback: persist a deterministic wrap-up instead of discarding work.
+                let fallback = format!(
+                    "Reached the step limit ({limit} steps). Summary of work completed in this turn:\n\n{}",
+                    build_deterministic_compaction_summary(active_event_window(&history))
+                );
+                let asst_ev = ThreadEvent::AssistantMessage {
+                    thread_id,
+                    turn_id,
+                    content: fallback.clone(),
+                    reasoning_summary: None,
+                    usage: None,
+                    timestamp: Utc::now(),
+                };
+                self.append_event_async(thread_id, asst_ev).await?;
+                return Ok(fallback);
             }
 
             on_chunk(TurnStreamChunk::StepStarted { step });
-            let history = self.store.load_events(thread_id)?;
-            let messages = events_to_messages(&history, turn_id);
+            let messages =
+                events_to_messages_with_refs(&history, turn_id, &referenced_sessions, step_budget);
+            let estimated_prompt_tokens =
+                estimate_messages_tokens(&messages) + base_overhead_tokens;
 
+            let step_started = Instant::now();
+            let req = CompletionRequest {
+                model: self.model.clone(),
+                system_prompt: self.system_prompt.clone(),
+                messages,
+                tools: self.tool_schemas.clone(),
+                enable_reasoning: self.reasoning_effort != ReasoningEffort::Off,
+                reasoning_effort: self.reasoning_effort,
+                max_tokens: None,
+            };
             let resp = self
-                .provider
-                .complete_stream(
-                    &CompletionRequest {
-                        model: self.model.clone(),
-                        system_prompt: self.system_prompt.clone(),
-                        messages,
-                        tools: self.registry.schemas(),
-                        enable_reasoning: self.reasoning_effort != ReasoningEffort::Off,
-                        reasoning_effort: self.reasoning_effort,
-                        max_tokens: None,
-                    },
-                    &|delta| match delta {
-                        StreamDelta::Reasoning(s) => on_chunk(TurnStreamChunk::ReasoningDelta(s)),
-                        StreamDelta::Content(s) => on_chunk(TurnStreamChunk::ContentDelta(s)),
-                        StreamDelta::CacheHitTokens(_) => {}
-                    },
-                )
+                .call_provider_cancellable(&req, cancel, on_chunk)
                 .await?;
+            let step_usage = resp.usage.map(|mut u| {
+                u.duration_ms = step_started.elapsed().as_millis() as u64;
+                if u.cache_hit_tokens == 0
+                    && let Some(hit) = resp.prompt_cache_hit_tokens
+                {
+                    u.cache_hit_tokens = u64::from(hit);
+                }
+                u
+            });
+            if let Some(u) = step_usage {
+                if u.prompt_tokens > 0 {
+                    calibrator.observe(estimated_prompt_tokens, u.prompt_tokens);
+                    tracing::debug!(
+                        thread_id = %thread_id.0,
+                        step,
+                        estimated_prompt_tokens,
+                        actual_prompt_tokens = u.prompt_tokens,
+                        cache_hit_tokens = u.cache_hit_tokens,
+                        calibration_ratio = calibrator.ratio(),
+                        step_budget,
+                        "step token accounting"
+                    );
+                }
+                on_chunk(TurnStreamChunk::Usage(u));
+            }
 
             if resp.tool_calls.is_empty() {
-                self.store.append_event(
+                let asst_ev = ThreadEvent::AssistantMessage {
                     thread_id,
-                    &ThreadEvent::AssistantMessage {
-                        thread_id,
-                        turn_id,
-                        content: resp.content.clone(),
-                        reasoning_summary: resp.reasoning_content,
-                        timestamp: Utc::now(),
-                    },
-                )?;
+                    turn_id,
+                    content: resp.content.clone(),
+                    reasoning_summary: resp.reasoning_content,
+                    usage: step_usage,
+                    timestamp: Utc::now(),
+                };
+                self.append_event_async(thread_id, asst_ev).await?;
                 return Ok(resp.content);
             }
 
@@ -271,45 +470,449 @@ impl HarnessEngine {
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             };
             let step_reasoning = resp.reasoning_content.clone();
+            let mut inv_events = Vec::with_capacity(resp.tool_calls.len());
             for (idx, call) in resp.tool_calls.iter().enumerate() {
                 on_chunk(TurnStreamChunk::ToolInvoked(call.clone()));
-                self.store.append_event(
+                inv_events.push(ThreadEvent::ToolInvoked {
                     thread_id,
-                    &ThreadEvent::ToolInvoked {
-                        thread_id,
-                        turn_id,
-                        call: call.clone(),
-                        brief: if idx == 0 { step_brief.clone() } else { None },
-                        reasoning_content: if idx == 0 {
-                            step_reasoning.clone()
-                        } else {
-                            None
-                        },
-                        timestamp: Utc::now(),
+                    turn_id,
+                    call: call.clone(),
+                    brief: if idx == 0 { step_brief.clone() } else { None },
+                    reasoning_content: if idx == 0 {
+                        step_reasoning.clone()
+                    } else {
+                        None
                     },
-                )?;
+                    usage: if idx == 0 { step_usage } else { None },
+                    timestamp: Utc::now(),
+                });
             }
+            self.append_events_async(thread_id, inv_events.clone())
+                .await?;
+            history.extend(inv_events);
 
-            for call in &resp.tool_calls {
-                let result = self.execute_tool_call(call, policy).await;
-                on_chunk(TurnStreamChunk::ToolCompleted(result.clone()));
-                self.store.append_event(
+            let (results, batch_cancelled) = self
+                .execute_tool_batch(&resp.tool_calls, policy, authorizer, cancel, on_chunk)
+                .await;
+            let done_events: Vec<ThreadEvent> = results
+                .into_iter()
+                .map(|result| ThreadEvent::ToolCompleted {
                     thread_id,
-                    &ThreadEvent::ToolCompleted {
-                        thread_id,
-                        turn_id,
-                        result,
-                        timestamp: Utc::now(),
-                    },
-                )?;
+                    turn_id,
+                    result,
+                    timestamp: Utc::now(),
+                })
+                .collect();
+            if !done_events.is_empty() {
+                self.append_events_async(thread_id, done_events.clone())
+                    .await?;
+                history.extend(done_events);
+            }
+            if batch_cancelled {
+                return Err(HarnessError::Cancelled);
             }
 
             step += 1;
         }
     }
 
-    async fn execute_tool_call(&self, call: &ToolCall, policy: &SandboxPolicy) -> ToolResult {
-        let Some(tool) = self.registry.get(&call.name) else {
+    async fn summarize_history_for_compaction(
+        &self,
+        history: &[ThreadEvent],
+        cancel: Option<&CancelSignal>,
+    ) -> Result<String, HarnessError> {
+        let transcript = render_events_for_compaction(history, 24_000);
+        let req = CompletionRequest {
+            model: self.model.clone(),
+            system_prompt: COMPACTION_SYSTEM_PROMPT.into(),
+            messages: vec![InferenceMessage::text(
+                ModelRole::User,
+                format!("Summarize this conversation state for continuation:\n\n{transcript}"),
+            )],
+            tools: BTreeMap::new(),
+            enable_reasoning: false,
+            reasoning_effort: ReasoningEffort::Off,
+            max_tokens: Some(1536),
+        };
+        let res = if let Some(sig) = cancel {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => return Err(HarnessError::Cancelled),
+                r = self.provider.complete(&req) => r,
+            }
+        } else {
+            self.provider.complete(&req).await
+        };
+        match res {
+            Ok(resp) if !resp.content.trim().is_empty() => Ok(resp.content.trim().to_string()),
+            _ => Ok(build_deterministic_compaction_summary(history)),
+        }
+    }
+
+    async fn call_provider_cancellable(
+        &self,
+        req: &CompletionRequest,
+        cancel: Option<&CancelSignal>,
+        on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
+    ) -> Result<dive_proto::InferenceResponse, HarnessError> {
+        let on_delta = |delta: StreamDelta| match delta {
+            StreamDelta::Reasoning(s) => on_chunk(TurnStreamChunk::ReasoningDelta(s)),
+            StreamDelta::Content(s) => on_chunk(TurnStreamChunk::ContentDelta(s)),
+            StreamDelta::CacheHitTokens(_) | StreamDelta::Usage(_) => {}
+        };
+        if let Some(sig) = cancel {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => Err(HarnessError::Cancelled),
+                res = self.provider.complete_stream(req, &on_delta) => res.map_err(HarnessError::Llm),
+            }
+        } else {
+            self.provider
+                .complete_stream(req, &on_delta)
+                .await
+                .map_err(HarnessError::Llm)
+        }
+    }
+
+    async fn load_events_async(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<ThreadEvent>, HarnessError> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.load_events(thread_id))
+            .await
+            .map_err(|e| HarnessError::StoreWorker(e.to_string()))?
+            .map_err(HarnessError::Store)
+    }
+
+    async fn append_event_async(
+        &self,
+        thread_id: ThreadId,
+        event: ThreadEvent,
+    ) -> Result<(), HarnessError> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.append_event(thread_id, &event))
+            .await
+            .map_err(|e| HarnessError::StoreWorker(e.to_string()))??;
+        Ok(())
+    }
+
+    async fn append_events_async(
+        &self,
+        thread_id: ThreadId,
+        events: Vec<ThreadEvent>,
+    ) -> Result<(), HarnessError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.append_events(thread_id, &events))
+            .await
+            .map_err(|e| HarnessError::StoreWorker(e.to_string()))??;
+        Ok(())
+    }
+
+    /// Resolves up to 4 unique `@session:<id_or_prefix>` references found in active-window user
+    /// messages into concise `<referenced_session>` transcripts from the local EventStore.
+    async fn resolve_referenced_sessions_async(
+        &self,
+        current_thread_id: ThreadId,
+        history: &[ThreadEvent],
+    ) -> Vec<String> {
+        let mut keys = Vec::new();
+        for ev in active_event_window(history) {
+            if let ThreadEvent::UserMessage { content, .. } = ev {
+                for key in extract_session_refs(content) {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                        if keys.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if keys.len() >= 4 {
+                break;
+            }
+        }
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let threads = store.list_threads().unwrap_or_default();
+            let mut resolved_ids = std::collections::HashSet::new();
+            let mut blocks = Vec::new();
+            for key in keys {
+                let matched = threads.iter().find(|t| {
+                    let full = t.id.0.to_string().to_ascii_lowercase();
+                    full == key || full.starts_with(&key)
+                });
+                let Some(summary) = matched else {
+                    blocks.push(format!(
+                        "[Referenced session @session:{key} was not found in local history]"
+                    ));
+                    continue;
+                };
+                if summary.id == current_thread_id || !resolved_ids.insert(summary.id) {
+                    continue;
+                }
+                let Ok(ref_events) = store.load_events(summary.id) else {
+                    continue;
+                };
+                let transcript = if ref_events.is_empty() {
+                    "(No messages in this session yet.)".to_string()
+                } else {
+                    render_events_for_compaction(&ref_events, 6_000)
+                };
+                blocks.push(format!(
+                    "<referenced_session id=\"{}\" title=\"{}\">\n{}\n</referenced_session>",
+                    summary.id.0, summary.title, transcript
+                ));
+            }
+            blocks
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Mixed-batch parallel tool scheduler:
+    /// - Partitions calls into consecutive read-only runs and mutating barriers (using argument-aware
+    ///   `Tool::is_read_only_call`, so e.g. `git status`/`rg` run in parallel alongside `read_file`).
+    /// - Decouples sequential host authorization from parallel execution.
+    /// - Deduplicates identical read-only calls within the same parallel run.
+    /// - Bounds concurrency with a Semaphore, streams `ToolCompleted` chunks as each call finishes,
+    ///   converts task panics into `is_error` results, and preserves completed results on cancellation.
+    async fn execute_tool_batch(
+        &self,
+        calls: &[ToolCall],
+        policy: &SandboxPolicy,
+        authorizer: Option<&dyn ToolAuthorizer>,
+        cancel: Option<&CancelSignal>,
+        on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
+    ) -> (Vec<ToolResult>, bool) {
+        let parsed: Vec<ParsedCall> = calls
+            .iter()
+            .map(|c| {
+                let args: Value = serde_json::from_str(&c.arguments_json).unwrap_or(Value::Null);
+                let tool = self.registry.get(&c.name);
+                let is_read_only = tool.as_ref().is_some_and(|t| t.is_read_only_call(&args));
+                ParsedCall {
+                    tool,
+                    args,
+                    is_read_only,
+                }
+            })
+            .collect();
+
+        let mut results = Vec::with_capacity(calls.len());
+        let mut cursor = 0usize;
+        while cursor < calls.len() {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return (results, true);
+            }
+
+            // Collect a maximal consecutive run of read-only calls.
+            if parsed[cursor].is_read_only {
+                let run_start = cursor;
+                while cursor < calls.len() && parsed[cursor].is_read_only {
+                    cursor += 1;
+                }
+                let run_len = cursor - run_start;
+                if run_len >= 2 {
+                    let (run_results, cancelled) = self
+                        .execute_parallel_read_run(
+                            &calls[run_start..cursor],
+                            &parsed[run_start..cursor],
+                            policy,
+                            authorizer,
+                            cancel,
+                            on_chunk,
+                        )
+                        .await;
+                    results.extend(run_results);
+                    if cancelled {
+                        return (results, true);
+                    }
+                    continue;
+                }
+                // Single read-only call: run directly without JoinSet overhead.
+                cursor = run_start;
+            }
+
+            let call = &calls[cursor];
+            let entry = &parsed[cursor];
+            let res = if let Some(sig) = cancel {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => return (results, true),
+                    r = self.execute_parsed_call(call, entry.tool.as_ref(), &entry.args, policy, authorizer) => r,
+                }
+            } else {
+                self.execute_parsed_call(call, entry.tool.as_ref(), &entry.args, policy, authorizer)
+                    .await
+            };
+            on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
+            results.push(res);
+            cursor += 1;
+        }
+        (results, false)
+    }
+
+    async fn execute_parallel_read_run(
+        &self,
+        calls: &[ToolCall],
+        parsed: &[ParsedCall],
+        policy: &SandboxPolicy,
+        authorizer: Option<&dyn ToolAuthorizer>,
+        cancel: Option<&CancelSignal>,
+        on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
+    ) -> (Vec<ToolResult>, bool) {
+        let mut ordered: Vec<Option<ToolResult>> = vec![None; calls.len()];
+
+        // Phase 1: run sequential authorization checks first (if any), decoupling auth from execution.
+        let mut approved_indices = Vec::with_capacity(calls.len());
+        for (idx, call) in calls.iter().enumerate() {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return (ordered.into_iter().flatten().collect(), true);
+            }
+            if let Some(gate) = authorizer {
+                let auth_res = if let Some(sig) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => return (ordered.into_iter().flatten().collect(), true),
+                        r = gate.authorize(&call.name, &parsed[idx].args) => r,
+                    }
+                } else {
+                    gate.authorize(&call.name, &parsed[idx].args).await
+                };
+                if let Err(reason) = auth_res {
+                    let res = ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: reason,
+                        is_error: true,
+                    };
+                    on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
+                    ordered[idx] = Some(res);
+                    continue;
+                }
+            }
+            approved_indices.push(idx);
+        }
+
+        // Phase 2: deduplicate identical (tool_name, args_json) calls within this parallel run.
+        let mut dedup_map: HashMap<(String, String), usize> = HashMap::new();
+        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        for idx in approved_indices {
+            let key = (
+                calls[idx].name.clone(),
+                serde_json::to_string(&parsed[idx].args)
+                    .unwrap_or_else(|_| calls[idx].arguments_json.clone()),
+            );
+            if let Some(&group_pos) = dedup_map.get(&key) {
+                groups[group_pos].1.push(idx);
+            } else {
+                let pos = groups.len();
+                dedup_map.insert(key, pos);
+                groups.push((idx, vec![idx]));
+            }
+        }
+
+        // Phase 3: execute unique read-only calls concurrently with bounded Semaphore concurrency.
+        let sem = Arc::new(Semaphore::new(self.max_tool_concurrency.max(1)));
+        let mut set = tokio::task::JoinSet::new();
+        for (leader_idx, member_indices) in groups {
+            let tool = parsed[leader_idx].tool.clone().unwrap();
+            let args = parsed[leader_idx].args.clone();
+            let sandbox = self.sandbox.clone();
+            let pol = policy.clone();
+            let sem_clone = sem.clone();
+            set.spawn(async move {
+                let _permit = sem_clone.acquire_owned().await;
+                let ctx = ToolContext {
+                    sandbox: sandbox.as_ref(),
+                    policy: &pol,
+                };
+                let outcome = tool.execute(&ctx, args).await;
+                (member_indices, outcome)
+            });
+        }
+
+        let mut cancelled = false;
+        loop {
+            let next = if let Some(sig) = cancel {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => {
+                        set.abort_all();
+                        cancelled = true;
+                        break;
+                    }
+                    joined = set.join_next() => joined,
+                }
+            } else {
+                set.join_next().await
+            };
+            let Some(joined) = next else { break };
+            match joined {
+                Ok((member_indices, outcome)) => {
+                    for idx in member_indices {
+                        let call = &calls[idx];
+                        let res = match &outcome {
+                            Ok(output) => ToolResult {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                output: output.clone(),
+                                is_error: false,
+                            },
+                            Err(err) => ToolResult {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                output: err.clone(),
+                                is_error: true,
+                            },
+                        };
+                        on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
+                        ordered[idx] = Some(res);
+                    }
+                }
+                Err(join_err) if !join_err.is_cancelled() => {
+                    tracing::error!(error = %join_err, "parallel tool task panicked");
+                }
+                Err(_) => {}
+            }
+        }
+
+        // Synthesize explicit `is_error` results for any non-cancelled task that panicked.
+        if !cancelled {
+            for (idx, slot) in ordered.iter_mut().enumerate() {
+                if slot.is_none() {
+                    let call = &calls[idx];
+                    let res = ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: "tool execution failed unexpectedly (task panicked)".into(),
+                        is_error: true,
+                    };
+                    on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
+                    *slot = Some(res);
+                }
+            }
+        }
+
+        (ordered.into_iter().flatten().collect(), cancelled)
+    }
+
+    async fn execute_parsed_call(
+        &self,
+        call: &ToolCall,
+        tool: Option<&Arc<dyn Tool>>,
+        args: &Value,
+        policy: &SandboxPolicy,
+        authorizer: Option<&dyn ToolAuthorizer>,
+    ) -> ToolResult {
+        let Some(tool) = tool else {
             return ToolResult {
                 tool_call_id: call.id.clone(),
                 name: call.name.clone(),
@@ -318,12 +921,22 @@ impl HarnessEngine {
             };
         };
 
-        let args: Value = serde_json::from_str(&call.arguments_json).unwrap_or(Value::Null);
+        if let Some(gate) = authorizer
+            && let Err(reason) = gate.authorize(&call.name, args).await
+        {
+            return ToolResult {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: reason,
+                is_error: true,
+            };
+        }
+
         let ctx = ToolContext {
             sandbox: self.sandbox.as_ref(),
             policy,
         };
-        match tool.execute(&ctx, args).await {
+        match tool.execute(&ctx, args.clone()).await {
             Ok(output) => ToolResult {
                 tool_call_id: call.id.clone(),
                 name: call.name.clone(),
@@ -340,134 +953,10 @@ impl HarnessEngine {
     }
 }
 
-/// Converts persisted Thread events into DeepSeek-compliant OpenAI messages:
-/// - Within the active `current_turn_id`, preserves `reasoning_content` on assistant `tool_calls`
-///   messages (required by DeepSeek thinking mode).
-/// - Across completed previous turns (`turn_id != current_turn_id`), omits old `reasoning_content`
-///   to maximize DeepSeek prefix cache hits and avoid reasoning drift.
-fn events_to_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<InferenceMessage> {
-    let mut out: Vec<InferenceMessage> = Vec::new();
-    let mut pending_calls: Vec<ToolCall> = Vec::new();
-    let mut pending_brief: Option<String> = None;
-    let mut pending_reasoning: Option<String> = None;
-    let mut pending_turn: Option<TurnId> = None;
-
-    let flush_calls = |out: &mut Vec<InferenceMessage>,
-                       pending: &mut Vec<ToolCall>,
-                       brief: &mut Option<String>,
-                       reasoning: &mut Option<String>,
-                       p_turn: &mut Option<TurnId>| {
-        if !pending.is_empty() {
-            let keep_reasoning = *p_turn == Some(current_turn_id);
-            let rc = if keep_reasoning {
-                Some(reasoning.take().unwrap_or_default())
-            } else {
-                reasoning.take();
-                None
-            };
-            out.push(InferenceMessage {
-                role: ModelRole::Assistant,
-                content: brief.take().unwrap_or_default(),
-                images: vec![],
-                reasoning_content: rc,
-                tool_call_id: None,
-                tool_calls: std::mem::take(pending),
-            });
-            *p_turn = None;
-        }
-    };
-
-    for ev in events {
-        match ev {
-            ThreadEvent::ToolInvoked {
-                turn_id,
-                call,
-                brief,
-                reasoning_content,
-                ..
-            } => {
-                if pending_turn.is_some() && pending_turn != Some(*turn_id) {
-                    flush_calls(
-                        &mut out,
-                        &mut pending_calls,
-                        &mut pending_brief,
-                        &mut pending_reasoning,
-                        &mut pending_turn,
-                    );
-                }
-                pending_turn = Some(*turn_id);
-                if pending_brief.is_none() && brief.is_some() {
-                    pending_brief = brief.clone();
-                }
-                if pending_reasoning.is_none() && reasoning_content.is_some() {
-                    pending_reasoning = reasoning_content.clone();
-                }
-                pending_calls.push(call.clone());
-            }
-            ThreadEvent::ToolCompleted { result, .. } => {
-                flush_calls(
-                    &mut out,
-                    &mut pending_calls,
-                    &mut pending_brief,
-                    &mut pending_reasoning,
-                    &mut pending_turn,
-                );
-                out.push(InferenceMessage {
-                    role: ModelRole::Tool,
-                    content: result.output.clone(),
-                    images: vec![],
-                    reasoning_content: None,
-                    tool_call_id: Some(result.tool_call_id.clone()),
-                    tool_calls: vec![],
-                });
-            }
-            ThreadEvent::UserMessage {
-                content, images, ..
-            } => {
-                flush_calls(
-                    &mut out,
-                    &mut pending_calls,
-                    &mut pending_brief,
-                    &mut pending_reasoning,
-                    &mut pending_turn,
-                );
-                out.push(InferenceMessage {
-                    role: ModelRole::User,
-                    content: content.clone(),
-                    images: images.clone(),
-                    reasoning_content: None,
-                    tool_call_id: None,
-                    tool_calls: vec![],
-                });
-            }
-            ThreadEvent::AssistantMessage { content, .. } => {
-                flush_calls(
-                    &mut out,
-                    &mut pending_calls,
-                    &mut pending_brief,
-                    &mut pending_reasoning,
-                    &mut pending_turn,
-                );
-                out.push(InferenceMessage {
-                    role: ModelRole::Assistant,
-                    content: content.clone(),
-                    images: vec![],
-                    reasoning_content: None,
-                    tool_call_id: None,
-                    tool_calls: vec![],
-                });
-            }
-            ThreadEvent::ReasoningDelta { .. } => {}
-        }
-    }
-    flush_calls(
-        &mut out,
-        &mut pending_calls,
-        &mut pending_brief,
-        &mut pending_reasoning,
-        &mut pending_turn,
-    );
-    out
+struct ParsedCall {
+    tool: Option<Arc<dyn Tool>>,
+    args: Value,
+    is_read_only: bool,
 }
 
 #[cfg(test)]
@@ -498,6 +987,7 @@ mod tests {
                         arguments_json: r#"{"text":"whale-splash"}"#.into(),
                     }],
                     prompt_cache_hit_tokens: Some(512),
+                    usage: None,
                 })
             } else {
                 Ok(InferenceResponse {
@@ -506,6 +996,7 @@ mod tests {
                     reasoning_content: Some("Tool succeeded.".into()),
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: Some(640),
+                    usage: None,
                 })
             }
         }
@@ -621,14 +1112,16 @@ mod tests {
 
         #[async_trait]
         impl ModelProvider for VisionCheckProvider {
-            async fn complete(&self, req: &CompletionRequest) -> Result<InferenceResponse, LlmError> {
-                if let Some(first) = req.messages.first() {
-                    if first.images.len() == 1
-                        && first.images[0].media_type == "image/png"
-                        && first.images[0].data_base64 == "iVBORw0KGgo="
-                    {
-                        self.saw_image.store(true, Ordering::SeqCst);
-                    }
+            async fn complete(
+                &self,
+                req: &CompletionRequest,
+            ) -> Result<InferenceResponse, LlmError> {
+                if let Some(first) = req.messages.first()
+                    && first.images.len() == 1
+                    && first.images[0].media_type == "image/png"
+                    && first.images[0].data_base64 == "iVBORw0KGgo="
+                {
+                    self.saw_image.store(true, Ordering::SeqCst);
                 }
                 Ok(InferenceResponse {
                     model: "vision-test".into(),
@@ -636,6 +1129,7 @@ mod tests {
                     reasoning_content: None,
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
+                    usage: None,
                 })
             }
         }
@@ -681,5 +1175,612 @@ mod tests {
             }
             other => panic!("expected UserMessage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn repairs_orphan_tool_invoked_prunes_old_images_and_compacts_history() {
+        let tid = ThreadId::new();
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        let t3 = TurnId::new();
+        let whale = WhaleId("33".repeat(32));
+        let img = ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+            filename: Some("old.png".into()),
+        };
+
+        let events = vec![
+            ThreadEvent::UserMessage {
+                thread_id: tid,
+                turn_id: t1,
+                author: whale.clone(),
+                content: "turn 1".into(),
+                images: vec![img],
+                timestamp: Utc::now(),
+            },
+            // Orphaned ToolInvoked with NO ToolCompleted before turn 2!
+            ThreadEvent::ToolInvoked {
+                thread_id: tid,
+                turn_id: t1,
+                call: ToolCall {
+                    id: "orphan_1".into(),
+                    name: "run_command".into(),
+                    arguments_json: "{}".into(),
+                },
+                brief: None,
+                reasoning_content: None,
+                usage: None,
+                timestamp: Utc::now(),
+            },
+            ThreadEvent::UserMessage {
+                thread_id: tid,
+                turn_id: t2,
+                author: whale.clone(),
+                content: "turn 2".into(),
+                images: vec![],
+                timestamp: Utc::now(),
+            },
+            ThreadEvent::AssistantMessage {
+                thread_id: tid,
+                turn_id: t2,
+                content: "a".repeat(2000),
+                reasoning_summary: None,
+                usage: None,
+                timestamp: Utc::now(),
+            },
+            ThreadEvent::UserMessage {
+                thread_id: tid,
+                turn_id: t3,
+                author: whale,
+                content: "turn 3".into(),
+                images: vec![],
+                timestamp: Utc::now(),
+            },
+        ];
+
+        // 1. Orphan tool call must have a synthesized Tool result right after it, and turn 1 image stripped.
+        let msgs = events_to_messages(&events, t3, 100_000);
+        assert!(msgs[0].images.is_empty());
+        assert!(msgs[0].content.contains("attached 1 earlier image"));
+        assert_eq!(msgs[1].role, ModelRole::Assistant);
+        assert_eq!(msgs[2].role, ModelRole::Tool);
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("orphan_1"));
+
+        // 2. Tight budget compacts turns cleanly using System marker (never fake User) and satisfies budget.
+        let compact = events_to_messages(&events, t3, 200);
+        assert!(estimate_messages_tokens(&compact) <= 200);
+        assert!(
+            compact.iter().any(|m| m.role == ModelRole::System
+                && m.content.contains("omitted to fit context window"))
+        );
+        assert_eq!(compact.last().unwrap().content, "turn 3");
+    }
+
+    #[test]
+    fn enforces_intra_turn_budget_invariant_and_dedups_superseded_reads() {
+        let tid = ThreadId::new();
+        let t1 = TurnId::new();
+        let whale = WhaleId("44".repeat(32));
+
+        // Simulate a single massive agentic turn with 8 verbose tool calls including superseded reads.
+        let mut events = vec![ThreadEvent::UserMessage {
+            thread_id: tid,
+            turn_id: t1,
+            author: whale,
+            content: "Refactor lib.rs and run tests".into(),
+            images: vec![],
+            timestamp: Utc::now(),
+        }];
+
+        // Step 1: read_file on src/lib.rs (will be invalidated by edit_file in step 2)
+        events.push(ThreadEvent::ToolInvoked {
+            thread_id: tid,
+            turn_id: t1,
+            call: ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments_json: r#"{"path":"src/lib.rs"}"#.into(),
+            },
+            brief: None,
+            reasoning_content: None,
+            usage: None,
+            timestamp: Utc::now(),
+        });
+        events.push(ThreadEvent::ToolCompleted {
+            thread_id: tid,
+            turn_id: t1,
+            result: ToolResult {
+                tool_call_id: "c1".into(),
+                name: "read_file".into(),
+                output: "old_file_body\n".repeat(400),
+                is_error: false,
+            },
+            timestamp: Utc::now(),
+        });
+
+        // Step 2: edit_file on src/lib.rs
+        events.push(ThreadEvent::ToolInvoked {
+            thread_id: tid,
+            turn_id: t1,
+            call: ToolCall {
+                id: "c2".into(),
+                name: "edit_file".into(),
+                arguments_json: r#"{"path":"src/lib.rs","old_string":"a","new_string":"b"}"#.into(),
+            },
+            brief: None,
+            reasoning_content: None,
+            usage: None,
+            timestamp: Utc::now(),
+        });
+        events.push(ThreadEvent::ToolCompleted {
+            thread_id: tid,
+            turn_id: t1,
+            result: ToolResult {
+                tool_call_id: "c2".into(),
+                name: "edit_file".into(),
+                output: "replaced 1 occurrence in src/lib.rs".into(),
+                is_error: false,
+            },
+            timestamp: Utc::now(),
+        });
+
+        // Steps 3..8: heavy run_command outputs inside the SAME single turn
+        for i in 3..=8 {
+            let id = format!("c{i}");
+            events.push(ThreadEvent::ToolInvoked {
+                thread_id: tid,
+                turn_id: t1,
+                call: ToolCall {
+                    id: id.clone(),
+                    name: "run_command".into(),
+                    arguments_json: format!(r#"{{"command":"cargo test {i}"}}"#),
+                },
+                brief: None,
+                reasoning_content: None,
+                usage: None,
+                timestamp: Utc::now(),
+            });
+            events.push(ThreadEvent::ToolCompleted {
+                thread_id: tid,
+                turn_id: t1,
+                result: ToolResult {
+                    tool_call_id: id,
+                    name: "run_command".into(),
+                    output: format!(
+                        "HEAD_{i}\n{}\nTAIL_EXIT_ERROR_{i}",
+                        "log_line\n".repeat(300)
+                    ),
+                    is_error: i == 8,
+                },
+                timestamp: Utc::now(),
+            });
+        }
+
+        // With a moderate budget, Pass 1 must invalidate stale read_file and Pass 2 must compact
+        // earlier tool outputs inside the single turn while preserving the tail error.
+        let budgeted = events_to_messages(&events, t1, 2_500);
+        assert!(estimate_messages_tokens(&budgeted) <= 2_500);
+        let c1_msg = budgeted
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .unwrap();
+        assert!(c1_msg.content.contains("superseded"));
+        let c8_msg = budgeted
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c8"))
+            .unwrap();
+        assert!(c8_msg.is_error);
+        assert!(c8_msg.content.contains("TAIL_EXIT_ERROR_8"));
+
+        // Even under an extreme tiny budget on a single turn, the hard invariant MUST hold and
+        // every remaining Tool message must still match an Assistant tool_call.
+        let tiny = events_to_messages(&events, t1, 300);
+        assert!(estimate_messages_tokens(&tiny) <= 300);
+        let call_ids: std::collections::HashSet<&str> = tiny
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().map(|c| c.id.as_str()))
+            .collect();
+        for m in &tiny {
+            if m.role == ModelRole::Tool {
+                assert!(call_ids.contains(m.tool_call_id.as_deref().unwrap()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn persists_compacted_checkpoint_and_replays_from_it() {
+        struct CompactProvider {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ModelProvider for CompactProvider {
+            async fn complete(
+                &self,
+                req: &CompletionRequest,
+            ) -> Result<InferenceResponse, LlmError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if req.system_prompt.contains("compacting an ongoing") {
+                    return Ok(InferenceResponse {
+                        model: "test-small".into(),
+                        content: "**Goal**: Finish refactor.\n**Files Modified**: src/lib.rs"
+                            .into(),
+                        reasoning_content: None,
+                        tool_calls: vec![],
+                        prompt_cache_hit_tokens: None,
+                        usage: None,
+                    });
+                }
+                // Verify the post-compaction request starts from the System checkpoint summary
+                // instead of replaying the massive old turn verbatim.
+                if n >= 2 {
+                    assert!(req.messages.iter().any(|m| m.role == ModelRole::System
+                        && m.content.contains("Compacted conversation summary")));
+                }
+                Ok(InferenceResponse {
+                    model: "test-small".into(),
+                    content: "ok".into(),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    prompt_cache_hit_tokens: None,
+                    usage: None,
+                })
+            }
+        }
+
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let tid = ThreadId::new();
+        let t_old = TurnId::new();
+        let whale = WhaleId("55".repeat(32));
+        // Seed a large prior turn that exceeds 82% of our 2048-token test context window.
+        store
+            .append_event(
+                tid,
+                &ThreadEvent::UserMessage {
+                    thread_id: tid,
+                    turn_id: t_old,
+                    author: whale.clone(),
+                    content: "Large prior context ".repeat(400),
+                    images: vec![],
+                    timestamp: Utc::now(),
+                },
+            )
+            .unwrap();
+        store
+            .append_event(
+                tid,
+                &ThreadEvent::AssistantMessage {
+                    thread_id: tid,
+                    turn_id: t_old,
+                    content: "Large prior answer ".repeat(400),
+                    reasoning_summary: None,
+                    usage: None,
+                    timestamp: Utc::now(),
+                },
+            )
+            .unwrap();
+
+        let provider = Arc::new(CompactProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let engine = HarnessEngine::new(
+            provider,
+            Arc::new(LocalProcessSandbox),
+            store.clone(),
+            ToolRegistry::new(),
+            "You are Dive.",
+            "test-small",
+        )
+        .with_context_window(Some(2048));
+
+        let ans = engine
+            .run_turn(
+                tid,
+                whale,
+                "Continue please",
+                &SandboxPolicy::strict(PathBuf::from("/tmp")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ans, "ok");
+
+        let persisted = store.load_events(tid).unwrap();
+        assert!(
+            persisted
+                .iter()
+                .any(|e| matches!(e, ThreadEvent::Compacted { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_replaces_unique_target_and_rejects_ambiguous() {
+        let dir = std::env::temp_dir().join(format!("dive-edit-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("a.rs"), "let x = 1;\nlet y = 1;\n")
+            .await
+            .unwrap();
+
+        let policy = SandboxPolicy::strict(dir.clone());
+        let sandbox = LocalProcessSandbox;
+        let ctx = ToolContext {
+            sandbox: &sandbox,
+            policy: &policy,
+        };
+        let tool = EditFileTool;
+
+        // Ambiguous without replace_all -> error
+        let err = tool
+            .execute(
+                &ctx,
+                serde_json::json!({"path":"a.rs","old_string":"1","new_string":"2"}),
+            )
+            .await;
+        assert!(err.is_err());
+
+        // Unique replacement succeeds
+        tool.execute(
+            &ctx,
+            serde_json::json!({"path":"a.rs","old_string":"let x = 1;","new_string":"let x = 42;"}),
+        )
+        .await
+        .unwrap();
+        let after = tokio::fs::read_to_string(dir.join("a.rs")).await.unwrap();
+        assert_eq!(after, "let x = 42;\nlet y = 1;\n");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn executes_mixed_read_write_batches_in_parallel_with_dedup_auth_and_panic_safety() {
+        use std::sync::Mutex;
+
+        struct SlowReadTool {
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+            exec_count: Arc<AtomicUsize>,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl Tool for SlowReadTool {
+            fn is_read_only(&self) -> bool {
+                true
+            }
+            fn schema(&self) -> ToolSchema {
+                ToolSchema {
+                    name: "slow_read".into(),
+                    description: "Slow read-only test tool".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+            async fn execute(&self, _ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+                let key = args["key"].as_str().unwrap_or_default().to_string();
+                if key == "panic_now" {
+                    panic!("simulated tool panic");
+                }
+                self.exec_count.fetch_add(1, Ordering::SeqCst);
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                self.log.lock().unwrap().push(format!("read:{key}"));
+                Ok(format!("val:{key}"))
+            }
+        }
+
+        struct MutateTool {
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl Tool for MutateTool {
+            fn schema(&self) -> ToolSchema {
+                ToolSchema {
+                    name: "mutate".into(),
+                    description: "Mutating barrier tool".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+            async fn execute(&self, _ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+                let key = args["key"].as_str().unwrap_or_default().to_string();
+                self.log.lock().unwrap().push(format!("mutate:{key}"));
+                Ok(format!("mutated:{key}"))
+            }
+        }
+
+        struct AllowAllAuth(AtomicUsize);
+
+        #[async_trait]
+        impl ToolAuthorizer for AllowAllAuth {
+            async fn authorize(&self, _tool_name: &str, _args: &Value) -> Result<(), String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(Mutex::new(Vec::new()));
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(SlowReadTool {
+            in_flight,
+            max_in_flight: max_in_flight.clone(),
+            exec_count: exec_count.clone(),
+            log: log.clone(),
+        }));
+        registry.register(Arc::new(MutateTool { log: log.clone() }));
+
+        let engine = HarnessEngine::new(
+            Arc::new(MockDeepSeek {
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(LocalProcessSandbox),
+            Arc::new(SqliteStore::open_in_memory().unwrap()),
+            registry,
+            "You are Dive.",
+            "deepseek-reasoner",
+        );
+
+        let calls = vec![
+            ToolCall {
+                id: "1".into(),
+                name: "slow_read".into(),
+                arguments_json: r#"{"key":"a"}"#.into(),
+            },
+            // Duplicate of call 1 in the same parallel run -> should execute only once!
+            ToolCall {
+                id: "2".into(),
+                name: "slow_read".into(),
+                arguments_json: r#"{"key":"a"}"#.into(),
+            },
+            ToolCall {
+                id: "3".into(),
+                name: "slow_read".into(),
+                arguments_json: r#"{"key":"b"}"#.into(),
+            },
+            // Mutating barrier MUST wait for 1..3 and run before 5..7.
+            ToolCall {
+                id: "4".into(),
+                name: "mutate".into(),
+                arguments_json: r#"{"key":"m1"}"#.into(),
+            },
+            ToolCall {
+                id: "5".into(),
+                name: "slow_read".into(),
+                arguments_json: r#"{"key":"c"}"#.into(),
+            },
+            ToolCall {
+                id: "6".into(),
+                name: "slow_read".into(),
+                arguments_json: r#"{"key":"panic_now"}"#.into(),
+            },
+        ];
+
+        let auth = AllowAllAuth(AtomicUsize::new(0));
+        let streamed_done = Arc::new(AtomicUsize::new(0));
+        let streamed_done_cb = streamed_done.clone();
+        let policy = SandboxPolicy::strict(PathBuf::from("/tmp"));
+
+        let (results, cancelled) = engine
+            .execute_tool_batch(&calls, &policy, Some(&auth), None, &move |chunk| {
+                if matches!(chunk, TurnStreamChunk::ToolCompleted(_)) {
+                    streamed_done_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+
+        assert!(!cancelled);
+        assert_eq!(auth.0.load(Ordering::SeqCst), 6);
+        assert_eq!(streamed_done.load(Ordering::SeqCst), 6);
+        // Must have observed genuine concurrency even with ToolAuthorizer present!
+        assert!(max_in_flight.load(Ordering::SeqCst) >= 2);
+        // Deduplicated `a` ran once + `b` + `c` = 3 non-panicking executions (not 4).
+        assert_eq!(exec_count.load(Ordering::SeqCst), 3);
+
+        // Results preserved in exact original call order, and panicking task turned into is_error.
+        let ids: Vec<&str> = results.iter().map(|r| r.tool_call_id.as_str()).collect();
+        assert_eq!(ids, vec!["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(results[0].output, "val:a");
+        assert_eq!(results[1].output, "val:a");
+        assert_eq!(results[3].output, "mutated:m1");
+        assert!(results[5].is_error);
+        assert!(results[5].output.contains("panicked"));
+
+        // Ordering invariant: `mutate:m1` happened strictly after `a`/`b` and before `c`.
+        let trace = log.lock().unwrap();
+        let m_pos = trace.iter().position(|s| s == "mutate:m1").unwrap();
+        let c_pos = trace.iter().position(|s| s == "read:c").unwrap();
+        assert_eq!(m_pos, 2);
+        assert!(c_pos > m_pos);
+    }
+
+    #[tokio::test]
+    async fn resolves_at_session_references_into_llm_context() {
+        struct RefCaptureProvider {
+            saw_ref: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl ModelProvider for RefCaptureProvider {
+            async fn complete(
+                &self,
+                req: &CompletionRequest,
+            ) -> Result<InferenceResponse, LlmError> {
+                let found = req.messages.iter().any(|m| {
+                    m.role == ModelRole::System
+                        && m.content.contains("<referenced_session")
+                        && m.content.contains("Secret root cause: mutex deadlock")
+                });
+                if found {
+                    self.saw_ref.store(true, Ordering::SeqCst);
+                }
+                Ok(InferenceResponse {
+                    model: "test-model".into(),
+                    content: "Reviewed referenced session.".into(),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    prompt_cache_hit_tokens: None,
+                    usage: None,
+                })
+            }
+        }
+
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let ref_tid = ThreadId::new();
+        let now = Utc::now();
+        store
+            .upsert_thread(&dive_proto::ThreadSummary {
+                id: ref_tid,
+                title: "Deadlock Investigation".into(),
+                worktree: None,
+                shared_in_ocean: false,
+                pinned: false,
+                archived: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        store
+            .append_event(
+                ref_tid,
+                &ThreadEvent::AssistantMessage {
+                    thread_id: ref_tid,
+                    turn_id: TurnId::new(),
+                    content: "Secret root cause: mutex deadlock in pool.rs".into(),
+                    reasoning_summary: None,
+                    usage: None,
+                    timestamp: now,
+                },
+            )
+            .unwrap();
+
+        let provider = Arc::new(RefCaptureProvider {
+            saw_ref: std::sync::atomic::AtomicBool::new(false),
+        });
+        let engine = HarnessEngine::new(
+            provider.clone(),
+            Arc::new(LocalProcessSandbox),
+            store.clone(),
+            ToolRegistry::new(),
+            "You are Dive.",
+            "test-model",
+        );
+
+        let short_id = &ref_tid.0.to_string()[..8];
+        let cur_tid = ThreadId::new();
+        let ans = engine
+            .run_turn(
+                cur_tid,
+                WhaleId("66".repeat(32)),
+                format!("请帮我复核一下 @session:{short_id} 的结论"),
+                &SandboxPolicy::strict(PathBuf::from("/tmp")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ans, "Reviewed referenced session.");
+        assert!(provider.saw_ref.load(Ordering::SeqCst));
     }
 }

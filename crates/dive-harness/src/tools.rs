@@ -1,6 +1,6 @@
 use crate::{Tool, ToolContext, ToolRegistry};
 use async_trait::async_trait;
-use dive_llm::ToolSchema;
+use dive_llm::{ModelProvider, ToolSchema};
 use dive_sandbox::CommandSpec;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -8,17 +8,25 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 24_000;
-const DEFAULT_READ_LINE_WINDOW: usize = 400;
+const DEFAULT_READ_LINE_WINDOW: usize = 1000;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".dive", "dist", "build"];
 
 /// Register Dive's default built-in coding tools, all strictly confined to `SandboxPolicy`.
 pub fn register_default_tools(registry: &mut ToolRegistry) {
     registry.register(Arc::new(ReadFileTool));
+    registry.register(Arc::new(EditFileTool));
     registry.register(Arc::new(WriteFileTool));
     registry.register(Arc::new(ListDirTool));
     registry.register(Arc::new(FindFilesTool));
     registry.register(Arc::new(SearchTextTool));
     registry.register(Arc::new(RunCommandTool));
+}
+
+/// Register provider-backed web search and URL fetch tools (`web_search`, `web_fetch`).
+/// Safe to register in both Project mode and No Project mode.
+pub fn register_web_tools(registry: &mut ToolRegistry, provider: Arc<dyn ModelProvider>) {
+    registry.register(Arc::new(WebSearchTool::new(provider.clone())));
+    registry.register(Arc::new(WebFetchTool::new(provider)));
 }
 
 fn truncate_output(s: &str, max_bytes: usize) -> String {
@@ -62,7 +70,7 @@ fn shell_command_spec(cmd: String, cwd: std::path::PathBuf) -> CommandSpec {
     }
 }
 
-fn walk_workspace_files(root: &Path, base: &Path, out: &mut Vec<std::path::PathBuf>, limit: usize) {
+fn walk_workspace_files(root: &Path, out: &mut Vec<std::path::PathBuf>, limit: usize) {
     if out.len() >= limit {
         return;
     }
@@ -82,7 +90,7 @@ fn walk_workspace_files(root: &Path, base: &Path, out: &mut Vec<std::path::PathB
             if SKIP_DIRS.iter().any(|d| *d == name_str) {
                 continue;
             }
-            walk_workspace_files(&entry.path(), base, out, limit);
+            walk_workspace_files(&entry.path(), out, limit);
         } else if ft.is_file() {
             out.push(entry.path());
         }
@@ -93,6 +101,10 @@ pub struct ReadFileTool;
 
 #[async_trait]
 impl Tool for ReadFileTool {
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "read_file".into(),
@@ -110,6 +122,8 @@ impl Tool for ReadFileTool {
     }
 
     async fn execute(&self, ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+        use tokio::io::AsyncBufReadExt;
+
         let rel = args["path"]
             .as_str()
             .ok_or_else(|| "missing string argument `path`".to_string())?;
@@ -117,32 +131,121 @@ impl Tool for ReadFileTool {
             .policy
             .resolve_contained_path(Path::new(rel))
             .map_err(|e| e.to_string())?;
-        let text = tokio::fs::read_to_string(&resolved)
+        let file = tokio::fs::File::open(&resolved)
             .await
             .map_err(|e| format!("failed to read {rel}: {e}"))?;
 
         let start = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
         let explicit_end = args["end_line"].as_u64().map(|n| n as usize);
-        let all_lines: Vec<&str> = text.lines().collect();
-        let total_lines = all_lines.len();
-        let end = explicit_end.unwrap_or_else(|| (start + DEFAULT_READ_LINE_WINDOW - 1).min(total_lines));
-        let mut lines: Vec<String> = all_lines
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, line)| {
-                let ln = idx + 1;
-                if ln < start || ln > end {
-                    return None;
+        let window_end = explicit_end.unwrap_or(start + DEFAULT_READ_LINE_WINDOW - 1);
+
+        let mut reader = tokio::io::BufReader::new(file);
+        let mut buf = Vec::new();
+        let mut lines = Vec::new();
+        let mut ln = 0usize;
+        let mut collected_bytes = 0usize;
+        let mut last_shown_ln = 0usize;
+        let mut hit_byte_cap = false;
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .await
+                .map_err(|e| format!("failed to read {rel}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            ln += 1;
+            if ln >= start && ln <= window_end && !hit_byte_cap {
+                let raw = String::from_utf8_lossy(&buf);
+                let trimmed = raw.trim_end_matches(['\r', '\n']);
+                let formatted = format!("{ln}: {trimmed}");
+                if !lines.is_empty()
+                    && collected_bytes + formatted.len() + 1 > MAX_TOOL_OUTPUT_BYTES
+                {
+                    hit_byte_cap = true;
+                } else {
+                    collected_bytes += formatted.len() + 1;
+                    last_shown_ln = ln;
+                    lines.push(formatted);
                 }
-                Some(format!("{ln}: {line}"))
-            })
-            .collect();
-        if explicit_end.is_none() && end < total_lines {
+            }
+        }
+        let has_more = last_shown_ln < ln;
+        if has_more && (explicit_end.is_none() || hit_byte_cap) {
+            let shown_end = last_shown_ln.max(start);
             lines.push(format!(
-                "... [showing lines {start}-{end} of {total_lines}; pass start_line/end_line to read more]"
+                "... [showing lines {start}-{shown_end} of {ln} total; pass start_line/end_line to read more]"
             ));
         }
         Ok(truncate_output(&lines.join("\n"), MAX_TOOL_OUTPUT_BYTES))
+    }
+}
+
+pub struct EditFileTool;
+
+#[async_trait]
+impl Tool for EditFileTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "edit_file".into(),
+            description: "Make a targeted string replacement in an existing UTF-8 file strictly inside the active worktree. Fails if `old_string` is not found or matches multiple locations unless `replace_all` is true.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative path inside worktree" },
+                    "old_string": { "type": "string", "description": "Exact existing text to replace" },
+                    "new_string": { "type": "string", "description": "Replacement text" },
+                    "replace_all": { "type": "boolean", "description": "Replace every occurrence (default false)" }
+                },
+                "required": ["path", "old_string", "new_string"]
+            }),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+        if ctx.policy.read_only {
+            return Err("sandbox is in read-only mode; edit_file is blocked".to_string());
+        }
+        let rel = args["path"]
+            .as_str()
+            .ok_or_else(|| "missing string argument `path`".to_string())?;
+        let old_str = args["old_string"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing non-empty string argument `old_string`".to_string())?;
+        let new_str = args["new_string"]
+            .as_str()
+            .ok_or_else(|| "missing string argument `new_string`".to_string())?;
+        let replace_all = args["replace_all"].as_bool().unwrap_or(false);
+
+        let resolved = ctx
+            .policy
+            .resolve_contained_path(Path::new(rel))
+            .map_err(|e| e.to_string())?;
+        let content = tokio::fs::read_to_string(&resolved)
+            .await
+            .map_err(|e| format!("failed to read {rel}: {e}"))?;
+
+        let count = content.matches(old_str).count();
+        if count == 0 {
+            return Err(format!("`old_string` not found in {rel}"));
+        }
+        if count > 1 && !replace_all {
+            return Err(format!(
+                "`old_string` matched {count} locations in {rel}; include more surrounding context or pass `replace_all: true`"
+            ));
+        }
+        let updated = if replace_all {
+            content.replace(old_str, new_str)
+        } else {
+            content.replacen(old_str, new_str, 1)
+        };
+        tokio::fs::write(&resolved, &updated)
+            .await
+            .map_err(|e| format!("failed to write {rel}: {e}"))?;
+        let replaced = if replace_all { count } else { 1 };
+        Ok(format!("edited {rel} ({replaced} replacement(s))"))
     }
 }
 
@@ -197,6 +300,10 @@ pub struct ListDirTool;
 
 #[async_trait]
 impl Tool for ListDirTool {
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "list_dir".into(),
@@ -235,6 +342,10 @@ pub struct FindFilesTool;
 
 #[async_trait]
 impl Tool for FindFilesTool {
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "find_files".into(),
@@ -264,7 +375,7 @@ impl Tool for FindFilesTool {
         let root = ctx.policy.worktree_root.clone();
         let out = tokio::task::spawn_blocking(move || {
             let mut files = Vec::new();
-            walk_workspace_files(&resolved, &root, &mut files, 1500);
+            walk_workspace_files(&resolved, &mut files, 1500);
             let mut lines = Vec::new();
             let mut total_matched = 0usize;
             for f in files {
@@ -273,10 +384,10 @@ impl Tool for FindFilesTool {
                     .unwrap_or(&f)
                     .to_string_lossy()
                     .into_owned();
-                if let Some(ref q) = query {
-                    if !display.to_ascii_lowercase().contains(q) {
-                        continue;
-                    }
+                if let Some(ref q) = query
+                    && !display.to_ascii_lowercase().contains(q)
+                {
+                    continue;
                 }
                 if let Some(ref e) = ext {
                     let fext = f
@@ -290,13 +401,8 @@ impl Tool for FindFilesTool {
                 }
                 total_matched += 1;
                 if lines.len() < 200 {
-                    let meta_str = match std::fs::read(&f) {
-                        Ok(bytes) if bytes.len() <= 512_000 && !bytes.contains(&0) => {
-                            let lc = bytes.iter().filter(|&&b| b == b'\n').count()
-                                + usize::from(!bytes.is_empty() && *bytes.last().unwrap() != b'\n');
-                            format!("{display} ({lc} lines)")
-                        }
-                        Ok(bytes) => format!("{display} ({} bytes)", bytes.len()),
+                    let meta_str = match std::fs::metadata(&f) {
+                        Ok(m) => format!("{display} ({} bytes)", m.len()),
                         Err(_) => display,
                     };
                     lines.push(meta_str);
@@ -306,7 +412,11 @@ impl Tool for FindFilesTool {
                 return "No files matched.".to_string();
             }
             if total_matched > lines.len() {
-                lines.push(format!("... [showing {} of {} matched files]", lines.len(), total_matched));
+                lines.push(format!(
+                    "... [showing {} of {} matched files]",
+                    lines.len(),
+                    total_matched
+                ));
             }
             lines.join("\n")
         })
@@ -320,6 +430,10 @@ pub struct SearchTextTool;
 
 #[async_trait]
 impl Tool for SearchTextTool {
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "search_text".into(),
@@ -359,9 +473,15 @@ impl Tool for SearchTextTool {
             if resolved.is_file() {
                 files.push(resolved);
             } else {
-                walk_workspace_files(&resolved, &root, &mut files, 1500);
+                walk_workspace_files(&resolved, &mut files, 1500);
             }
-            let needle_lower = query.to_ascii_lowercase();
+            let needle_is_ascii = query.is_ascii();
+            let needle_lower = if needle_is_ascii {
+                query.to_ascii_lowercase()
+            } else {
+                query.to_lowercase()
+            };
+            let needle_lower_bytes = needle_lower.as_bytes();
             let mut hits = Vec::new();
             let mut total_hits = 0usize;
             for f in files {
@@ -375,11 +495,15 @@ impl Tool for SearchTextTool {
                         continue;
                     }
                 }
-                let Ok(bytes) = std::fs::read(&f) else { continue };
+                let Ok(bytes) = std::fs::read(&f) else {
+                    continue;
+                };
                 if bytes.len() > 1_000_000 || bytes.contains(&0) {
                     continue;
                 }
-                let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
                 let display = f
                     .strip_prefix(&root)
                     .unwrap_or(&f)
@@ -388,8 +512,10 @@ impl Tool for SearchTextTool {
                 for (idx, line) in text.lines().enumerate() {
                     let matched = if case_sensitive {
                         line.contains(&query)
+                    } else if needle_is_ascii {
+                        contains_ascii_case_insensitive(line.as_bytes(), needle_lower_bytes)
                     } else {
-                        line.to_ascii_lowercase().contains(&needle_lower)
+                        line.to_lowercase().contains(&needle_lower)
                     };
                     if matched {
                         total_hits += 1;
@@ -404,7 +530,11 @@ impl Tool for SearchTextTool {
                 return "No matches found.".to_string();
             }
             if total_hits > hits.len() {
-                hits.push(format!("... [showing {} of {} matches]", hits.len(), total_hits));
+                hits.push(format!(
+                    "... [showing {} of {} matches]",
+                    hits.len(),
+                    total_hits
+                ));
             }
             truncate_output(&hits.join("\n"), MAX_TOOL_OUTPUT_BYTES)
         })
@@ -418,6 +548,23 @@ pub struct RunCommandTool;
 
 #[async_trait]
 impl Tool for RunCommandTool {
+    fn is_read_only_call(&self, args: &Value) -> bool {
+        if let Some(cmd) = args["command"].as_str() {
+            return is_read_only_shell_command(cmd);
+        }
+        if let Some(prog) = args["program"].as_str() {
+            let mut full = prog.to_string();
+            if let Some(arr) = args["args"].as_array() {
+                for a in arr.iter().filter_map(Value::as_str) {
+                    full.push(' ');
+                    full.push_str(a);
+                }
+            }
+            return is_read_only_shell_command(&full);
+        }
+        false
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "run_command".into(),
@@ -430,7 +577,8 @@ impl Tool for RunCommandTool {
                     "command": { "type": "string", "description": "Shell command line to run (e.g. 'git status --short' or 'cargo test --workspace')" },
                     "program": { "type": "string", "description": "Optional direct executable name (legacy alternative to `command`)" },
                     "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments when using `program`" },
-                    "cwd": { "type": "string", "description": "Relative cwd inside worktree (default '.')" }
+                    "cwd": { "type": "string", "description": "Relative cwd inside worktree (default '.')" },
+                    "timeout_secs": { "type": "integer", "description": "Optional per-command timeout in seconds (5..=600)" }
                 }
             }),
         }
@@ -443,9 +591,17 @@ impl Tool for RunCommandTool {
             .resolve_contained_path(Path::new(cwd_rel))
             .map_err(|e| e.to_string())?;
 
-        let spec = if let Some(cmd) = args["command"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let spec = if let Some(cmd) = args["command"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             shell_command_spec(cmd.to_string(), cwd)
-        } else if let Some(program) = args["program"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        } else if let Some(program) = args["program"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let cmd_args: Vec<String> = args["args"]
                 .as_array()
                 .map(|arr| {
@@ -468,9 +624,16 @@ impl Tool for RunCommandTool {
             return Err("missing string argument `command` (or `program`)".to_string());
         };
 
+        let custom_policy = args["timeout_secs"].as_u64().map(|secs| {
+            let mut p = ctx.policy.clone();
+            p.timeout = std::time::Duration::from_secs(secs.clamp(5, 600));
+            p
+        });
+        let effective_policy = custom_policy.as_ref().unwrap_or(ctx.policy);
+
         let out = ctx
             .sandbox
-            .run(ctx.policy, &spec)
+            .run(effective_policy, &spec)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -479,7 +642,10 @@ impl Tool for RunCommandTool {
         let combined = if stderr.trim().is_empty() {
             format!("exit_code: {}\nstdout:\n{}", out.exit_code, stdout)
         } else {
-            format!("exit_code: {}\nstdout:\n{}\nstderr:\n{}", out.exit_code, stdout, stderr)
+            format!(
+                "exit_code: {}\nstdout:\n{}\nstderr:\n{}",
+                out.exit_code, stdout, stderr
+            )
         };
         // Exit code 1 with empty stderr is the normal "no match" status for grep/rg/diff/test.
         if out.exit_code == 0 || (out.exit_code == 1 && out.stderr.trim().is_empty()) {
@@ -490,17 +656,219 @@ impl Tool for RunCommandTool {
     }
 }
 
+pub struct WebSearchTool {
+    provider: Arc<dyn ModelProvider>,
+}
+
+impl WebSearchTool {
+    pub fn new(provider: Arc<dyn ModelProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+#[async_trait]
+impl Tool for WebSearchTool {
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "web_search".into(),
+            description: "Search the public web for external projects, documentation, APIs, or current facts not available in the local workspace.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query (supports site:, quoted phrases, etc.)" },
+                    "count": { "type": "integer", "description": "Number of results to return (default 8, max 20)" }
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+
+    async fn execute(&self, _ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+        let query = args["query"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing non-empty string argument `query`".to_string())?;
+        let count = args["count"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
+        let out = self
+            .provider
+            .web_search(query, count)
+            .await
+            .map_err(|e| format!("web_search failed: {e}"))?;
+        Ok(truncate_output(&out, MAX_TOOL_OUTPUT_BYTES))
+    }
+}
+
+pub struct WebFetchTool {
+    provider: Arc<dyn ModelProvider>,
+}
+
+impl WebFetchTool {
+    pub fn new(provider: Arc<dyn ModelProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+#[async_trait]
+impl Tool for WebFetchTool {
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "web_fetch".into(),
+            description: "Fetch a public HTTP/HTTPS web page or documentation URL and return its readable text/Markdown content.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "HTTP or HTTPS URL to fetch" }
+                },
+                "required": ["url"]
+            }),
+        }
+    }
+
+    async fn execute(&self, _ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+        let url = args["url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing non-empty string argument `url`".to_string())?;
+        let out = self
+            .provider
+            .web_fetch(url)
+            .await
+            .map_err(|e| format!("web_fetch failed: {e}"))?;
+        Ok(truncate_output(&out, MAX_TOOL_OUTPUT_BYTES))
+    }
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    haystack.windows(n).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
+/// Conservative classifier for shell commands that are strictly read-only and safe to execute
+/// concurrently with other read-only tools. Rejects redirection, chaining, subshells, and mutators.
+pub(crate) fn is_read_only_shell_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains(';')
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains('&')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+        || trimmed.contains('\n')
+    {
+        return false;
+    }
+    // Single pipes (`|`) are safe only if EVERY segment is strictly read-only.
+    trimmed.split('|').all(is_read_only_shell_segment)
+}
+
+fn is_read_only_shell_segment(seg: &str) -> bool {
+    let mut parts = seg.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+    match bin {
+        "rg" | "grep" | "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "which" | "uname"
+        | "stat" | "file" | "tree" | "du" | "df" | "realpath" | "dirname" | "basename" | "env"
+        | "printenv" | "echo" | "sort" | "uniq" | "cut" => true,
+        "find" => !parts.any(|a| {
+            matches!(
+                a,
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf"
+            )
+        }),
+        "git" => {
+            // Skip common global git flags like `-C <dir>` or `--no-pager`.
+            let mut sub: Option<&str> = None;
+            let mut rest: Vec<&str> = Vec::new();
+            let mut skip_next = false;
+            for tok in parts {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if sub.is_none() {
+                    if matches!(tok, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                        skip_next = true;
+                        continue;
+                    }
+                    if tok.starts_with('-') {
+                        continue;
+                    }
+                    sub = Some(tok);
+                } else {
+                    rest.push(tok);
+                }
+            }
+            match sub {
+                Some(
+                    "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "blame"
+                    | "describe" | "grep" | "shortlog",
+                ) => true,
+                Some("branch") => !rest.iter().any(|a| {
+                    matches!(
+                        *a,
+                        "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move"
+                    )
+                }),
+                _ => false,
+            }
+        }
+        "cargo" => matches!(parts.next(), Some("metadata" | "tree" | "pkgid")),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dive_sandbox::{LocalProcessSandbox, SandboxPolicy};
 
+    #[test]
+    fn classifies_read_only_shell_commands_conservatively() {
+        assert!(is_read_only_shell_command("git status --short"));
+        assert!(is_read_only_shell_command("git -C sub diff HEAD~1"));
+        assert!(is_read_only_shell_command("rg foo crates | wc -l"));
+        assert!(is_read_only_shell_command("find src -name '*.rs'"));
+        assert!(!is_read_only_shell_command("git status > out.txt"));
+        assert!(!is_read_only_shell_command("git status && rm -rf tmp"));
+        assert!(!is_read_only_shell_command("git checkout main"));
+        assert!(!is_read_only_shell_command("git branch -D feat"));
+        assert!(!is_read_only_shell_command("find . -delete"));
+        assert!(!is_read_only_shell_command("cargo test --workspace"));
+        assert!(contains_ascii_case_insensitive(b"Hello World", b"world"));
+        assert!(!contains_ascii_case_insensitive(b"Hello World", b"rust"));
+    }
+
     #[tokio::test]
     async fn read_only_allows_read_and_list_but_blocks_write_and_exec() {
-        let dir = std::env::temp_dir().join(format!(
-            "dive-tools-ro-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("dive-tools-ro-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("hello.txt"), "line1\nline2\n").unwrap();
 

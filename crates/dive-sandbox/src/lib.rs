@@ -4,7 +4,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+const MAX_CAPTURED_PIPE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Error)]
 pub enum SandboxError {
@@ -12,10 +15,27 @@ pub enum SandboxError {
     PathEscape { requested: String, root: String },
     #[error("sandbox is in read-only mode; command execution is blocked")]
     ReadOnlyBlocked,
-    #[error("command execution timed out after {0:?}")]
-    Timeout(Duration),
+    #[error("{}", format_timeout_error(*.duration, stdout, stderr))]
+    Timeout {
+        duration: Duration,
+        stdout: String,
+        stderr: String,
+    },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+fn format_timeout_error(duration: Duration, stdout: &str, stderr: &str) -> String {
+    let mut msg = format!("command execution timed out after {duration:?}");
+    if !stdout.trim().is_empty() {
+        msg.push_str("\npartial stdout:\n");
+        msg.push_str(stdout);
+    }
+    if !stderr.trim().is_empty() {
+        msg.push_str("\npartial stderr:\n");
+        msg.push_str(stderr);
+    }
+    msg
 }
 
 /// Declarative isolation policy enforced by every SandboxRunner backend.
@@ -24,7 +44,6 @@ pub struct SandboxPolicy {
     pub worktree_root: PathBuf,
     pub read_only: bool,
     pub full_access: bool,
-    pub allow_network: bool,
     pub timeout: Duration,
     /// Environment variable prefixes/names that are stripped before child launch.
     pub scrub_env_prefixes: Vec<String>,
@@ -42,8 +61,7 @@ impl SandboxPolicy {
             worktree_root,
             read_only: false,
             full_access: false,
-            allow_network: false,
-            timeout: Duration::from_secs(60),
+            timeout: Duration::from_secs(120),
             scrub_env_prefixes: vec![
                 "DEEPSEEK_API_KEY".into(),
                 "OPENAI_API_KEY".into(),
@@ -63,28 +81,34 @@ impl SandboxPolicy {
             worktree_root,
             read_only: false,
             full_access: true,
-            allow_network: true,
-            timeout: Duration::from_secs(120),
+            timeout: Duration::from_secs(300),
             scrub_env_prefixes: vec![],
         }
     }
 
     /// Resolve `candidate` and enforce worktree containment unless `full_access` is enabled.
+    /// Resolves symlinks along existing ancestors so symlinks inside the worktree cannot escape.
     pub fn resolve_contained_path(&self, candidate: &Path) -> Result<PathBuf, SandboxError> {
-        let root = normalize_lexical(&self.worktree_root);
-        let joined = if candidate.is_absolute() {
-            normalize_lexical(candidate)
+        let root_lex = normalize_lexical(&self.worktree_root);
+        let raw = if candidate.is_absolute() {
+            candidate.to_path_buf()
         } else {
-            normalize_lexical(&root.join(candidate))
+            root_lex.join(candidate)
         };
+        if self.full_access {
+            return Ok(normalize_lexical(&raw));
+        }
 
-        if !self.full_access && !joined.starts_with(&root) {
+        let canonical_root = resolve_real_path(&root_lex);
+        let resolved = resolve_real_path(&raw);
+
+        if !resolved.starts_with(&canonical_root) {
             return Err(SandboxError::PathEscape {
                 requested: candidate.display().to_string(),
-                root: root.display().to_string(),
+                root: canonical_root.display().to_string(),
             });
         }
-        Ok(joined)
+        Ok(resolved)
     }
 
     /// Filter an environment map by stripping sensitive host secrets (no-op in `full_access`).
@@ -105,6 +129,52 @@ impl SandboxPolicy {
             })
             .collect()
     }
+}
+
+fn resolve_real_path(path: &Path) -> PathBuf {
+    resolve_real_path_depth(path, 0)
+}
+
+fn resolve_real_path_depth(path: &Path, depth: usize) -> PathBuf {
+    if depth > 16 {
+        return normalize_lexical(path);
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = normalize_lexical(path);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.as_os_str().is_empty() {
+        if let Ok(canon) = std::fs::canonicalize(&cur) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return normalize_lexical(&out);
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+            && let Ok(target) = std::fs::read_link(&cur)
+        {
+            let mut expanded = if target.is_absolute() {
+                target
+            } else {
+                cur.parent().unwrap_or_else(|| Path::new("")).join(target)
+            };
+            for seg in tail.into_iter().rev() {
+                expanded.push(seg);
+            }
+            return resolve_real_path_depth(&expanded, depth + 1);
+        }
+        match cur.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                cur.pop();
+            }
+            None => break,
+        }
+    }
+    normalize_lexical(path)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -174,18 +244,126 @@ impl SandboxRunner for LocalProcessSandbox {
             .envs(&clean_env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
-        let child = cmd.spawn()?;
-        let output = tokio::time::timeout(policy.timeout, child.wait_with_output())
+        let mut child = cmd.spawn()?;
+        let mut pg_guard = ProcessGroupGuard(child.id());
+
+        let stdout_task = child.stdout.take().map(spawn_bounded_reader);
+        let stderr_task = child.stderr.take().map(spawn_bounded_reader);
+
+        let wait_res = tokio::time::timeout(policy.timeout, child.wait()).await;
+        match wait_res {
+            Ok(Ok(status)) => {
+                pg_guard.disarm();
+                let stdout = collect_reader(stdout_task).await;
+                let stderr = collect_reader(stderr_task).await;
+                Ok(CommandOutput {
+                    exit_code: status.code().unwrap_or(-1),
+                    stdout,
+                    stderr,
+                })
+            }
+            Ok(Err(io_err)) => {
+                drop(pg_guard);
+                Err(SandboxError::Io(io_err))
+            }
+            Err(_) => {
+                // Terminate process group first so pipe writers close, then harvest partial output.
+                drop(pg_guard);
+                let _ = child.kill().await;
+                let stdout = collect_reader_bounded(stdout_task, Duration::from_millis(400)).await;
+                let stderr = collect_reader_bounded(stderr_task, Duration::from_millis(400)).await;
+                Err(SandboxError::Timeout {
+                    duration: policy.timeout,
+                    stdout,
+                    stderr,
+                })
+            }
+        }
+    }
+}
+
+fn spawn_bounded_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_CAPTURED_PIPE_BYTES {
+                        let take = n.min(MAX_CAPTURED_PIPE_BYTES - buf.len());
+                        buf.extend_from_slice(&chunk[..take]);
+                    } else if buf.len() >= MAX_CAPTURED_PIPE_BYTES {
+                        // Keep draining pipe so child never blocks on a full OS pipe buffer,
+                        // retaining the most recent tail if output exceeds cap.
+                        let keep_tail = MAX_CAPTURED_PIPE_BYTES / 2;
+                        if n >= keep_tail {
+                            buf.clear();
+                            buf.extend_from_slice(&chunk[n - keep_tail..n]);
+                        } else {
+                            let drop_n = (buf.len() + n).saturating_sub(MAX_CAPTURED_PIPE_BYTES);
+                            if drop_n > 0 {
+                                buf.drain(..drop_n);
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
+async fn collect_reader(task: Option<tokio::task::JoinHandle<String>>) -> String {
+    match task {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+async fn collect_reader_bounded(
+    task: Option<tokio::task::JoinHandle<String>>,
+    limit: Duration,
+) -> String {
+    match task {
+        Some(h) => tokio::time::timeout(limit, h)
             .await
-            .map_err(|_| SandboxError::Timeout(policy.timeout))??;
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    }
+}
 
-        Ok(CommandOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+/// Ensures the entire spawned Unix process group is terminated if the command times out
+/// or its future is dropped on turn cancellation (preventing orphan/zombie child processes).
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -196,7 +374,11 @@ mod tests {
     #[test]
     fn blocks_parent_traversal_escape() {
         let policy = SandboxPolicy::strict(PathBuf::from("/tmp/dive-worktrees/wt-1"));
-        assert!(policy.resolve_contained_path(Path::new("src/main.rs")).is_ok());
+        assert!(
+            policy
+                .resolve_contained_path(Path::new("src/main.rs"))
+                .is_ok()
+        );
         assert!(matches!(
             policy.resolve_contained_path(Path::new("../../etc/passwd")),
             Err(SandboxError::PathEscape { .. })
@@ -239,6 +421,36 @@ mod tests {
         assert_eq!(out.stdout.trim(), "hello-whale");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_preserves_partial_stdout_and_kills_process() {
+        let dir = std::env::temp_dir();
+        let mut policy = SandboxPolicy::strict(dir.clone());
+        policy.timeout = Duration::from_millis(250);
+        let runner = LocalProcessSandbox;
+        let err = runner
+            .run(
+                &policy,
+                &CommandSpec {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "echo partial-progress-line; sleep 10".into()],
+                    cwd: dir,
+                    extra_env: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        match err {
+            SandboxError::Timeout { stdout, .. } => {
+                assert!(
+                    stdout.contains("partial-progress-line"),
+                    "stdout={stdout:?}"
+                );
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn read_only_blocks_commands_and_full_access_allows_external_paths() {
         let dir = std::env::temp_dir();
@@ -259,5 +471,46 @@ mod tests {
 
         let full = SandboxPolicy::full_access(PathBuf::from("/tmp/dive-worktrees/wt-1"));
         assert!(full.resolve_contained_path(Path::new("/etc/hosts")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_symlink_escape_outside_worktree() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("dive-sandbox-sym-{}", std::process::id()));
+        let wt = base.join("wt");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+        // Symlink to existing outside file, outside directory, and broken outside target.
+        symlink(outside.join("secret.txt"), wt.join("leak.txt")).unwrap();
+        symlink(&outside, wt.join("escape_dir")).unwrap();
+        symlink(outside.join("not_yet.txt"), wt.join("broken_leak.txt")).unwrap();
+
+        let policy = SandboxPolicy::strict(wt.clone());
+        assert!(matches!(
+            policy.resolve_contained_path(Path::new("leak.txt")),
+            Err(SandboxError::PathEscape { .. })
+        ));
+        assert!(matches!(
+            policy.resolve_contained_path(Path::new("escape_dir/new_file.txt")),
+            Err(SandboxError::PathEscape { .. })
+        ));
+        assert!(matches!(
+            policy.resolve_contained_path(Path::new("broken_leak.txt")),
+            Err(SandboxError::PathEscape { .. })
+        ));
+        // Normal path inside worktree still succeeds.
+        assert!(
+            policy
+                .resolve_contained_path(Path::new("nested/ok.rs"))
+                .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

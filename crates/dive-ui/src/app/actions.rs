@@ -1,7 +1,8 @@
 use super::helpers::*;
 use super::*;
+use crate::appearance::{FontTarget, ThemeMode, ThemePreset, collect_system_fonts};
 use crate::composer_triggers::{
-    SlashCommand, TriggerKind, apply_completion, build_candidates, collect_project_files,
+    SessionCandidateInput, SlashCommand, TriggerKind, build_candidates, collect_project_files,
     discover_skills, expand_skills_in_prompt, parse_active_trigger,
 };
 use crate::ipc_client::StreamCallOutcome;
@@ -14,8 +15,7 @@ use dive_proto::{
     ThreadId, ThreadSummary, TurnId, TurnStreamChunk, WhaleId, find_provider_preset,
 };
 use gpui::{
-    ClipboardItem, Context, Focusable, Image, KeyDownEvent, PathPromptOptions, SharedString,
-    Window,
+    ClipboardItem, Context, Focusable, Image, KeyDownEvent, PathPromptOptions, SharedString, Window,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -57,6 +57,7 @@ impl DiveApp {
     }
 
     pub fn focus_prompt(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.text_selection.clear();
         window.focus(&self.prompt_input.focus_handle(cx), cx);
     }
 
@@ -92,8 +93,14 @@ impl DiveApp {
     pub(super) fn set_settings_open(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
         let was_open = self.settings_open.is_some();
         self.settings_open = tab;
+        if tab == Some(SettingsTab::Appearance) && self.system_fonts.is_empty() {
+            self.system_fonts = collect_system_fonts(cx.text_system().all_font_names());
+        }
         if tab != Some(SettingsTab::Keybindings) {
             self.recording_keybinding = None;
+        }
+        if tab != Some(SettingsTab::Appearance) {
+            self.open_font_picker = None;
         }
         if tab.is_some() && !was_open {
             self.modal_opened_at = Some(Instant::now());
@@ -141,20 +148,24 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn rendered_title(&self, thread_id: ThreadId, fallback: &str) -> (String, bool, bool) {
-        self.title_anims
-            .get(&thread_id)
-            .map_or_else(|| (fallback.to_string(), false, false), TitleRewriteAnim::sample)
+    pub(super) fn rendered_title(
+        &self,
+        thread_id: ThreadId,
+        fallback: &str,
+    ) -> (String, bool, bool) {
+        self.title_anims.get(&thread_id).map_or_else(
+            || (fallback.to_string(), false, false),
+            TitleRewriteAnim::sample,
+        )
     }
 
-    pub(super) fn has_active_animations(&self) -> bool {
-        if self.streaming.is_some()
-            || !self.title_anims.is_empty()
+    fn has_fast_ui_animations(&self) -> bool {
+        if !self.title_anims.is_empty()
             || self.generating_title.is_some()
             || self.sidebar_anim.is_some()
+            || self.sidebar_motion.has_active()
             || self.loading_thread.is_some()
             || self.fetching_provider_models
-            || self.terminal_rx.is_some()
             || self.loading_git_changes
             || self.loading_git_diff
             || self.copied_message.is_some()
@@ -162,12 +173,23 @@ impl DiveApp {
         {
             return true;
         }
-        let recent = |t: Option<Instant>, ms: u64| t.is_some_and(|x| x.elapsed() < Duration::from_millis(ms));
+        let recent = |t: Option<Instant>, ms: u64| {
+            t.is_some_and(|x| x.elapsed() < Duration::from_millis(ms))
+        };
         recent(self.modal_opened_at, 200)
             || recent(self.popover_opened_at, 160)
             || recent(self.project_menu_opened_at, 160)
             || recent(self.menu_opened_at, 160)
             || matches!((&self.toast, self.toast_shown_at), (Some((_, is_err)), Some(t)) if !is_err || t.elapsed() < Duration::from_millis(180))
+    }
+
+    pub(super) fn has_active_animations(&self) -> bool {
+        self.streaming.is_some() || self.has_fast_ui_animations()
+    }
+
+    pub(super) fn is_user_actively_scrolling(&self) -> bool {
+        self.last_user_scroll_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(220))
     }
 
     pub(super) fn ensure_anim_loop(&mut self, cx: &mut Context<Self>) {
@@ -176,15 +198,39 @@ impl DiveApp {
         }
         self.anim_loop_active = true;
         cx.spawn(async move |this, cx| {
+            let mut tick_idx: u64 = 0;
             loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let fast = this
+                    .read_with(cx, |app, _| {
+                        app.has_fast_ui_animations()
+                            || app
+                                .streaming
+                                .as_ref()
+                                .is_some_and(|s| s.content_shown_chars == 0)
+                    })
+                    .unwrap_or(false);
+                let interval_ms = if fast { 16 } else { 33 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval_ms))
+                    .await;
+                tick_idx = tick_idx.wrapping_add(1);
                 let keep = this.update(cx, |app, cx| {
-                    app.tick_animations(cx);
+                    let advanced = app.tick_animations(cx);
                     let active = app.has_active_animations();
                     if !active {
                         app.anim_loop_active = false;
                     }
-                    cx.notify();
+                    // Repaint whenever text/state advanced, a fast UI transition is running,
+                    // or on periodic ticks for subtle sidebar/working spinners.
+                    let needs_repaint = advanced
+                        || !active
+                        || app.has_fast_ui_animations()
+                        || app.streaming.as_ref().is_some_and(|s| {
+                            s.content_shown_chars == 0 || tick_idx.is_multiple_of(3)
+                        });
+                    if needs_repaint {
+                        cx.notify();
+                    }
                     active
                 });
                 if !matches!(keep, Ok(true)) {
@@ -195,7 +241,7 @@ impl DiveApp {
         .detach();
     }
 
-    fn tick_animations(&mut self, cx: &mut Context<Self>) {
+    fn tick_animations(&mut self, cx: &mut Context<Self>) -> bool {
         let (mut title_upd, mut title_gen, mut advanced) = (None, None, false);
         if let Some(stream) = &mut self.streaming {
             let (chg, upd, generating) = stream.drain_and_advance();
@@ -212,11 +258,9 @@ impl DiveApp {
             self.generating_title = None;
             self.replace_thread_summary_animated(updated, cx);
         }
-        if advanced {
-            self.scroll_handle.scroll_to_bottom();
-        }
 
         self.title_anims.retain(|_, a| !a.is_done());
+        self.sidebar_motion.prune(Instant::now());
 
         if let Some((from, to, started)) = self.sidebar_anim {
             let p = ease_out_cubic((started.elapsed().as_secs_f32() * 1000.0) / 160.0);
@@ -239,13 +283,127 @@ impl DiveApp {
         {
             self.copied_message = None;
         }
+        advanced
+    }
 
-        self.drain_terminal_events(cx);
+    pub(super) fn font_input(&self, target: FontTarget) -> &Entity<TextInput> {
+        match target {
+            FontTarget::Ui => &self.ui_font_input,
+            FontTarget::Code => &self.code_font_input,
+            FontTarget::Terminal => &self.terminal_font_input,
+        }
+    }
+
+    pub(super) fn sync_appearance(&mut self, cx: &mut Context<Self>) {
+        let palette = self.theme();
+        for input in [
+            &self.prompt_input,
+            &self.sidebar_search_input,
+            &self.rename_input,
+            &self.peer_input,
+            &self.provider_name_input,
+            &self.api_key_input,
+            &self.base_url_input,
+            &self.model_input,
+            &self.ui_font_input,
+            &self.code_font_input,
+            &self.terminal_font_input,
+            &self.model_search_input,
+        ] {
+            input.update(cx, |i, cx| i.apply_theme(palette, cx));
+        }
+        self.sync_terminals_appearance(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        self.appearance.config.theme = preset;
+        self.appearance.save();
+        self.sync_appearance(cx);
+    }
+
+    pub(super) fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.appearance.config.mode = mode;
+        self.appearance.save();
+        self.sync_appearance(cx);
+    }
+
+    pub(super) fn apply_font_choice(
+        &mut self,
+        target: FontTarget,
+        font: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = font.trim().to_string();
+        self.appearance.set_font(target, trimmed.clone());
+        self.font_input(target)
+            .clone()
+            .update(cx, |i, cx| i.set_text(trimmed, w, cx));
+        self.open_font_picker = None;
+        if target == FontTarget::Terminal {
+            self.sync_terminals_appearance(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn adjust_font_size(
+        &mut self,
+        target: FontTarget,
+        delta: i16,
+        cx: &mut Context<Self>,
+    ) {
+        self.appearance.adjust_font_size(target, delta);
+        if target == FontTarget::Terminal {
+            self.sync_terminals_appearance(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reset_font(
+        &mut self,
+        target: FontTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.appearance.reset_font(target);
+        self.font_input(target)
+            .clone()
+            .update(cx, |i, cx| i.set_text("", w, cx));
+        if self.open_font_picker == Some(target) {
+            self.open_font_picker = None;
+        }
+        if target == FontTarget::Terminal {
+            self.sync_terminals_appearance(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_font_picker_and_revert(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.open_font_picker.take() {
+            let committed = self.appearance.font_value(target).to_string();
+            self.font_input(target)
+                .clone()
+                .update(cx, |i, cx| i.set_text(committed, w, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn reset_typography(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.appearance.reset_typography();
+        self.open_font_picker = None;
+        for target in [FontTarget::Ui, FontTarget::Code, FontTarget::Terminal] {
+            self.font_input(target)
+                .clone()
+                .update(cx, |i, cx| i.set_text("", w, cx));
+        }
+        self.sync_terminals_appearance(cx);
+        cx.notify();
     }
 
     pub(super) fn effective_project_dir(&self) -> Option<PathBuf> {
-        if let Some(tid) = self.active_thread {
-            if let Some(p) = self
+        if let Some(tid) = self.active_thread
+            && let Some(p) = self
                 .threads
                 .iter()
                 .find(|t| t.id == tid)
@@ -254,29 +412,45 @@ impl DiveApp {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
-            {
-                return Some(p);
-            }
+        {
+            return Some(p);
         }
         self.active_project()
             .map(|p| PathBuf::from(&p.path))
             .filter(|p| p.is_dir())
     }
 
-    pub(super) fn copy_message_content(&mut self, idx: usize, content: String, cx: &mut Context<Self>) {
+    pub(super) fn copy_message_content(
+        &mut self,
+        idx: usize,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
         cx.write_to_clipboard(ClipboardItem::new_string(content));
         self.copied_message = Some((idx, Instant::now()));
         self.ensure_anim_loop(cx);
         cx.notify();
     }
 
-    pub(super) fn jump_to_event_index(&mut self, event_idx: usize, turn_idx: usize, cx: &mut Context<Self>) {
+    pub(super) fn jump_to_event_index(
+        &mut self,
+        event_idx: usize,
+        turn_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
         self.last_jumped_turn = Some(turn_idx);
+        self.auto_scroll_pinned = false;
+        self.pending_scroll_to_bottom = false;
         self.scroll_handle.scroll_to_top_of_item(event_idx);
         cx.notify();
     }
 
-    pub(super) fn handle_key_down(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn handle_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(action) = self.recording_keybinding else {
             return;
         };
@@ -312,7 +486,11 @@ impl DiveApp {
         self.keybindings.reset_binding(action);
         self.recording_keybinding = None;
         self.apply_keybindings_live(cx);
-        self.show_toast(format!("Reset \"{}\" to default.", action.label()), false, cx);
+        self.show_toast(
+            format!("Reset \"{}\" to default.", action.label()),
+            false,
+            cx,
+        );
     }
 
     pub(super) fn reset_all_keybindings(&mut self, cx: &mut Context<Self>) {
@@ -322,22 +500,42 @@ impl DiveApp {
         self.show_toast("All shortcuts reset to defaults.", false, cx);
     }
 
-    pub(super) fn on_toggle_settings(&mut self, _: &ToggleSettings, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_toggle_settings(
+        &mut self,
+        _: &ToggleSettings,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let next = self.settings_open.is_none().then_some(SettingsTab::General);
         self.set_settings_open(next, cx);
     }
 
-    pub(super) fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.set_sidebar_open(!self.sidebar_open, cx);
     }
 
-    pub(super) fn on_focus_composer(&mut self, _: &FocusComposer, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_focus_composer(
+        &mut self,
+        _: &FocusComposer,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings_open = None;
         self.focus_prompt(w, cx);
         cx.notify();
     }
 
-    pub(super) fn on_toggle_message_style(&mut self, _: &ToggleMessageStyle, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_toggle_message_style(
+        &mut self,
+        _: &ToggleMessageStyle,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.message_style = match self.message_style {
             MessageStyle::Standard => MessageStyle::Subtle,
             MessageStyle::Subtle => MessageStyle::Standard,
@@ -345,7 +543,30 @@ impl DiveApp {
         cx.notify();
     }
 
+    pub(super) fn on_copy_selection(
+        &mut self,
+        _: &CopySelection,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(selected) = self.text_selection.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+        }
+    }
+
     pub(super) fn on_escape(&mut self, _: &EscapeAction, w: &mut Window, cx: &mut Context<Self>) {
+        if self.active_terminal_is_focused(w, cx) {
+            return;
+        }
+        if self.open_font_picker.is_some() {
+            self.close_font_picker_and_revert(w, cx);
+            return;
+        }
+        if self.text_selection.has_selection() {
+            self.text_selection.clear();
+            cx.notify();
+            return;
+        }
         if self.composer_trigger.is_some() {
             self.composer_trigger = None;
             self.composer_candidates.clear();
@@ -376,7 +597,12 @@ impl DiveApp {
     }
 
     fn cycle_thread(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let visible: Vec<ThreadId> = self.threads.iter().filter(|t| !t.archived).map(|t| t.id).collect();
+        let visible: Vec<ThreadId> = self
+            .threads
+            .iter()
+            .filter(|t| !t.archived)
+            .map(|t| t.id)
+            .collect();
         if visible.is_empty() {
             return;
         }
@@ -388,11 +614,21 @@ impl DiveApp {
         self.select_thread(visible[next], cx);
     }
 
-    pub(super) fn on_prev_thread(&mut self, _: &PrevThread, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_prev_thread(
+        &mut self,
+        _: &PrevThread,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cycle_thread(-1, cx);
     }
 
-    pub(super) fn on_next_thread(&mut self, _: &NextThread, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_next_thread(
+        &mut self,
+        _: &NextThread,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cycle_thread(1, cx);
     }
 
@@ -400,12 +636,15 @@ impl DiveApp {
         if self.settings_open.is_some() {
             let tabs = [
                 SettingsTab::General,
+                SettingsTab::Appearance,
                 SettingsTab::Keybindings,
-                SettingsTab::Models,
-                SettingsTab::Ocean,
+                SettingsTab::Providers,
+                SettingsTab::Execution,
+                SettingsTab::Mesh,
+                SettingsTab::Access,
             ];
-            self.settings_open = Some(tabs[idx.min(3)]);
-            cx.notify();
+            let tab = tabs[idx.min(tabs.len() - 1)];
+            self.set_settings_open(Some(tab), cx);
         } else if let Some(tid) = self
             .threads
             .iter()
@@ -417,32 +656,64 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn on_select_slot_1(&mut self, _: &SelectSlot1, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_select_slot_1(
+        &mut self,
+        _: &SelectSlot1,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_slot(0, cx);
     }
-    pub(super) fn on_select_slot_2(&mut self, _: &SelectSlot2, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_select_slot_2(
+        &mut self,
+        _: &SelectSlot2,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_slot(1, cx);
     }
-    pub(super) fn on_select_slot_3(&mut self, _: &SelectSlot3, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_select_slot_3(
+        &mut self,
+        _: &SelectSlot3,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_slot(2, cx);
     }
-    pub(super) fn on_select_slot_4(&mut self, _: &SelectSlot4, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_select_slot_4(
+        &mut self,
+        _: &SelectSlot4,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_slot(3, cx);
     }
 
-    pub(super) fn on_refresh_daemon(&mut self, _: &RefreshDaemon, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_refresh_daemon(
+        &mut self,
+        _: &RefreshDaemon,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.refresh_from_daemon(cx);
         self.show_toast("Synced with local Whale daemon.", false, cx);
     }
 
-    pub(super) fn on_close_window(&mut self, _: &CloseWindow, w: &mut Window, _: &mut Context<Self>) {
+    pub(super) fn on_close_window(
+        &mut self,
+        _: &CloseWindow,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) {
         w.remove_window();
     }
 
     pub(super) fn start_sync_loop(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(2500)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(2500))
+                    .await;
                 let ok = this.update(cx, |app, cx| {
                     if !app.sending_prompt {
                         app.refresh_from_daemon(cx);
@@ -464,16 +735,34 @@ impl DiveApp {
             let snap = cx
                 .background_executor()
                 .spawn(async move {
-                    let status = ipc.call(&LocalIpcRequest::Status)?;
-                    let threads = ipc.call(&LocalIpcRequest::ListThreads).ok();
-                    let presence = ipc.call(&LocalIpcRequest::ListPresence).ok();
-                    let peers = ipc.call(&LocalIpcRequest::ListPeers).ok();
-                    let approvals = ipc.call(&LocalIpcRequest::ListApprovals).ok();
-                    let runtime_cfg = ipc.call(&LocalIpcRequest::GetRuntimeSettings).ok();
-                    let events = active_tid.and_then(|thread_id| {
-                        ipc.call(&LocalIpcRequest::GetThreadEvents { thread_id }).ok()
-                    });
-                    Ok::<_, String>((status, threads, presence, peers, approvals, runtime_cfg, events))
+                    let mut reqs = vec![
+                        LocalIpcRequest::Status,
+                        LocalIpcRequest::ListThreads,
+                        LocalIpcRequest::ListPresence,
+                        LocalIpcRequest::ListPeers,
+                        LocalIpcRequest::ListApprovals,
+                        LocalIpcRequest::GetRuntimeSettings,
+                    ];
+                    if let Some(thread_id) = active_tid {
+                        reqs.push(LocalIpcRequest::GetThreadEvents { thread_id });
+                    }
+                    let mut resps = ipc.call_batch(&reqs)?.into_iter();
+                    let status = resps.next().ok_or_else(|| "missing status".to_string())?;
+                    let threads = resps.next();
+                    let presence = resps.next();
+                    let peers = resps.next();
+                    let approvals = resps.next();
+                    let runtime_cfg = resps.next();
+                    let events = resps.next();
+                    Ok::<_, String>((
+                        status,
+                        threads,
+                        presence,
+                        peers,
+                        approvals,
+                        runtime_cfg,
+                        events,
+                    ))
                 })
                 .await;
 
@@ -492,19 +781,26 @@ impl DiveApp {
                                 app.refresh_workspace_info(cx);
                             }
                         }
-                        if let LocalIpcResponse::Status { profile, islands, .. } = status {
+                        if let LocalIpcResponse::Status {
+                            profile, islands, ..
+                        } = status
+                        {
                             app.profile = Some(profile);
                             app.islands = islands;
                         }
                         if let Some(LocalIpcResponse::Threads(list)) = threads {
                             app.initial_sync_done = true;
-                            let old: HashMap<ThreadId, String> =
-                                app.threads.iter().map(|t| (t.id, t.title.clone())).collect();
+                            let old: HashMap<ThreadId, String> = app
+                                .threads
+                                .iter()
+                                .map(|t| (t.id, t.title.clone()))
+                                .collect();
                             for item in &list {
-                                if let Some(prev) = old.get(&item.id) {
-                                    if prev != &item.title && !app.title_anims.contains_key(&item.id) {
-                                        app.start_title_animation(item.id, prev, &item.title, cx);
-                                    }
+                                if let Some(prev) = old.get(&item.id)
+                                    && prev != &item.title
+                                    && !app.title_anims.contains_key(&item.id)
+                                {
+                                    app.start_title_animation(item.id, prev, &item.title, cx);
                                 }
                             }
                             app.threads = list;
@@ -524,6 +820,9 @@ impl DiveApp {
                                 app.warm_image_cache_for_events();
                                 if app.loading_thread == active_tid {
                                     app.loading_thread = None;
+                                    if app.auto_scroll_pinned {
+                                        app.pending_scroll_to_bottom = true;
+                                    }
                                 }
                             }
                         } else if active_tid.is_none() {
@@ -548,8 +847,16 @@ impl DiveApp {
         match self.ipc.spawn_local_daemon("mac-whale") {
             Ok(child) => {
                 self.managed_daemon = Some(child);
+                let ipc = self.ipc.clone();
                 cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_millis(650)).await;
+                    for _ in 0..80 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        if ipc.is_socket_ready() {
+                            break;
+                        }
+                    }
                     let _ = this.update(cx, |app, cx| app.refresh_from_daemon(cx));
                 })
                 .detach();
@@ -565,9 +872,14 @@ impl DiveApp {
         self.composer_popover = None;
         self.active_thread = None;
         self.loading_thread = None;
-        self.streaming = None;
+        if !self.sending_prompt {
+            self.streaming = None;
+        }
         self.events.clear();
         self.expanded_items.clear();
+        self.text_selection.clear();
+        self.auto_scroll_pinned = true;
+        self.pending_scroll_to_bottom = true;
         self.toast = None;
         if !self.daemon_online {
             self.start_local_daemon(cx);
@@ -576,8 +888,12 @@ impl DiveApp {
     }
 
     pub(super) fn select_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let was_unread = self.unread_threads.remove(&thread_id);
         if self.active_thread == Some(thread_id) && self.loading_thread.is_none() {
             self.settings_open = None;
+            if was_unread {
+                cx.notify();
+            }
             return;
         }
         self.settings_open = None;
@@ -588,6 +904,9 @@ impl DiveApp {
         self.loading_thread = Some(thread_id);
         self.events.clear();
         self.expanded_items.clear();
+        self.text_selection.clear();
+        self.auto_scroll_pinned = true;
+        self.pending_scroll_to_bottom = true;
         self.ensure_anim_loop(cx);
         cx.notify();
         self.refresh_from_daemon(cx);
@@ -612,10 +931,10 @@ impl DiveApp {
     }
 
     pub(super) fn active_session_project_label(&self) -> Option<String> {
-        if let Some(tid) = self.active_thread {
-            if let Some(t) = self.threads.iter().find(|t| t.id == tid) {
-                return self.project_label_for_worktree(t.worktree.as_deref());
-            }
+        if let Some(tid) = self.active_thread
+            && let Some(t) = self.threads.iter().find(|t| t.id == tid)
+        {
+            return self.project_label_for_worktree(t.worktree.as_deref());
         }
         self.active_project().map(|p| p.name.clone())
     }
@@ -633,7 +952,12 @@ impl DiveApp {
             .filter(|t| !t.archived)
             .filter(|t| match project_path {
                 Some(path) => t.worktree.as_deref() == Some(path),
-                None => t.worktree.as_deref().map(str::trim).unwrap_or("").is_empty(),
+                None => t
+                    .worktree
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty(),
             })
             .count()
     }
@@ -656,7 +980,12 @@ impl DiveApp {
         self.loading_thread = None;
         self.events.clear();
         self.expanded_items.clear();
-        self.spawn_runtime_ipc(LocalIpcRequest::SelectProject { project_id }, None, false, cx);
+        self.spawn_runtime_ipc(
+            LocalIpcRequest::SelectProject { project_id },
+            None,
+            false,
+            cx,
+        );
     }
 
     pub(super) fn open_add_project_picker(&mut self, cx: &mut Context<Self>) {
@@ -672,8 +1001,12 @@ impl DiveApp {
         });
         let ipc = self.ipc.clone();
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else { return };
-            let Some(chosen) = paths.into_iter().next() else { return };
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
             let path = chosen.to_string_lossy().into_owned();
             let res = cx
                 .background_executor()
@@ -715,10 +1048,10 @@ impl DiveApp {
             if let ThreadEvent::UserMessage { images, .. } = ev {
                 for att in images {
                     let key = attachment_cache_key(att);
-                    if !self.image_preview_cache.contains_key(&key) {
-                        if let Some(decoded) = decode_attachment_preview(att) {
-                            self.image_preview_cache.insert(key, decoded);
-                        }
+                    if !self.image_preview_cache.contains_key(&key)
+                        && let Some(decoded) = decode_attachment_preview(att)
+                    {
+                        self.image_preview_cache.insert(key, decoded);
                     }
                 }
             }
@@ -781,7 +1114,9 @@ impl DiveApp {
             prompt: Some("Attach Images".into()),
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
             let _ = this.update(cx, |app, cx| app.attach_image_paths(paths, cx));
         })
         .detach();
@@ -830,7 +1165,48 @@ impl DiveApp {
             self.composer_selected_idx = 0;
             return;
         };
-        let candidates = build_candidates(&trigger, &self.project_files_cache, &self.skills_cache);
+        let active_wt = self
+            .effective_project_dir()
+            .map(|p| p.to_string_lossy().into_owned());
+        let mut sorted_threads: Vec<&ThreadSummary> = self
+            .threads
+            .iter()
+            .filter(|t| Some(t.id) != self.active_thread)
+            .collect();
+        sorted_threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        let sessions: Vec<SessionCandidateInput> = sorted_threads
+            .into_iter()
+            .map(|t| {
+                let id_str = t.id.0.to_string();
+                let short_id = &id_str[..id_str.len().min(8)];
+                let proj_opt = self.project_label_for_worktree(t.worktree.as_deref());
+                let badge_text = project_monogram(proj_opt.as_deref());
+                let (badge_bg, badge_fg) = project_badge_palette(proj_opt.as_deref());
+                let proj = proj_opt.unwrap_or_else(|| "No Project".into());
+                let detail = if t.archived {
+                    format!("{proj} · settled · {short_id}")
+                } else {
+                    format!("{proj} · {short_id}")
+                };
+                let same_project = active_wt.is_some() && t.worktree == active_wt;
+                SessionCandidateInput {
+                    id: id_str,
+                    title: t.title.clone(),
+                    detail,
+                    badge_text,
+                    badge_bg,
+                    badge_fg,
+                    same_project,
+                    archived: t.archived,
+                }
+            })
+            .collect();
+        let candidates = build_candidates(
+            &trigger,
+            &self.project_files_cache,
+            &sessions,
+            &self.skills_cache,
+        );
         if self.composer_selected_idx >= candidates.len() {
             self.composer_selected_idx = 0;
         }
@@ -840,7 +1216,7 @@ impl DiveApp {
 
     pub(super) fn update_composer_autocomplete(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(trigger) = parse_active_trigger(text) {
-            if matches!(trigger.kind, TriggerKind::File | TriggerKind::Skill) {
+            if matches!(trigger.kind, TriggerKind::Mention | TriggerKind::Skill) {
                 self.ensure_project_files_and_skills_loaded(cx);
             }
             self.recompute_composer_candidates(text);
@@ -852,7 +1228,12 @@ impl DiveApp {
         cx.notify();
     }
 
-    pub(super) fn handle_composer_nav(&mut self, key: InputNavKey, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn handle_composer_nav(
+        &mut self,
+        key: InputNavKey,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.composer_trigger.is_none() || self.composer_candidates.is_empty() {
             return;
         }
@@ -870,7 +1251,12 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn accept_composer_candidate(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn accept_composer_candidate(
+        &mut self,
+        idx: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(trigger), Some(cand)) = (
             self.composer_trigger.take(),
             self.composer_candidates.get(idx).cloned(),
@@ -884,8 +1270,32 @@ impl DiveApp {
             self.execute_slash_command(cmd, w, cx);
             return;
         }
-        let next = apply_completion(&self.prompt_input.read(cx).text(), trigger.token_start, &cand.insert_text);
-        self.prompt_input.update(cx, |i, cx| i.set_text(next, w, cx));
+        if let Some(sref) = cand.session_ref {
+            let mention_color = if self.theme().is_dark {
+                0x1fa89e
+            } else {
+                0x0f766e
+            };
+            self.prompt_input.update(cx, |i, cx| {
+                i.insert_inline_mention(
+                    trigger.token_start,
+                    sref.raw_token,
+                    &sref.title,
+                    sref.badge_text,
+                    sref.badge_bg,
+                    sref.badge_fg,
+                    mention_color,
+                    w,
+                    cx,
+                );
+            });
+            self.focus_prompt(w, cx);
+            cx.notify();
+            return;
+        }
+        self.prompt_input.update(cx, |i, cx| {
+            i.replace_from(trigger.token_start, &cand.insert_text, w, cx)
+        });
         self.focus_prompt(w, cx);
         cx.notify();
     }
@@ -896,9 +1306,10 @@ impl DiveApp {
                 self.create_new_thread(cx);
                 self.focus_prompt(w, cx);
             }
-            SlashCommand::Model => self.toggle_composer_popover(ComposerPopover::ProviderModel, cx),
-            SlashCommand::Effort => self.toggle_composer_popover(ComposerPopover::Effort, cx),
-            SlashCommand::Sandbox => self.toggle_composer_popover(ComposerPopover::Sandbox, cx),
+            SlashCommand::Model | SlashCommand::Effort => {
+                self.toggle_composer_popover(ComposerPopover::ProviderModel, w, cx)
+            }
+            SlashCommand::Sandbox => self.toggle_composer_popover(ComposerPopover::Sandbox, w, cx),
             SlashCommand::Terminal => self.toggle_terminal(w, cx),
             SlashCommand::Changes => {
                 if !self.side_panel_open {
@@ -927,7 +1338,12 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn handle_prompt_submit(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn handle_prompt_submit(
+        &mut self,
+        text: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.composer_trigger.is_some() && !self.composer_candidates.is_empty() {
             self.accept_composer_candidate(self.composer_selected_idx, w, cx);
             return;
@@ -965,7 +1381,11 @@ impl DiveApp {
         }
         let prompt = expand_skills_in_prompt(&prompt, &self.skills_cache);
         if !self.daemon_online {
-            self.show_toast("Local daemon is still starting. Retry in a moment.", true, cx);
+            self.show_toast(
+                "Local daemon is still starting. Retry in a moment.",
+                true,
+                cx,
+            );
             return;
         }
 
@@ -980,6 +1400,15 @@ impl DiveApp {
 
         self.sending_prompt = true;
         self.toast = None;
+
+        // Sending a message to a settled thread reactivates it immediately.
+        if let Some(tid) = self.active_thread {
+            self.unread_threads.remove(&tid);
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                t.archived = false;
+                t.updated_at = Utc::now();
+            }
+        }
 
         let optimistic_tid = self.active_thread.unwrap_or_default();
         let author = self
@@ -1007,9 +1436,14 @@ impl DiveApp {
             step_briefs: Vec::new(),
             live_tools: Vec::new(),
             reasoning_expanded: self.expand_reasoning_by_default,
+            steps: 1,
+            live_usage: Default::default(),
+            live_context_tokens: 0,
+            streamed_chars: 0,
             rx: stream_rx,
         });
-        self.scroll_handle.scroll_to_bottom();
+        self.auto_scroll_pinned = true;
+        self.pending_scroll_to_bottom = true;
         self.ensure_anim_loop(cx);
         cx.notify();
 
@@ -1027,21 +1461,63 @@ impl DiveApp {
         };
 
         cx.spawn(async move |this, cx| {
+            // Create the new thread first so it appears in the sidebar immediately before streaming begins.
+            let tid = match existing_tid {
+                Some(id) => id,
+                None => {
+                    let ipc_create = ipc.clone();
+                    let create_res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            match ipc_create.call(&LocalIpcRequest::CreateThread {
+                                title: initial_title,
+                                worktree: active_project_path,
+                                shared_in_ocean: false,
+                            })? {
+                                LocalIpcResponse::ThreadCreated(s) => Ok(s),
+                                other => Err(format!("Failed to create thread: {other:?}")),
+                            }
+                        })
+                        .await;
+                    match create_res {
+                        Ok(created) => {
+                            let new_id = created.id;
+                            let _ = this.update(cx, |app, cx| {
+                                app.active_thread = Some(new_id);
+                                app.replace_thread_summary(created);
+                                if let Some(s) = &mut app.streaming
+                                    && s.thread_id == optimistic_tid
+                                {
+                                    s.thread_id = new_id;
+                                }
+                                for ev in &mut app.events {
+                                    if let ThreadEvent::UserMessage { thread_id, .. } = ev
+                                        && *thread_id == optimistic_tid
+                                    {
+                                        *thread_id = new_id;
+                                    }
+                                }
+                                cx.notify();
+                            });
+                            new_id
+                        }
+                        Err(err) => {
+                            let _ = this.update(cx, |app, cx| {
+                                app.sending_prompt = false;
+                                app.streaming = None;
+                                app.active_stream_cancel = None;
+                                app.show_toast(err, true, cx);
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
+
             let cancel_bg = cancel_flag.clone();
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let (tid, created) = match existing_tid {
-                        Some(id) => (id, None),
-                        None => match ipc.call(&LocalIpcRequest::CreateThread {
-                            title: initial_title,
-                            worktree: active_project_path,
-                            shared_in_ocean: false,
-                        })? {
-                            LocalIpcResponse::ThreadCreated(s) => (s.id, Some(s)),
-                            other => return Err(format!("Failed to create thread: {other:?}")),
-                        },
-                    };
                     let turn = ipc.call_streaming(
                         &LocalIpcRequest::SendPromptStream {
                             thread_id: tid,
@@ -1056,15 +1532,12 @@ impl DiveApp {
                         },
                     )?;
                     let events = ipc.call(&LocalIpcRequest::GetThreadEvents { thread_id: tid })?;
-                    Ok::<_, String>((tid, created, turn, events))
+                    Ok::<_, String>((turn, events))
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                let final_title = app
-                    .streaming
-                    .as_mut()
-                    .and_then(|s| s.drain_and_advance().1);
+                let final_title = app.streaming.as_mut().and_then(|s| s.drain_and_advance().1);
                 let cancelled = cancel_flag.load(Ordering::Relaxed);
                 if app
                     .active_stream_cancel
@@ -1077,18 +1550,24 @@ impl DiveApp {
                 app.streaming = None;
                 app.generating_title = None;
                 match outcome {
-                    Ok((tid, created, turn, events)) => {
-                        app.active_thread = Some(tid);
-                        if let Some(s) = created {
-                            app.replace_thread_summary(s);
-                        }
+                    Ok((turn, events)) => {
                         if let Some(upd) = final_title {
                             app.replace_thread_summary_animated(upd, cx);
                         }
-                        if let LocalIpcResponse::ThreadEvents(ev) = events {
-                            app.events = ev;
-                            app.warm_image_cache_for_events();
-                            app.scroll_handle.scroll_to_bottom();
+                        if let Some(t) = app.threads.iter_mut().find(|t| t.id == tid) {
+                            t.updated_at = Utc::now();
+                        }
+                        if app.active_thread == Some(tid) {
+                            app.unread_threads.remove(&tid);
+                            if let LocalIpcResponse::ThreadEvents(ev) = events {
+                                app.events = ev;
+                                app.warm_image_cache_for_events();
+                                if app.auto_scroll_pinned {
+                                    app.pending_scroll_to_bottom = true;
+                                }
+                            }
+                        } else if !cancelled {
+                            app.unread_threads.insert(tid);
                         }
                         if let StreamCallOutcome::Completed(LocalIpcResponse::Error(err)) = turn {
                             app.show_toast(err.message, true, cx);
@@ -1128,14 +1607,21 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn load_provider_into_form_silent(&mut self, p: &ProviderProfile, cx: &mut Context<Self>) {
+    pub(super) fn load_provider_into_form_silent(
+        &mut self,
+        p: &ProviderProfile,
+        cx: &mut Context<Self>,
+    ) {
         self.editing_provider_id = Some(p.id.clone());
         self.editing_provider_protocol = p.protocol;
         self.editing_provider_preset_id = p.preset_id.clone();
         self.discovered_models.clear();
-        self.provider_name_input.update(cx, |i, cx| i.set_text_silent(p.name.clone(), cx));
-        self.base_url_input.update(cx, |i, cx| i.set_text_silent(p.base_url.clone(), cx));
-        self.model_input.update(cx, |i, cx| i.set_text_silent(p.models.join(", "), cx));
+        self.provider_name_input
+            .update(cx, |i, cx| i.set_text_silent(p.name.clone(), cx));
+        self.base_url_input
+            .update(cx, |i, cx| i.set_text_silent(p.base_url.clone(), cx));
+        self.model_input
+            .update(cx, |i, cx| i.set_text_silent(p.models.join(", "), cx));
         let ph = Self::key_placeholder_for(p);
         self.api_key_input.update(cx, |i, cx| {
             i.set_text_silent(String::new(), cx);
@@ -1143,14 +1629,22 @@ impl DiveApp {
         });
     }
 
-    pub(super) fn load_provider_into_form(&mut self, p: &ProviderProfile, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn load_provider_into_form(
+        &mut self,
+        p: &ProviderProfile,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.editing_provider_id = Some(p.id.clone());
         self.editing_provider_protocol = p.protocol;
         self.editing_provider_preset_id = p.preset_id.clone();
         self.discovered_models.clear();
-        self.provider_name_input.update(cx, |i, cx| i.set_text(p.name.clone(), w, cx));
-        self.base_url_input.update(cx, |i, cx| i.set_text(p.base_url.clone(), w, cx));
-        self.model_input.update(cx, |i, cx| i.set_text(p.models.join(", "), w, cx));
+        self.provider_name_input
+            .update(cx, |i, cx| i.set_text(p.name.clone(), w, cx));
+        self.base_url_input
+            .update(cx, |i, cx| i.set_text(p.base_url.clone(), w, cx));
+        self.model_input
+            .update(cx, |i, cx| i.set_text(p.models.join(", "), w, cx));
         let ph = Self::key_placeholder_for(p);
         self.api_key_input.update(cx, |i, cx| {
             i.clear(w, cx);
@@ -1159,7 +1653,12 @@ impl DiveApp {
         cx.notify();
     }
 
-    pub(super) fn select_provider_preset(&mut self, preset: &ProviderPreset, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_provider_preset(
+        &mut self,
+        preset: &ProviderPreset,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(existing) = self
             .runtime_settings
             .providers
@@ -1175,9 +1674,13 @@ impl DiveApp {
         self.editing_provider_protocol = preset.protocol;
         self.editing_provider_preset_id = Some(preset.id.clone());
         self.discovered_models.clear();
-        self.provider_name_input.update(cx, |i, cx| i.set_text(preset.name.clone(), w, cx));
-        self.base_url_input.update(cx, |i, cx| i.set_text(preset.base_url.clone(), w, cx));
-        self.model_input.update(cx, |i, cx| i.set_text(preset.default_models.join(", "), w, cx));
+        self.provider_name_input
+            .update(cx, |i, cx| i.set_text(preset.name.clone(), w, cx));
+        self.base_url_input
+            .update(cx, |i, cx| i.set_text(preset.base_url.clone(), w, cx));
+        self.model_input.update(cx, |i, cx| {
+            i.set_text(preset.default_models.join(", "), w, cx)
+        });
         self.api_key_input.update(cx, |i, cx| {
             i.clear(w, cx);
             i.set_placeholder(preset.api_key_placeholder.clone(), cx);
@@ -1196,9 +1699,15 @@ impl DiveApp {
         self.editing_provider_preset_id = None;
         self.discovered_models.clear();
         for (input, ph) in [
-            (&self.provider_name_input, "e.g. Company Gateway, Local SGLang, My Proxy"),
+            (
+                &self.provider_name_input,
+                "e.g. Company Gateway, Local SGLang, My Proxy",
+            ),
             (&self.base_url_input, "https://api.example.com/v1"),
-            (&self.model_input, "model-1, model-2 (or click Fetch Models)"),
+            (
+                &self.model_input,
+                "model-1, model-2 (or click Fetch Models)",
+            ),
             (&self.api_key_input, "sk-... (optional for local endpoints)"),
         ] {
             input.update(cx, |i, cx| {
@@ -1210,13 +1719,18 @@ impl DiveApp {
         cx.notify();
     }
 
-    pub(super) fn set_editing_provider_protocol(&mut self, protocol: ProviderProtocol, cx: &mut Context<Self>) {
+    pub(super) fn set_editing_provider_protocol(
+        &mut self,
+        protocol: ProviderProtocol,
+        cx: &mut Context<Self>,
+    ) {
         self.editing_provider_protocol = protocol;
         let ph = match protocol {
             ProviderProtocol::OpenAiCompatible => "https://api.example.com/v1",
             ProviderProtocol::Anthropic => "https://api.anthropic.com/v1",
         };
-        self.base_url_input.update(cx, |i, cx| i.set_placeholder(ph, cx));
+        self.base_url_input
+            .update(cx, |i, cx| i.set_placeholder(ph, cx));
         cx.notify();
     }
 
@@ -1229,8 +1743,8 @@ impl DiveApp {
             self.show_toast("Enter a Base URL before fetching models.", true, cx);
             return;
         }
-        let api_key = Some(self.api_key_input.read(cx).text().trim().to_string())
-            .filter(|s| !s.is_empty());
+        let api_key =
+            Some(self.api_key_input.read(cx).text().trim().to_string()).filter(|s| !s.is_empty());
         let req = LocalIpcRequest::FetchProviderModels {
             provider_id: self.editing_provider_id.clone(),
             protocol: self.editing_provider_protocol,
@@ -1278,7 +1792,12 @@ impl DiveApp {
         );
     }
 
-    pub(super) fn toggle_discovered_model_in_form(&mut self, model: String, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_discovered_model_in_form(
+        &mut self,
+        model: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut current: Vec<String> = self
             .model_input
             .read(cx)
@@ -1292,21 +1811,151 @@ impl DiveApp {
         } else {
             current.push(model);
         }
-        self.model_input.update(cx, |i, cx| i.set_text(current.join(", "), w, cx));
+        self.model_input
+            .update(cx, |i, cx| i.set_text(current.join(", "), w, cx));
         cx.notify();
     }
 
-    pub(super) fn toggle_composer_popover(&mut self, target: ComposerPopover, cx: &mut Context<Self>) {
+    pub(super) fn toggle_composer_popover(
+        &mut self,
+        target: ComposerPopover,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.thread_menu = None;
+        self.effort_slider_dragging = false;
         if self.composer_popover == Some(target) {
             self.composer_popover = None;
             self.popover_opened_at = None;
+            self.focus_prompt(w, cx);
         } else {
             self.composer_popover = Some(target);
             self.popover_opened_at = Some(Instant::now());
+            if target == ComposerPopover::ProviderModel {
+                self.model_search_query.clear();
+                self.model_search_input
+                    .update(cx, |i, cx| i.set_text("", w, cx));
+                self.model_picker_idx = 0;
+                self.model_picker_tab = if self.favorite_model_count() > 0
+                    && self.appearance.is_favorite_model(
+                        &self.runtime_settings.active_provider_id,
+                        &self.runtime_settings.active_model,
+                    ) {
+                    ModelPickerTab::Favorites
+                } else {
+                    ModelPickerTab::Provider(self.runtime_settings.active_provider_id.clone())
+                };
+                w.focus(&self.model_search_input.focus_handle(cx), cx);
+            }
             self.ensure_anim_loop(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn favorite_model_count(&self) -> usize {
+        self.runtime_settings
+            .providers
+            .iter()
+            .flat_map(|p| p.models.iter().map(move |m| (p.id.as_str(), m.as_str())))
+            .filter(|(pid, m)| self.appearance.is_favorite_model(pid, m))
+            .count()
+    }
+
+    pub(super) fn filtered_picker_models(&self) -> Vec<(String, String, String)> {
+        let q = self.model_search_query.trim().to_ascii_lowercase();
+        let mut prefix = Vec::new();
+        let mut rest = Vec::new();
+        for p in &self.runtime_settings.providers {
+            if q.is_empty() {
+                match &self.model_picker_tab {
+                    ModelPickerTab::Provider(pid) if pid != &p.id => continue,
+                    _ => {}
+                }
+            }
+            for m in &p.models {
+                if q.is_empty()
+                    && matches!(self.model_picker_tab, ModelPickerTab::Favorites)
+                    && !self.appearance.is_favorite_model(&p.id, m)
+                {
+                    continue;
+                }
+                if q.is_empty() {
+                    prefix.push((p.id.clone(), p.name.clone(), m.clone()));
+                    continue;
+                }
+                let ml = m.to_ascii_lowercase();
+                let pl = p.name.to_ascii_lowercase();
+                if ml.starts_with(&q) {
+                    prefix.push((p.id.clone(), p.name.clone(), m.clone()));
+                } else if ml.contains(&q) || pl.contains(&q) {
+                    rest.push((p.id.clone(), p.name.clone(), m.clone()));
+                }
+            }
+        }
+        prefix.extend(rest);
+        prefix
+    }
+
+    pub(super) fn toggle_favorite_model(
+        &mut self,
+        provider_id: String,
+        model: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.appearance.toggle_favorite_model(&provider_id, &model);
+        cx.notify();
+    }
+
+    pub(super) fn handle_model_picker_nav(&mut self, key: InputNavKey, cx: &mut Context<Self>) {
+        if self.composer_popover != Some(ComposerPopover::ProviderModel) {
+            return;
+        }
+        let len = self.filtered_picker_models().len();
+        if len == 0 {
+            return;
+        }
+        match key {
+            InputNavKey::Up => {
+                self.model_picker_idx = if self.model_picker_idx == 0 {
+                    len - 1
+                } else {
+                    self.model_picker_idx - 1
+                };
+                cx.notify();
+            }
+            InputNavKey::Down => {
+                self.model_picker_idx = (self.model_picker_idx + 1) % len;
+                cx.notify();
+            }
+            InputNavKey::Tab => {
+                self.model_picker_idx = (self.model_picker_idx + 1) % len;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn accept_model_picker_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let items = self.filtered_picker_models();
+        let idx = self.model_picker_idx.min(items.len().saturating_sub(1));
+        if let Some((pid, _, model)) = items.get(idx).cloned() {
+            self.select_provider(pid, Some(model), true, cx);
+            self.focus_prompt(w, cx);
+        }
+    }
+
+    pub(super) fn set_effort_from_slider_x(&mut self, x_px: f32, cx: &mut Context<Self>) {
+        let Some((left, width)) = self.effort_slider_bounds.lock().ok().and_then(|g| *g) else {
+            return;
+        };
+        if width <= 1.0 {
+            return;
+        }
+        let ratio = ((x_px - left) / width).clamp(0.0, 1.0);
+        let idx = (ratio * (ReasoningEffort::ALL.len() - 1) as f32).round() as usize;
+        let next = ReasoningEffort::ALL[idx.min(ReasoningEffort::ALL.len() - 1)];
+        if next != self.runtime_settings.reasoning_effort {
+            self.set_reasoning_effort(next, false, cx);
+        }
     }
 
     pub(super) fn apply_runtime_ipc_result(
@@ -1353,25 +2002,44 @@ impl DiveApp {
         );
     }
 
-    pub(super) fn select_model(&mut self, model: String, close_popover: bool, cx: &mut Context<Self>) {
-        self.spawn_runtime_ipc(LocalIpcRequest::SelectModel { model }, None, close_popover, cx);
+    pub(super) fn set_reasoning_effort(
+        &mut self,
+        effort: ReasoningEffort,
+        close_popover: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.runtime_settings.reasoning_effort = effort;
+        cx.notify();
+        self.spawn_runtime_ipc(
+            LocalIpcRequest::SetReasoningEffort { effort },
+            None,
+            close_popover,
+            cx,
+        );
     }
 
-    pub(super) fn set_reasoning_effort(&mut self, effort: ReasoningEffort, close_popover: bool, cx: &mut Context<Self>) {
-        self.spawn_runtime_ipc(LocalIpcRequest::SetReasoningEffort { effort }, None, close_popover, cx);
-    }
-
-    pub(super) fn set_sandbox_mode(&mut self, mode: SandboxMode, close_popover: bool, cx: &mut Context<Self>) {
-        let notice = (mode == SandboxMode::FullAccess)
-            .then(|| "Sandbox set to Full Access — unrestricted host files & commands enabled.".into());
-        self.spawn_runtime_ipc(LocalIpcRequest::SetSandboxMode { mode }, notice, close_popover, cx);
+    pub(super) fn set_sandbox_mode(
+        &mut self,
+        mode: SandboxMode,
+        close_popover: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let notice = (mode == SandboxMode::FullAccess).then(|| {
+            "Sandbox set to Full Access — unrestricted host files & commands enabled.".into()
+        });
+        self.spawn_runtime_ipc(
+            LocalIpcRequest::SetSandboxMode { mode },
+            notice,
+            close_popover,
+            cx,
+        );
     }
 
     pub(super) fn save_provider_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let name = self.provider_name_input.read(cx).text().trim().to_string();
         let base_url = self.base_url_input.read(cx).text().trim().to_string();
-        let api_key = Some(self.api_key_input.read(cx).text().trim().to_string())
-            .filter(|s| !s.is_empty());
+        let api_key =
+            Some(self.api_key_input.read(cx).text().trim().to_string()).filter(|s| !s.is_empty());
         let models: Vec<String> = self
             .model_input
             .read(cx)
@@ -1381,7 +2049,11 @@ impl DiveApp {
             .filter(|s| !s.is_empty())
             .collect();
         if name.is_empty() || base_url.is_empty() || models.is_empty() {
-            self.show_toast("Provider name, Base URL, and at least one model are required.", true, cx);
+            self.show_toast(
+                "Provider name, Base URL, and at least one model are required.",
+                true,
+                cx,
+            );
             return;
         }
         self.api_key_input.update(cx, |i, cx| i.clear(w, cx));
@@ -1423,17 +2095,22 @@ impl DiveApp {
             LocalIpcRequest::DeleteProvider { id },
             move |app, res, cx| {
                 app.apply_runtime_ipc_result(res, Some("Removed provider.".into()), false, cx);
-                if app.editing_provider_id.as_deref() == Some(deleted.as_str()) {
-                    if let Some(active) = app.active_provider().cloned() {
-                        app.load_provider_into_form_silent(&active, cx);
-                    }
+                if app.editing_provider_id.as_deref() == Some(deleted.as_str())
+                    && let Some(active) = app.active_provider().cloned()
+                {
+                    app.load_provider_into_form_silent(&active, cx);
                 }
             },
             cx,
         );
     }
 
-    pub(super) fn grant_peer_role(&mut self, role: RolePreset, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn grant_peer_role(
+        &mut self,
+        role: RolePreset,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let peer_hex = self.peer_input.read(cx).text().trim().to_string();
         if peer_hex.is_empty() {
             self.show_toast("Paste a peer WhaleId first.", true, cx);
@@ -1478,7 +2155,10 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         self.spawn_ipc(
-            LocalIpcRequest::DecideApproval { approval_id, decision },
+            LocalIpcRequest::DecideApproval {
+                approval_id,
+                decision,
+            },
             |app, _, cx| app.refresh_from_daemon(cx),
             cx,
         );
@@ -1502,24 +2182,38 @@ impl DiveApp {
     pub(super) fn open_thread_menu(
         &mut self,
         thread_id: ThreadId,
-        anchor: MenuAnchor,
-        anchor_y_px: f32,
+        x_px: f32,
+        y_px: f32,
         cx: &mut Context<Self>,
     ) {
         self.composer_popover = None;
-        if self.thread_menu == Some((thread_id, anchor)) {
-            self.thread_menu = None;
-            self.menu_opened_at = None;
+        self.thread_menu = Some((thread_id, x_px, y_px));
+        self.menu_opened_at = Some(Instant::now());
+        self.ensure_anim_loop(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_unread_thread(
+        &mut self,
+        thread_id: ThreadId,
+        unread: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_menu = None;
+        if unread {
+            self.unread_threads.insert(thread_id);
         } else {
-            self.thread_menu = Some((thread_id, anchor));
-            self.thread_menu_y = anchor_y_px.clamp(48.0, 520.0);
-            self.menu_opened_at = Some(Instant::now());
-            self.ensure_anim_loop(cx);
+            self.unread_threads.remove(&thread_id);
         }
         cx.notify();
     }
 
-    pub(super) fn begin_rename(&mut self, thread_id: ThreadId, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_rename(
+        &mut self,
+        thread_id: ThreadId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let title = self
             .threads
             .iter()
@@ -1529,13 +2223,16 @@ impl DiveApp {
         self.thread_menu = None;
         self.active_thread = Some(thread_id);
         self.renaming_thread = Some(thread_id);
-        self.rename_input.update(cx, |i, cx| i.set_text(title, w, cx));
+        self.rename_input
+            .update(cx, |i, cx| i.set_text(title, w, cx));
         w.focus(&self.rename_input.focus_handle(cx), cx);
         cx.notify();
     }
 
     pub(super) fn commit_rename(&mut self, title: String, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(tid) = self.renaming_thread.take() else { return };
+        let Some(tid) = self.renaming_thread.take() else {
+            return;
+        };
         self.focus_prompt(w, cx);
         let cleaned = title.trim().to_string();
         if cleaned.is_empty() {
@@ -1570,7 +2267,9 @@ impl DiveApp {
             |app, res, cx| {
                 app.generating_title = None;
                 match res {
-                    Ok(LocalIpcResponse::ThreadUpdated(u)) => app.replace_thread_summary_animated(u, cx),
+                    Ok(LocalIpcResponse::ThreadUpdated(u)) => {
+                        app.replace_thread_summary_animated(u, cx)
+                    }
                     Ok(LocalIpcResponse::Error(e)) => app.show_toast(e.message, true, cx),
                     Err(e) => app.show_toast(e, true, cx),
                     _ => {}
@@ -1581,8 +2280,20 @@ impl DiveApp {
         );
     }
 
-    pub(super) fn toggle_pin_thread(&mut self, thread_id: ThreadId, pinned: bool, cx: &mut Context<Self>) {
+    pub(super) fn toggle_pin_thread(
+        &mut self,
+        thread_id: ThreadId,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.thread_menu = None;
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.pinned = pinned;
+            if pinned {
+                t.archived = false;
+            }
+            cx.notify();
+        }
         self.spawn_ipc(
             LocalIpcRequest::SetThreadPinned { thread_id, pinned },
             |app, res, cx| {
@@ -1594,33 +2305,79 @@ impl DiveApp {
         );
     }
 
-    pub(super) fn toggle_archive_thread(&mut self, thread_id: ThreadId, archived: bool, cx: &mut Context<Self>) {
+    pub(super) fn toggle_archive_thread(
+        &mut self,
+        thread_id: ThreadId,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.thread_menu = None;
+        // Plan forward navigation in visual order before mutating, matching T3 Code's settle-and-advance.
+        let next_active = if archived && self.active_thread == Some(thread_id) {
+            let mut open: Vec<&ThreadSummary> =
+                self.threads.iter().filter(|t| !t.archived).collect();
+            open.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+            let ids: Vec<ThreadId> = open.into_iter().map(|t| t.id).collect();
+            ids.iter().position(|id| *id == thread_id).and_then(|pos| {
+                ids.get(pos + 1)
+                    .copied()
+                    .or_else(|| pos.checked_sub(1).and_then(|p| ids.get(p).copied()))
+            })
+        } else {
+            None
+        };
+
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.archived = archived;
+            if archived {
+                t.pinned = false;
+                self.unread_threads.remove(&thread_id);
+            }
+            t.updated_at = Utc::now();
+        }
+        if archived && self.active_thread == Some(thread_id) {
+            match next_active {
+                Some(next_id) => self.select_thread(next_id, cx),
+                None => self.create_new_thread(cx),
+            }
+        } else {
+            cx.notify();
+        }
+
         self.spawn_ipc(
-            LocalIpcRequest::SetThreadArchived { thread_id, archived },
-            move |app, res, cx| {
-                if matches!(res, Ok(LocalIpcResponse::ThreadUpdated(_))) {
-                    if archived && app.active_thread == Some(thread_id) {
-                        app.active_thread = app
-                            .threads
-                            .iter()
-                            .find(|t| t.id != thread_id && !t.archived)
-                            .map(|t| t.id);
-                        app.events.clear();
-                    }
-                    app.show_toast(
-                        if archived { "Session settled." } else { "Session reopened." },
-                        false,
-                        cx,
-                    );
+            LocalIpcRequest::SetThreadArchived {
+                thread_id,
+                archived,
+            },
+            move |app, res, cx| match res {
+                Ok(LocalIpcResponse::ThreadUpdated(u)) => {
+                    app.replace_thread_summary(u);
                     app.refresh_from_daemon(cx);
                 }
+                Ok(LocalIpcResponse::Error(e)) => {
+                    app.show_toast(e.message, true, cx);
+                    app.refresh_from_daemon(cx);
+                }
+                Err(e) => {
+                    app.show_toast(e, true, cx);
+                    app.refresh_from_daemon(cx);
+                }
+                _ => {}
             },
             cx,
         );
     }
 
-    pub(super) fn toggle_share_thread(&mut self, thread_id: ThreadId, shared: bool, cx: &mut Context<Self>) {
+    pub(super) fn toggle_share_thread(
+        &mut self,
+        thread_id: ThreadId,
+        shared: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.thread_menu = None;
         self.spawn_ipc(
             LocalIpcRequest::SetThreadShared {
@@ -1630,11 +2387,7 @@ impl DiveApp {
             move |app, res, cx| {
                 if let Ok(LocalIpcResponse::ThreadUpdated(u)) = res {
                     app.replace_thread_summary(u);
-                    app.show_toast(
-                        if shared { "Thread shared in Ocean." } else { "Thread set to local only." },
-                        false,
-                        cx,
-                    );
+                    cx.notify();
                 }
             },
             cx,
@@ -1649,7 +2402,6 @@ impl DiveApp {
                 if let Ok(LocalIpcResponse::ThreadCreated(dup)) = res {
                     app.active_thread = Some(dup.id);
                     app.threads.insert(0, dup);
-                    app.show_toast("Duplicated thread.", false, cx);
                     app.refresh_from_daemon(cx);
                 }
             },
@@ -1663,12 +2415,12 @@ impl DiveApp {
             LocalIpcRequest::DeleteThread { thread_id },
             move |app, res, cx| {
                 if matches!(res, Ok(LocalIpcResponse::Ok)) {
+                    app.unread_threads.remove(&thread_id);
                     app.threads.retain(|t| t.id != thread_id);
                     if app.active_thread == Some(thread_id) {
                         app.active_thread = app.threads.iter().find(|t| !t.archived).map(|t| t.id);
                         app.events.clear();
                     }
-                    app.show_toast("Deleted thread.", false, cx);
                     app.refresh_from_daemon(cx);
                 }
             },
@@ -1684,8 +2436,16 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn replace_thread_summary_animated(&mut self, updated: ThreadSummary, cx: &mut Context<Self>) {
-        let prev = self.threads.iter().find(|t| t.id == updated.id).map(|t| t.title.clone());
+    pub(super) fn replace_thread_summary_animated(
+        &mut self,
+        updated: ThreadSummary,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self
+            .threads
+            .iter()
+            .find(|t| t.id == updated.id)
+            .map(|t| t.title.clone());
         let (tid, next) = (updated.id, updated.title.clone());
         self.replace_thread_summary(updated);
         if let Some(old) = prev {

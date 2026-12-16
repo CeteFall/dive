@@ -5,7 +5,6 @@ members = [
     "crates/dive-auth",
     "crates/dive-net",
     "crates/dive-sandbox",
-    "crates/dive-workspace",
     "crates/dive-llm",
     "crates/dive-store",
     "crates/dive-harness",
@@ -21,7 +20,6 @@ default-members = [
     "crates/dive-auth",
     "crates/dive-net",
     "crates/dive-sandbox",
-    "crates/dive-workspace",
     "crates/dive-llm",
     "crates/dive-store",
     "crates/dive-harness",
@@ -50,6 +48,7 @@ hex = "0.4"
 iroh = "1.7"
 iroh-gossip = "0.103"
 iroh-relay = { version = "1.7", features = ["server"] }
+portable-pty = "0.9"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -62,6 +61,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-segmentation = "1.12"
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.17", features = ["v4", "serde"] }
+vt100 = "0.18"
 
 # Internal crates
 dive-proto = { path = "crates/dive-proto" }

@@ -1,66 +1,170 @@
 use super::helpers::*;
-use super::ui_kit::icon_btn;
+use super::ui_kit::icon_btn_hover;
 use super::*;
-use crate::icons::{Icon, icon};
+use crate::icons::{Icon, icon, icon_rotated};
 use chrono::Utc;
 use dive_proto::{ApprovalDecision, ThreadSummary};
 use gpui::{Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgb, rgba};
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+const CARD_ROW_PITCH: f32 = 76.0;
+const SLIM_ROW_PITCH: f32 = 30.0;
+const SECTION_HEADER_PITCH: f32 = 34.0;
 
 impl DiveApp {
+    fn is_thread_working(&self, tid: ThreadId) -> bool {
+        self.streaming.as_ref().is_some_and(|s| s.thread_id == tid)
+            || (self.sending_prompt && self.active_thread == Some(tid))
+    }
+
+    fn thread_working_elapsed(&self, tid: ThreadId) -> Option<Duration> {
+        if let Some(s) = &self.streaming
+            && s.thread_id == tid
+        {
+            return Some(s.started_at.elapsed());
+        }
+        (self.sending_prompt && self.active_thread == Some(tid)).then_some(Duration::ZERO)
+    }
+
     fn render_row_right_slot(
         &self,
         t: &ThreadSummary,
         is_active: bool,
-        menu_open: bool,
+        is_working: bool,
+        is_unread: bool,
+        is_card: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let theme = self.theme();
         let tid = t.id;
-        let show_more = self.hovered_thread == Some(tid) || menu_open;
-        if show_more {
+        let is_settled = t.archived;
+        if self.hovered_thread == Some(tid) {
             div()
-                .id(SharedString::from(format!("thread-more-{}", tid.0)))
+                .id(SharedString::from(format!("thread-settle-{}", tid.0)))
                 .flex_shrink_0()
-                .size(px(22.0))
+                .h(px(20.0))
+                .when(!is_settled && is_card, |el| el.px_1p5())
+                .when(is_settled || !is_card, |el| el.w(px(22.0)))
                 .rounded_sm()
                 .cursor_pointer()
+                .hover(move |s| s.bg(rgb(theme.row_active)))
                 .flex()
+                .flex_row()
                 .items_center()
                 .justify_center()
-                .bg(if menu_open { rgb(0x282d3d) } else { rgba(0x00000000) })
-                .hover(|s| s.bg(rgb(0x252a38)))
+                .gap_1()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        let y: f32 = ev.position.y.into();
-                        this.open_thread_menu(tid, MenuAnchor::Sidebar, y - 12.0, cx);
+                        this.toggle_archive_thread(tid, !is_settled, cx);
                     }),
                 )
                 .child(icon(
-                    Icon::MoreHorizontal,
-                    13.0,
-                    if menu_open || is_active { 0xd1d5db } else { 0x8b92a5 },
+                    if is_settled {
+                        Icon::RotateCcw
+                    } else {
+                        Icon::CircleCheck
+                    },
+                    12.5,
+                    if is_active {
+                        theme.text
+                    } else {
+                        theme.text_muted
+                    },
                 ))
+                .when(!is_settled && is_card, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child("Settle"),
+                    )
+                })
+                .into_any_element()
+        } else if is_working {
+            let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 3.8) % std::f32::consts::TAU;
+            let dur = self
+                .thread_working_elapsed(tid)
+                .map(format_working_duration)
+                .unwrap_or_else(|| "0s".into());
+            div()
+                .flex_shrink_0()
+                .h(px(20.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(icon_rotated(
+                    Icon::CircleDashed,
+                    12.5,
+                    theme.accent,
+                    spin_rad,
+                ))
+                .when(is_card, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.accent))
+                            .child(format!("Working {dur}")),
+                    )
+                })
+                .into_any_element()
+        } else if is_unread {
+            div()
+                .flex_shrink_0()
+                .h(px(20.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(icon(Icon::CircleCheck, 12.5, theme.success))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.success))
+                        .child("Done"),
+                )
                 .into_any_element()
         } else {
             div()
                 .flex_shrink_0()
                 .min_w(px(22.0))
-                .h(px(22.0))
+                .h(px(20.0))
                 .flex()
                 .items_center()
                 .justify_end()
                 .text_size(px(11.0))
-                .text_color(if is_active { rgb(0x8b92a5) } else { rgb(0x6b7280) })
+                .text_color(if is_active {
+                    rgb(theme.text_muted)
+                } else {
+                    rgb(theme.text_faint)
+                })
                 .child(format_relative_active_time(t.updated_at, Utc::now()))
                 .into_any_element()
         }
     }
 
-    fn render_monogram_badge(label: Option<&str>, muted: bool) -> impl IntoElement {
+    fn render_project_badge(
+        label: Option<&str>,
+        muted: bool,
+        theme: ThemePalette,
+    ) -> gpui::AnyElement {
+        if label.is_none() {
+            return div()
+                .flex_shrink_0()
+                .size(px(18.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Icon::DashedSquare, 15.0, theme.text_faint))
+                .into_any_element();
+        }
         let (bg, fg) = if muted {
-            (0x1b1e26, 0x6b7280)
+            (theme.surface_raised, theme.text_faint)
         } else {
             project_badge_palette(label)
         };
@@ -76,26 +180,44 @@ impl DiveApp {
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(fg))
             .child(project_monogram(label))
+            .into_any_element()
     }
 
-    /// T3-style rich 3-line card for active / Working sessions in Settled view.
-    fn render_working_card(&self, t: &ThreadSummary, cx: &mut Context<Self>) -> impl IntoElement {
+    /// T3-style rich 3-line card for Pinned, Active, and Working sessions in Settled view.
+    fn render_session_card(
+        &self,
+        t: &ThreadSummary,
+        motion: (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme();
         let tid = t.id;
         let is_active = self.active_thread == Some(tid);
-        let menu_open = self
-            .thread_menu
-            .is_some_and(|(id, a)| id == tid && a == MenuAnchor::Sidebar);
-        let is_streaming = self.streaming.as_ref().is_some_and(|s| s.thread_id == tid)
-            || (self.sending_prompt && is_active);
+        let is_hovered = self.hovered_thread == Some(tid);
+        let menu_open = self.thread_menu.is_some_and(|(id, _, _)| id == tid);
+        let is_working = self.is_thread_working(tid);
+        let is_unread = !t.archived && self.unread_threads.contains(&tid);
         let is_gen = self.generating_title == Some(tid);
         let (title_display, show_caret, is_typing) = self.rendered_title(tid, &t.title);
         let pulse = 0.45 + 0.55 * (self.anim_epoch.elapsed().as_secs_f32() * 5.0).sin().abs();
         let proj_label = self.project_label_for_worktree(t.worktree.as_deref());
-        let proj_text = proj_label.clone().unwrap_or_else(|| "No Project".into());
+        let proj_text = proj_label.clone().unwrap_or_else(|| "No project".into());
         let brand_col = provider_brand_color(self.active_provider());
+        let (offset_y, anim_opacity) = motion;
+
+        // T3 Code receding logic: busy non-active cards step back to 70% opacity unless hovered.
+        let base_opacity = if is_working && !is_active && !is_hovered && !menu_open {
+            0.70
+        } else {
+            1.0
+        };
+        let title_emphasized = is_active || is_unread || is_hovered;
 
         div()
             .id(SharedString::from(format!("nav-card-{}", tid.0)))
+            .relative()
+            .top(px(offset_y))
+            .opacity(base_opacity * anim_opacity)
             .w_full()
             .min_w_0()
             .px_2p5()
@@ -103,11 +225,17 @@ impl DiveApp {
             .rounded_lg()
             .cursor_pointer()
             .bg(if is_active || menu_open {
-                rgb(0x1b1e28)
+                rgb(theme.row_active)
             } else {
                 rgba(0x00000000)
             })
-            .hover(|s| s.bg(rgb(0x161922)))
+            .border_1()
+            .border_color(if is_active || menu_open {
+                rgb(theme.border)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(move |s| s.bg(rgb(theme.row_hover)))
             .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                 let next = hovering.then_some(tid);
                 if (*hovering && this.hovered_thread != next)
@@ -117,11 +245,21 @@ impl DiveApp {
                     cx.notify();
                 }
             }))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_thread(tid, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.select_thread(tid, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_thread_menu(tid, ev.position.x.into(), ev.position.y.into(), cx);
+                }),
+            )
             .flex()
             .flex_col()
             .gap_1()
-            // Line 1: [DE] dive  ...  47m (or ... on hover)
+            // Line 1: [Badge] project [pin]  ...  Working 58s / ✓ Done / 1h (or ✓ Settle on hover)
             .child(
                 div()
                     .w_full()
@@ -139,22 +277,28 @@ impl DiveApp {
                             .flex_1()
                             .min_w_0()
                             .gap_1p5()
-                            .child(Self::render_monogram_badge(proj_label.as_deref(), false))
+                            .child(Self::render_project_badge(
+                                proj_label.as_deref(),
+                                false,
+                                theme,
+                            ))
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0x8b92a5))
+                                    .text_color(rgb(theme.text_muted))
                                     .child(proj_text),
                             )
-                            .when(is_streaming, |el| {
-                                el.child(div().flex_shrink_0().size(px(6.0)).rounded_full().opacity(pulse).bg(rgb(0x38bdf8)))
+                            .when(t.pinned, |el| {
+                                el.child(icon(Icon::Pin, 10.5, theme.text_faint))
                             }),
                     )
-                    .child(self.render_row_right_slot(t, is_active, menu_open, cx)),
+                    .child(
+                        self.render_row_right_slot(t, is_active, is_working, is_unread, true, cx),
+                    ),
             )
-            // Line 2: Session title
+            // Line 2: Session title (slightly larger & clearer than metadata)
             .child(
                 div()
                     .w_full()
@@ -163,23 +307,42 @@ impl DiveApp {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .when(is_gen, |el| el.child(div().flex_shrink_0().opacity(pulse).child(icon(Icon::Sparkles, 11.5, 0x38bdf8))))
+                    .when(is_gen, |el| {
+                        el.child(div().flex_shrink_0().opacity(pulse).child(icon(
+                            Icon::Sparkles,
+                            11.5,
+                            theme.accent,
+                        )))
+                    })
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
-                            .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                            .text_color(if show_caret && is_typing {
-                                rgb(0xe0f2fe)
-                            } else if is_active {
-                                rgb(0xf9fafb)
+                            .text_size(px(13.0))
+                            .font_weight(if is_active || is_unread {
+                                FontWeight::MEDIUM
                             } else {
-                                rgb(0xe5e7eb)
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if show_caret && is_typing {
+                                rgb(theme.accent)
+                            } else if title_emphasized {
+                                rgb(theme.text)
+                            } else {
+                                rgb(theme.text_secondary)
                             })
                             .child(title_display),
                     )
-                    .when(show_caret, |el| el.child(div().flex_shrink_0().w(px(1.5)).h(px(12.0)).rounded_full().bg(rgb(0x38bdf8)))),
+                    .when(show_caret, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(1.5))
+                                .h(px(13.0))
+                                .rounded_full()
+                                .bg(rgb(theme.accent)),
+                        )
+                    }),
             )
             // Line 3: [Laptop] Hostname  ...  [Ocean/Brand mark]
             .child(
@@ -199,13 +362,13 @@ impl DiveApp {
                             .flex_1()
                             .min_w_0()
                             .gap_1p5()
-                            .child(icon(Icon::Laptop, 11.5, 0x6b7280))
+                            .child(icon(Icon::Laptop, 11.5, theme.text_faint))
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0x6b7280))
+                                    .text_color(rgb(theme.text_faint))
                                     .child(self.workspace_info.host_name.clone()),
                             ),
                     )
@@ -217,7 +380,7 @@ impl DiveApp {
                             .flex_shrink_0()
                             .gap_1p5()
                             .when(t.shared_in_ocean, |el| {
-                                el.child(div().size(px(5.5)).rounded_full().bg(rgb(0x38bdf8)))
+                                el.child(div().size(px(5.5)).rounded_full().bg(rgb(theme.accent)))
                             })
                             .child(icon(Icon::DiveMark, 13.0, brand_col)),
                     ),
@@ -230,22 +393,34 @@ impl DiveApp {
         &self,
         t: &ThreadSummary,
         show_monogram: bool,
+        motion: (f32, f32),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = self.theme();
         let tid = t.id;
         let is_active = self.active_thread == Some(tid);
-        let menu_open = self
-            .thread_menu
-            .is_some_and(|(id, a)| id == tid && a == MenuAnchor::Sidebar);
+        let is_hovered = self.hovered_thread == Some(tid);
+        let menu_open = self.thread_menu.is_some_and(|(id, _, _)| id == tid);
+        let is_unread = !t.archived && self.unread_threads.contains(&tid);
         let is_gen = self.generating_title == Some(tid);
         let (title_display, show_caret, is_typing) = self.rendered_title(tid, &t.title);
         let pulse = 0.45 + 0.55 * (self.anim_epoch.elapsed().as_secs_f32() * 5.0).sin().abs();
         let proj_label = show_monogram
             .then(|| self.project_label_for_worktree(t.worktree.as_deref()))
             .flatten();
+        let (offset_y, anim_opacity) = motion;
+
+        let base_opacity = if t.archived && !is_active && !is_hovered && !menu_open {
+            0.65
+        } else {
+            1.0
+        };
 
         div()
             .id(SharedString::from(format!("nav-thread-{}", tid.0)))
+            .relative()
+            .top(px(offset_y))
+            .opacity(base_opacity * anim_opacity)
             .w_full()
             .min_w_0()
             .px_2()
@@ -253,11 +428,11 @@ impl DiveApp {
             .rounded_md()
             .cursor_pointer()
             .bg(if is_active || menu_open {
-                rgb(0x1b1e28)
+                rgb(theme.row_active)
             } else {
                 rgba(0x00000000)
             })
-            .hover(|s| s.bg(rgb(0x161922)))
+            .hover(move |s| s.bg(rgb(theme.row_hover)))
             .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                 let next = hovering.then_some(tid);
                 if (*hovering && this.hovered_thread != next)
@@ -272,7 +447,17 @@ impl DiveApp {
             .items_center()
             .justify_between()
             .gap_1p5()
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_thread(tid, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.select_thread(tid, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_thread_menu(tid, ev.position.x.into(), ev.position.y.into(), cx);
+                }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -282,27 +467,67 @@ impl DiveApp {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .when(show_monogram, |el| el.child(Self::render_monogram_badge(proj_label.as_deref(), true)))
-                    .when(is_gen, |el| el.child(div().flex_shrink_0().opacity(pulse).child(icon(Icon::Sparkles, 11.5, 0x38bdf8))))
+                    .when(show_monogram, |el| {
+                        el.child(Self::render_project_badge(
+                            proj_label.as_deref(),
+                            true,
+                            theme,
+                        ))
+                    })
+                    .when(is_gen, |el| {
+                        el.child(div().flex_shrink_0().opacity(pulse).child(icon(
+                            Icon::Sparkles,
+                            11.5,
+                            theme.accent,
+                        )))
+                    })
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .text_xs()
-                            .font_weight(if is_active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                            .text_color(if show_caret && is_typing {
-                                rgb(0xe0f2fe)
-                            } else if is_active {
-                                rgb(0xf3f4f6)
+                            .font_weight(if is_active || is_unread {
+                                FontWeight::MEDIUM
                             } else {
-                                rgb(0x9ca3af)
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if show_caret && is_typing {
+                                rgb(theme.accent)
+                            } else if is_active || is_unread || is_hovered {
+                                rgb(theme.text)
+                            } else {
+                                rgb(theme.text_muted)
                             })
                             .child(title_display),
                     )
-                    .when(show_caret, |el| el.child(div().flex_shrink_0().w(px(1.5)).h(px(12.0)).rounded_full().bg(rgb(0x38bdf8)))),
+                    .when(show_caret, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(1.5))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(rgb(theme.accent)),
+                        )
+                    }),
             )
-            .when(t.shared_in_ocean, |el| el.child(div().flex_shrink_0().size(px(5.5)).rounded_full().bg(rgb(0x38bdf8))))
-            .child(self.render_row_right_slot(t, is_active, menu_open, cx))
+            .when(t.shared_in_ocean, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(5.5))
+                        .rounded_full()
+                        .bg(rgb(theme.accent)),
+                )
+            })
+            .child(self.render_row_right_slot(
+                t,
+                is_active,
+                self.is_thread_working(tid),
+                is_unread,
+                false,
+                cx,
+            ))
     }
 
     fn render_collapsible_section_header(
@@ -310,6 +535,7 @@ impl DiveApp {
         title: &'static str,
         count: usize,
         collapsed: bool,
+        theme: ThemePalette,
     ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
@@ -318,24 +544,47 @@ impl DiveApp {
             .py_1()
             .rounded_md()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x151821)))
+            .hover(move |s| s.bg(rgb(theme.row_hover)))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0x9ca3af)).child(title))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text_muted))
+                    .child(title),
+            )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .child(div().text_size(px(11.0)).text_color(rgb(0x6b7280)).child(format!("{count}")))
-                    .child(icon(if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, 12.0, 0x6b7280)),
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_faint))
+                            .child(format!("{count}")),
+                    )
+                    .child(icon(
+                        if collapsed {
+                            Icon::ChevronRight
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        12.0,
+                        theme.text_faint,
+                    )),
             )
     }
 
-    fn render_show_more_btn(id: &'static str, remaining: usize) -> gpui::Stateful<gpui::Div> {
+    fn render_show_more_btn(
+        id: &'static str,
+        remaining: usize,
+        theme: ThemePalette,
+    ) -> gpui::Stateful<gpui::Div> {
         let step = remaining.min(25);
         div()
             .id(id)
@@ -344,14 +593,14 @@ impl DiveApp {
             .py_1p5()
             .rounded_md()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x151821)))
+            .hover(move |s| s.bg(rgb(theme.row_hover)))
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
             .text_xs()
-            .text_color(rgb(0x8b92a5))
-            .child(icon(Icon::ChevronDown, 12.5, 0x8b92a5))
+            .text_color(rgb(theme.text_muted))
+            .child(icon(Icon::ChevronDown, 12.5, theme.text_muted))
             .child(format!("Show {step} more"))
     }
 
@@ -369,6 +618,7 @@ impl DiveApp {
         new_project_id: Option<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = self.theme();
         div()
             .id(id)
             .mt_1()
@@ -376,7 +626,7 @@ impl DiveApp {
             .py_1()
             .rounded_md()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x151821)))
+            .hover(move |s| s.bg(rgb(theme.row_hover)))
             .flex()
             .flex_row()
             .items_center()
@@ -384,7 +634,9 @@ impl DiveApp {
             .gap_1()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.toggle_project_collapsed(toggle_key.clone(), cx)),
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_project_collapsed(toggle_key.clone(), cx)
+                }),
             )
             .child(
                 div()
@@ -394,9 +646,24 @@ impl DiveApp {
                     .flex_1()
                     .min_w_0()
                     .gap_1p5()
-                    .child(icon(if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, 11.0, 0x6b7280))
+                    .child(icon(
+                        if collapsed {
+                            Icon::ChevronRight
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        11.0,
+                        theme.text_faint,
+                    ))
                     .child(icon(group_icon, 12.5, icon_col))
-                    .child(div().truncate().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(label_col)).child(label)),
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(label_col))
+                            .child(label),
+                    ),
             )
             .child(
                 div()
@@ -408,7 +675,7 @@ impl DiveApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(rgb(0x232736)))
+                    .hover(move |s| s.bg(rgb(theme.row_active)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -416,11 +683,91 @@ impl DiveApp {
                             this.select_project(new_project_id.clone(), cx);
                         }),
                     )
-                    .child(icon(Icon::Plus, 12.0, 0x8b92a5)),
+                    .child(icon(Icon::Plus, 12.0, theme.text_muted)),
             )
     }
 
-    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn visible_settled_threads<'a>(
+        &self,
+        settled: &'a [&'a ThreadSummary],
+        searching: bool,
+    ) -> (bool, Vec<&'a ThreadSummary>) {
+        let collapsed = !searching && self.settled_section_collapsed;
+        if collapsed {
+            let open = self
+                .active_thread
+                .and_then(|id| settled.iter().copied().find(|t| t.id == id))
+                .into_iter()
+                .collect();
+            return (true, open);
+        }
+        let limit = if searching {
+            settled.len()
+        } else {
+            self.settled_visible_limit
+        };
+        let mut shown: Vec<&ThreadSummary> = settled.iter().copied().take(limit).collect();
+        if let Some(open_id) = self.active_thread
+            && !shown.iter().any(|t| t.id == open_id)
+            && let Some(open) = settled.iter().copied().find(|t| t.id == open_id)
+        {
+            shown.push(open);
+        }
+        (false, shown)
+    }
+
+    fn render_settled_shelf(
+        &self,
+        total_settled: usize,
+        collapsed: bool,
+        shown: &[&ThreadSummary],
+        id_prefix: &'static str,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let theme = self.theme();
+        let mut shelf = div().flex().flex_col().gap_0p5().child(
+            Self::render_collapsible_section_header(
+                id_prefix,
+                "Settled",
+                total_settled,
+                collapsed,
+                theme,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settled_section_collapsed = !this.settled_section_collapsed;
+                    cx.notify();
+                }),
+            ),
+        );
+
+        for t in shown {
+            let motion = self.sidebar_motion.sample(t.id, now);
+            shelf = shelf.child(self.render_thread_row(t, true, motion, cx));
+        }
+
+        if !collapsed {
+            let hidden = total_settled.saturating_sub(shown.len());
+            if hidden > 0 {
+                shelf = shelf.child(
+                    Self::render_show_more_btn("settled-show-more", hidden, theme).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.settled_visible_limit += 25;
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+        }
+        shelf
+    }
+
+    pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme();
+        let now = Instant::now();
         let is_settings = self.settings_open.is_some();
         let pending_approvals = self
             .approvals
@@ -430,15 +777,40 @@ impl DiveApp {
 
         let search_q = self.sidebar_search_query.trim().to_ascii_lowercase();
         let searching = !search_q.is_empty();
-        let matches = |t: &&ThreadSummary| thread_matches_search_query(t, &self.runtime_settings.projects, &search_q);
+        let matches = |t: &&ThreadSummary| {
+            thread_matches_search_query(t, &self.runtime_settings.projects, &search_q)
+        };
 
-        let pinned: Vec<&ThreadSummary> = self.threads.iter().filter(|t| !t.archived && t.pinned).filter(matches).collect();
-        let regular: Vec<&ThreadSummary> = self.threads.iter().filter(|t| !t.archived && !t.pinned).filter(matches).collect();
-        let archived: Vec<&ThreadSummary> = self.threads.iter().filter(|t| t.archived).filter(matches).collect();
-        let total_matches = pinned.len() + regular.len() + archived.len();
+        // T3 Code partition priority: settled -> pinned -> working (unpinned running) -> active.
+        // Each section stays ordered newest -> oldest so returning/unsettled sessions surface to top.
+        let mut pinned: Vec<ThreadSummary> = self
+            .threads
+            .iter()
+            .filter(|t| !t.archived && t.pinned)
+            .filter(matches)
+            .cloned()
+            .collect();
+        let mut unpinned: Vec<ThreadSummary> = self
+            .threads
+            .iter()
+            .filter(|t| !t.archived && !t.pinned)
+            .filter(matches)
+            .cloned()
+            .collect();
+        let mut settled: Vec<ThreadSummary> = self
+            .threads
+            .iter()
+            .filter(|t| t.archived)
+            .filter(matches)
+            .cloned()
+            .collect();
+        pinned.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        unpinned.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        settled.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        let total_matches = pinned.len() + unpinned.len() + settled.len();
 
         let skel_alpha = 0.35 + 0.35 * (self.anim_epoch.elapsed().as_secs_f32() * 3.8).sin().abs();
-        let mut threads_col = div().flex().flex_col().gap_0p5();
+        let mut threads_col = div().min_h_full().w_full().flex().flex_col().gap_0p5();
 
         if !self.initial_sync_done {
             for (i, w) in [(0, 148.0), (1, 184.0), (2, 126.0)] {
@@ -447,89 +819,182 @@ impl DiveApp {
                         .id(SharedString::from(format!("sidebar-skel-{i}")))
                         .px_2()
                         .py_2()
-                        .child(div().h(px(10.0)).w(px(w)).rounded_full().opacity(skel_alpha).bg(rgb(0x1e222e))),
+                        .child(
+                            div()
+                                .h(px(10.0))
+                                .w(px(w))
+                                .rounded_full()
+                                .opacity(skel_alpha)
+                                .bg(rgb(theme.row_active)),
+                        ),
                 );
             }
         } else if self.sidebar_view_mode == SidebarViewMode::Settled {
-            // T3-style flat Settled view: NOT grouped by project.
-            // Section 1: Working (collapsible) -> rich 3-line cards with [DE] project badge + host + mark.
-            // Section 2: Settled (collapsible) -> compact 1-line rows with muted [DE] badge + title + relative time.
-            let mut working_all: Vec<&ThreadSummary> = Vec::with_capacity(pinned.len() + regular.len());
-            working_all.extend(pinned.iter().copied());
-            working_all.extend(regular.iter().copied());
+            let (working, active): (Vec<ThreadSummary>, Vec<ThreadSummary>) = unpinned
+                .into_iter()
+                .partition(|t| self.is_thread_working(t.id));
 
-            if working_all.is_empty() && archived.is_empty() {
+            let w_collapsed = !searching && self.working_section_collapsed;
+            let visible_working: Vec<&ThreadSummary> = if w_collapsed {
+                self.active_thread
+                    .and_then(|id| working.iter().find(|t| t.id == id))
+                    .into_iter()
+                    .collect()
+            } else {
+                working.iter().collect()
+            };
+            let settled_refs: Vec<&ThreadSummary> = settled.iter().collect();
+            let (s_collapsed, visible_settled) =
+                self.visible_settled_threads(&settled_refs, searching);
+
+            // Compute deterministic visual positions and sync FLIP / cross-section animations.
+            let mut layout: Vec<(ThreadId, SidebarBucket, f32)> = Vec::new();
+            let mut cursor_y = 0.0f32;
+            for t in &pinned {
+                layout.push((t.id, SidebarBucket::Pinned, cursor_y));
+                cursor_y += CARD_ROW_PITCH;
+            }
+            if !pinned.is_empty() && !active.is_empty() {
+                cursor_y += 9.0;
+            }
+            for t in &active {
+                layout.push((t.id, SidebarBucket::Active, cursor_y));
+                cursor_y += CARD_ROW_PITCH;
+            }
+            if !working.is_empty() {
+                cursor_y += SECTION_HEADER_PITCH;
+                for t in &visible_working {
+                    layout.push((t.id, SidebarBucket::Working, cursor_y));
+                    cursor_y += CARD_ROW_PITCH;
+                }
+            }
+            if !settled.is_empty() {
+                cursor_y += SECTION_HEADER_PITCH;
+                for t in &visible_settled {
+                    layout.push((t.id, SidebarBucket::Settled, cursor_y));
+                    cursor_y += SLIM_ROW_PITCH;
+                }
+            }
+            if self.sidebar_motion.sync(&layout, now) {
+                self.ensure_anim_loop(cx);
+            }
+
+            if pinned.is_empty() && active.is_empty() && working.is_empty() && settled.is_empty() {
                 threads_col = threads_col.child(
                     div()
                         .px_2p5()
                         .py_3()
                         .text_xs()
-                        .text_color(rgb(0x525866))
-                        .child(if searching { "No matching sessions" } else { "No sessions yet" }),
+                        .text_color(rgb(theme.text_faint))
+                        .child(if searching {
+                            "No matching sessions"
+                        } else {
+                            "No sessions yet"
+                        }),
                 );
             } else {
-                if !working_all.is_empty() {
-                    let w_collapsed = !searching && self.working_section_collapsed;
-                    threads_col = threads_col.child(
-                        Self::render_collapsible_section_header("toggle-working-section", "Working", working_all.len(), w_collapsed)
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.working_section_collapsed = !this.working_section_collapsed;
-                                cx.notify();
-                            })),
-                    );
-                    if !w_collapsed {
-                        let limit = if searching { working_all.len() } else { self.working_visible_limit };
-                        let mut cards = div().flex().flex_col().gap_1().pt_0p5();
-                        for t in working_all.iter().take(limit) {
-                            cards = cards.child(self.render_working_card(t, cx));
-                        }
-                        threads_col = threads_col.child(cards);
-                        if working_all.len() > limit {
-                            threads_col = threads_col.child(
-                                Self::render_show_more_btn("working-show-more", working_all.len() - limit)
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                        this.working_visible_limit += 25;
-                                        cx.notify();
-                                    })),
-                            );
-                        }
+                if !pinned.is_empty() {
+                    let mut cards = div().flex().flex_col().gap_1();
+                    for t in &pinned {
+                        let motion = self.sidebar_motion.sample(t.id, now);
+                        cards = cards.child(self.render_session_card(t, motion, cx));
+                    }
+                    threads_col = threads_col.child(cards);
+                    if !active.is_empty() {
+                        threads_col = threads_col
+                            .child(div().mx_2().my_1().h(px(1.0)).bg(rgb(theme.border_subtle)));
                     }
                 }
 
-                if !archived.is_empty() {
-                    let s_collapsed = !searching && self.settled_section_collapsed;
-                    threads_col = threads_col.child(
-                        Self::render_collapsible_section_header("toggle-settled-section", "Settled", archived.len(), s_collapsed)
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.settled_section_collapsed = !this.settled_section_collapsed;
-                                cx.notify();
-                            })),
-                    );
-                    if !s_collapsed {
-                        let limit = if searching { archived.len() } else { self.settled_visible_limit };
-                        for t in archived.iter().take(limit) {
-                            threads_col = threads_col.child(self.render_thread_row(t, true, cx));
-                        }
-                        if archived.len() > limit {
-                            threads_col = threads_col.child(
-                                Self::render_show_more_btn("settled-show-more", archived.len() - limit)
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                        this.settled_visible_limit += 25;
-                                        cx.notify();
-                                    })),
-                            );
-                        }
+                if !active.is_empty() {
+                    let mut cards = div().flex().flex_col().gap_1();
+                    for t in &active {
+                        let motion = self.sidebar_motion.sample(t.id, now);
+                        cards = cards.child(self.render_session_card(t, motion, cx));
                     }
+                    threads_col = threads_col.child(cards);
+                }
+
+                if !working.is_empty() || !settled.is_empty() {
+                    threads_col = threads_col.child(div().flex_1().min_h(px(8.0)));
+                }
+
+                if !working.is_empty() {
+                    threads_col = threads_col.child(
+                        Self::render_collapsible_section_header(
+                            "toggle-working-section",
+                            "Working",
+                            working.len(),
+                            w_collapsed,
+                            theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.working_section_collapsed = !this.working_section_collapsed;
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                    if !visible_working.is_empty() {
+                        let mut cards = div().flex().flex_col().gap_1().pt_0p5();
+                        for t in visible_working {
+                            let motion = self.sidebar_motion.sample(t.id, now);
+                            cards = cards.child(self.render_session_card(t, motion, cx));
+                        }
+                        threads_col = threads_col.child(cards);
+                    }
+                }
+
+                if !settled.is_empty() {
+                    threads_col = threads_col.child(self.render_settled_shelf(
+                        settled.len(),
+                        s_collapsed,
+                        &visible_settled,
+                        "toggle-settled-section",
+                        now,
+                        cx,
+                    ));
                 }
             }
         } else {
-            // Projects view: grouped under collapsible project folders + No Project + Archived.
+            // Projects view: grouped under collapsible project folders + No Project + Settled shelf.
+            let settled_refs: Vec<&ThreadSummary> = settled.iter().collect();
+            let (s_collapsed, visible_settled) =
+                self.visible_settled_threads(&settled_refs, searching);
+
+            let mut layout: Vec<(ThreadId, SidebarBucket, f32)> = Vec::new();
+            let mut cursor_y = 0.0f32;
+            for t in &pinned {
+                layout.push((t.id, SidebarBucket::Pinned, cursor_y));
+                cursor_y += SLIM_ROW_PITCH;
+            }
+            for t in &unpinned {
+                layout.push((t.id, SidebarBucket::Projects, cursor_y));
+                cursor_y += SLIM_ROW_PITCH;
+            }
+            for t in &visible_settled {
+                layout.push((t.id, SidebarBucket::Settled, cursor_y));
+                cursor_y += SLIM_ROW_PITCH;
+            }
+            if self.sidebar_motion.sync(&layout, now) {
+                self.ensure_anim_loop(cx);
+            }
+
             if !pinned.is_empty() {
                 threads_col = threads_col.child(
-                    div().px_2().pt_1().pb_0p5().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(0x6b7280)).child("PINNED"),
+                    div()
+                        .px_2()
+                        .pt_1()
+                        .pb_0p5()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_muted))
+                        .child("PINNED"),
                 );
                 for t in &pinned {
-                    threads_col = threads_col.child(self.render_thread_row(t, true, cx));
+                    let motion = self.sidebar_motion.sample(t.id, now);
+                    threads_col = threads_col.child(self.render_thread_row(t, true, motion, cx));
                 }
                 threads_col = threads_col.child(div().h(px(6.0)));
             }
@@ -538,9 +1003,8 @@ impl DiveApp {
             let mut shown_any = false;
             for proj in &self.runtime_settings.projects {
                 seen_paths.insert(proj.path.clone());
-                let group: Vec<&ThreadSummary> = regular
+                let group: Vec<&ThreadSummary> = unpinned
                     .iter()
-                    .copied()
                     .filter(|t| t.worktree.as_deref() == Some(proj.path.as_str()))
                     .collect();
                 let name_hit = searching && proj.name.to_ascii_lowercase().contains(&search_q);
@@ -553,9 +1017,9 @@ impl DiveApp {
                     SharedString::from(format!("grp-hdr-{}", proj.id)),
                     SharedString::from(format!("grp-new-{}", proj.id)),
                     Icon::Folder,
-                    0x60a5fa,
+                    theme.accent,
                     proj.name.clone(),
-                    0xd1d5db,
+                    theme.text_secondary,
                     collapsed,
                     proj.id.clone(),
                     Some(proj.id.clone()),
@@ -563,34 +1027,67 @@ impl DiveApp {
                 ));
                 if !collapsed {
                     if group.is_empty() {
-                        threads_col = threads_col.child(div().pl_6().py_1().text_size(px(11.0)).text_color(rgb(0x4b5262)).child("No sessions"));
+                        threads_col = threads_col.child(
+                            div()
+                                .pl_6()
+                                .py_1()
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme.text_faint))
+                                .child("No sessions"),
+                        );
                     } else {
                         for t in group {
-                            threads_col = threads_col.child(div().pl_3().child(self.render_thread_row(t, false, cx)));
+                            let motion = self.sidebar_motion.sample(t.id, now);
+                            threads_col = threads_col.child(
+                                div()
+                                    .pl_3()
+                                    .child(self.render_thread_row(t, false, motion, cx)),
+                            );
                         }
                     }
                 }
             }
 
-            let orphans: Vec<&ThreadSummary> = regular
+            let orphans: Vec<&ThreadSummary> = unpinned
                 .iter()
-                .copied()
-                .filter(|t| t.worktree.as_deref().map(str::trim).is_some_and(|w| !w.is_empty() && !seen_paths.contains(w)))
+                .filter(|t| {
+                    t.worktree
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|w| !w.is_empty() && !seen_paths.contains(w))
+                })
                 .collect();
             if !orphans.is_empty() {
                 shown_any = true;
                 threads_col = threads_col.child(
-                    div().mt_1p5().px_2().py_1().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(0x6b7280)).child("OTHER FOLDERS"),
+                    div()
+                        .mt_1p5()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_muted))
+                        .child("OTHER FOLDERS"),
                 );
                 for t in orphans {
-                    threads_col = threads_col.child(div().pl_3().child(self.render_thread_row(t, true, cx)));
+                    let motion = self.sidebar_motion.sample(t.id, now);
+                    threads_col = threads_col.child(
+                        div()
+                            .pl_3()
+                            .child(self.render_thread_row(t, true, motion, cx)),
+                    );
                 }
             }
 
-            let no_proj: Vec<&ThreadSummary> = regular
+            let no_proj: Vec<&ThreadSummary> = unpinned
                 .iter()
-                .copied()
-                .filter(|t| t.worktree.as_deref().map(str::trim).unwrap_or("").is_empty())
+                .filter(|t| {
+                    t.worktree
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                })
                 .collect();
             if !searching || !no_proj.is_empty() {
                 shown_any = true;
@@ -600,9 +1097,9 @@ impl DiveApp {
                     "grp-hdr-no-project".into(),
                     "grp-new-no-project".into(),
                     Icon::MessageSquare,
-                    0x8b92a5,
+                    theme.text_muted,
                     "No Project".into(),
-                    0x9ca3af,
+                    theme.text_muted,
                     collapsed,
                     np_key,
                     None,
@@ -610,51 +1107,54 @@ impl DiveApp {
                 ));
                 if !collapsed {
                     for t in no_proj {
-                        threads_col = threads_col.child(div().pl_3().child(self.render_thread_row(t, false, cx)));
-                    }
-                }
-            }
-            if searching && !shown_any && pinned.is_empty() && archived.is_empty() {
-                threads_col = threads_col.child(div().px_2p5().py_3().text_xs().text_color(rgb(0x525866)).child("No matching sessions"));
-            }
-
-            if !archived.is_empty() {
-                let s_collapsed = !searching && !self.show_archived;
-                threads_col = threads_col.child(
-                    Self::render_collapsible_section_header("toggle-archived-section", "Settled", archived.len(), s_collapsed)
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                            this.show_archived = !this.show_archived;
-                            cx.notify();
-                        })),
-                );
-                if !s_collapsed {
-                    let limit = if searching { archived.len() } else { self.settled_visible_limit };
-                    for t in archived.iter().take(limit) {
-                        threads_col = threads_col.child(self.render_thread_row(t, true, cx));
-                    }
-                    if archived.len() > limit {
+                        let motion = self.sidebar_motion.sample(t.id, now);
                         threads_col = threads_col.child(
-                            Self::render_show_more_btn("proj-settled-show-more", archived.len() - limit)
-                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                    this.settled_visible_limit += 25;
-                                    cx.notify();
-                                })),
+                            div()
+                                .pl_3()
+                                .child(self.render_thread_row(t, false, motion, cx)),
                         );
                     }
                 }
             }
+            if searching && !shown_any && pinned.is_empty() && settled.is_empty() {
+                threads_col = threads_col.child(
+                    div()
+                        .px_2p5()
+                        .py_3()
+                        .text_xs()
+                        .text_color(rgb(theme.text_faint))
+                        .child("No matching sessions"),
+                );
+            }
+
+            if !settled.is_empty() {
+                threads_col = threads_col.child(div().flex_1().min_h(px(8.0))).child(
+                    self.render_settled_shelf(
+                        settled.len(),
+                        s_collapsed,
+                        &visible_settled,
+                        "toggle-archived-section",
+                        now,
+                        cx,
+                    ),
+                );
+            }
         }
 
-        let status_color = if self.daemon_online { 0x10b981 } else { 0xf59e0b };
+        let status_color = if self.daemon_online {
+            theme.success
+        } else {
+            theme.warning
+        };
 
         div()
             .w(px(self.sidebar_width_px))
             .flex_shrink_0()
             .h_full()
             .overflow_hidden()
-            .bg(rgb(0x0c0d11))
+            .bg(rgb(theme.sidebar))
             .border_r_1()
-            .border_color(rgb(0x1c1e26))
+            .border_color(rgb(theme.border_subtle))
             .flex()
             .flex_col()
             .child(
@@ -668,9 +1168,12 @@ impl DiveApp {
                     .items_center()
                     .justify_end()
                     .child(
-                        icon_btn("sidebar-collapse-btn", 26.0)
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.set_sidebar_open(false, cx)))
-                            .child(icon(Icon::PanelLeft, 15.0, 0x8b92a5)),
+                        icon_btn_hover("sidebar-collapse-btn", 26.0, theme.row_hover)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.set_sidebar_open(false, cx)),
+                            )
+                            .child(icon(Icon::PanelLeft, 15.0, theme.text_muted)),
                     ),
             )
             .child(
@@ -682,8 +1185,14 @@ impl DiveApp {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(icon(Icon::DiveMark, 17.0, 0x38bdf8))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xf3f4f6)).child("Dive")),
+                    .child(icon(Icon::DiveMark, 17.0, theme.accent))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text))
+                            .child("Dive"),
+                    ),
             )
             .child(
                 div()
@@ -703,8 +1212,12 @@ impl DiveApp {
                             .h(px(30.0))
                             .px_2()
                             .rounded_lg()
-                            .bg(if searching { rgb(0x161923) } else { rgba(0x00000000) })
-                            .hover(|s| s.bg(rgb(0x151821)))
+                            .bg(if searching {
+                                rgb(theme.row_active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -717,18 +1230,39 @@ impl DiveApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.focus_session_search(w, cx)))
-                                    .child(icon(Icon::Search, 14.5, if searching { 0xd1d5db } else { 0x8b92a5 })),
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            this.focus_session_search(w, cx)
+                                        }),
+                                    )
+                                    .child(icon(
+                                        Icon::Search,
+                                        14.5,
+                                        if searching {
+                                            theme.text
+                                        } else {
+                                            theme.text_muted
+                                        },
+                                    )),
                             )
-                            .child(div().flex_1().min_w_0().child(self.sidebar_search_input.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.sidebar_search_input.clone()),
+                            )
                             .when(searching, |el| {
                                 el.child(
-                                    icon_btn("sidebar-search-clear", 18.0)
-                                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                                            cx.stop_propagation();
-                                            this.clear_sidebar_search(w, cx);
-                                        }))
-                                        .child(icon(Icon::X, 11.5, 0x8b92a5)),
+                                    icon_btn_hover("sidebar-search-clear", 18.0, theme.row_active)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, w, cx| {
+                                                cx.stop_propagation();
+                                                this.clear_sidebar_search(w, cx);
+                                            }),
+                                        )
+                                        .child(icon(Icon::X, 11.5, theme.text_muted)),
                                 )
                             }),
                     )
@@ -740,36 +1274,47 @@ impl DiveApp {
                             .flex_shrink_0()
                             .gap_0p5()
                             .child(
-                                icon_btn("sidebar-add-project", 28.0)
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.open_add_project_picker(cx)))
-                                    .child(icon(Icon::Folder, 15.0, 0x8b92a5)),
+                                icon_btn_hover("sidebar-add-project", 28.0, theme.row_hover)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_add_project_picker(cx)
+                                        }),
+                                    )
+                                    .child(icon(Icon::Folder, 15.0, theme.text_muted)),
                             )
                             .child(
-                                icon_btn("header-new-thread", 28.0)
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                                        this.create_new_thread(cx);
-                                        this.focus_prompt(w, cx);
-                                    }))
-                                    .child(icon(Icon::SquarePen, 15.0, 0x8b92a5)),
+                                icon_btn_hover("header-new-thread", 28.0, theme.row_hover)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            this.create_new_thread(cx);
+                                            this.focus_prompt(w, cx);
+                                        }),
+                                    )
+                                    .child(icon(Icon::SquarePen, 15.0, theme.text_muted)),
                             ),
                     ),
             )
-            .when(searching || self.sidebar_view_mode == SidebarViewMode::Projects, |el| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .px_3p5()
-                        .pb_1()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0x6b7280))
-                        .child(if searching {
-                            format!("Search Results ({total_matches})")
-                        } else {
-                            "Projects".into()
-                        }),
-                )
-            })
+            .when(
+                searching || self.sidebar_view_mode == SidebarViewMode::Projects,
+                |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_3p5()
+                            .pb_1()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_faint))
+                            .child(if searching {
+                                format!("Search Results ({total_matches})")
+                            } else {
+                                "Projects".into()
+                            }),
+                    )
+                },
+            )
             .child(
                 div()
                     .id("sidebar-threads-scroll")
@@ -789,7 +1334,7 @@ impl DiveApp {
                     .flex_shrink_0()
                     .p_2()
                     .border_t_1()
-                    .border_color(rgb(0x181a22))
+                    .border_color(rgb(theme.border_subtle))
                     .child(
                         div()
                             .id("sidebar-settings-btn")
@@ -797,24 +1342,51 @@ impl DiveApp {
                             .py_1p5()
                             .rounded_md()
                             .cursor_pointer()
-                            .bg(if is_settings { rgb(0x1b1e28) } else { rgba(0x00000000) })
-                            .hover(|s| s.bg(rgb(0x161922)))
+                            .bg(if is_settings {
+                                rgb(theme.row_active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                let next = this.settings_open.is_none().then_some(SettingsTab::General);
-                                this.set_settings_open(next, cx);
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let next = this
+                                        .settings_open
+                                        .is_none()
+                                        .then_some(SettingsTab::General);
+                                    this.set_settings_open(next, cx);
+                                }),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
-                                    .child(icon(Icon::Settings, 14.0, if is_settings { 0xf3f4f6 } else { 0x8b92a5 }))
-                                    .child(div().text_xs().text_color(if is_settings { rgb(0xf3f4f6) } else { rgb(0x9ca3af) }).child("Settings")),
+                                    .child(icon(
+                                        Icon::Settings,
+                                        14.0,
+                                        if is_settings {
+                                            theme.text
+                                        } else {
+                                            theme.text_muted
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if is_settings {
+                                                rgb(theme.text)
+                                            } else {
+                                                rgb(theme.text_muted)
+                                            })
+                                            .child("Settings"),
+                                    ),
                             )
                             .child(
                                 div()
@@ -828,13 +1400,16 @@ impl DiveApp {
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded_full()
-                                                .bg(rgb(0x78350f))
+                                                .bg(rgb(theme.warning))
                                                 .text_size(px(10.0))
-                                                .text_color(rgb(0xfde68a))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x111217))
                                                 .child(format!("{pending_approvals}")),
                                         )
                                     })
-                                    .child(div().size(px(6.5)).rounded_full().bg(rgb(status_color))),
+                                    .child(
+                                        div().size(px(6.5)).rounded_full().bg(rgb(status_color)),
+                                    ),
                             ),
                     ),
             )

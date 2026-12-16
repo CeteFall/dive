@@ -139,14 +139,20 @@ async fn island_relayed_zero_trust_inference_acl_and_local_ipc() {
 
     // 4. Start local Unix-socket IPC on Whale B and exercise local control plane.
     let sock_path = std::env::temp_dir().join(format!("dive-ipc-{}.sock", uuid::Uuid::new_v4()));
-    let ipc_task = spawn_ipc_server(sock_path.clone(), peer_daemon.clone(), Some(peer_net.clone()))
-        .unwrap();
+    let ipc_task = spawn_ipc_server(
+        sock_path.clone(),
+        peer_daemon.clone(),
+        Some(peer_net.clone()),
+    )
+    .unwrap();
 
     let status = call_local_ipc(&sock_path, &LocalIpcRequest::Status)
         .await
         .unwrap();
     match status {
-        LocalIpcResponse::Status { profile, islands, .. } => {
+        LocalIpcResponse::Status {
+            profile, islands, ..
+        } => {
             assert_eq!(profile.display_name, "teammate-mac");
             assert_eq!(islands.len(), 1);
         }
@@ -191,7 +197,12 @@ async fn island_relayed_zero_trust_inference_acl_and_local_ipc() {
     // 5. Whale B dials Whale A via the zero-knowledge Island relay over QUIC+TLS 1.3!
     let host_id = host_daemon.whale_id();
     let ping = peer_net
-        .call_rpc(&host_id, std::slice::from_ref(&island), &[], &RpcRequest::Ping)
+        .call_rpc(
+            &host_id,
+            std::slice::from_ref(&island),
+            &[],
+            &RpcRequest::Ping,
+        )
         .await
         .unwrap();
     assert_eq!(ping, RpcResponse::Pong);
@@ -205,14 +216,7 @@ async fn island_relayed_zero_trust_inference_acl_and_local_ipc() {
             &RpcRequest::RunInference {
                 request: InferenceRequest {
                     model: "deepseek-reasoner".into(),
-                    messages: vec![InferenceMessage {
-                        role: ModelRole::User,
-                        content: "Ping lab GPU".into(),
-                        images: vec![],
-                        reasoning_content: None,
-                        tool_call_id: None,
-                        tool_calls: vec![],
-                    }],
+                    messages: vec![InferenceMessage::text(ModelRole::User, "Ping lab GPU")],
                     enable_reasoning: true,
                     max_tokens: Some(128),
                 },
@@ -448,7 +452,10 @@ async fn live_deepseek_tool_loop_over_local_ipc() {
     );
     assert!(content_deltas > 0, "expected live ContentDelta chunks");
     assert!(tool_invoked_count > 0, "expected live ToolInvoked chunks");
-    assert!(tool_completed_count > 0, "expected live ToolCompleted chunks");
+    assert!(
+        tool_completed_count > 0,
+        "expected live ToolCompleted chunks"
+    );
     assert!(saw_title_updated, "expected live TitleUpdated chunk");
 
     match turn {
@@ -507,16 +514,22 @@ async fn live_deepseek_tool_loop_over_local_ipc() {
         LocalIpcResponse::ThreadUpdated(s) if s.pinned
     ));
 
-    let dup_id = match call_local_ipc(&sock_path, &LocalIpcRequest::DuplicateThread { thread_id: tid })
-        .await
-        .unwrap()
+    let dup_id = match call_local_ipc(
+        &sock_path,
+        &LocalIpcRequest::DuplicateThread { thread_id: tid },
+    )
+    .await
+    .unwrap()
     {
         LocalIpcResponse::ThreadCreated(s) => s.id,
         other => panic!("expected ThreadCreated from DuplicateThread, got {other:?}"),
     };
-    let deleted = call_local_ipc(&sock_path, &LocalIpcRequest::DeleteThread { thread_id: dup_id })
-        .await
-        .unwrap();
+    let deleted = call_local_ipc(
+        &sock_path,
+        &LocalIpcRequest::DeleteThread { thread_id: dup_id },
+    )
+    .await
+    .unwrap();
     assert_eq!(deleted, LocalIpcResponse::Ok);
 
     ipc_task.abort();

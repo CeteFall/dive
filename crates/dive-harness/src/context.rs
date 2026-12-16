@@ -1,0 +1,890 @@
+use dive_llm::ToolSchema;
+use dive_proto::{InferenceMessage, ModelRole, ThreadEvent, ToolCall, TurnId};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Number of most recent tool results preserved verbatim before Pass 2 head+tail pruning.
+const RECENT_TOOL_RESULTS_VERBATIM: usize = 4;
+
+/// Trigger persistent `ThreadEvent::Compacted` checkpoint once active context reaches this %
+/// of the effective message budget.
+pub const COMPACTION_TRIGGER_PCT: usize = 82;
+
+pub const COMPACTION_SYSTEM_PROMPT: &str = "\
+You are compacting an ongoing software-engineering conversation so the assistant can continue seamlessly without losing critical context.
+Produce a concise, high-signal structured summary in Markdown with these exact sections:
+1. **Goal & Constraints**: User objective and explicit requirements.
+2. **Files Read / Modified**: Exact file paths and key changes made.
+3. **Key Findings & Commands**: Important errors, test results, architectural facts, and command outcomes.
+4. **Open Items / Next Steps**: Anything unfinished or agreed upon next.
+Be terse, factual, and preserve exact file paths, symbol names, and error messages. Do not include filler.";
+
+/// Conservative context window lookup by model name.
+pub fn model_context_window(model: &str) -> usize {
+    let m = model.to_ascii_lowercase();
+    if m.contains("gemini") {
+        400_000
+    } else if m.contains("claude") || m.contains("gpt-5") || m.contains("o3") || m.contains("o4") {
+        200_000
+    } else if m.contains("gpt-4o")
+        || m.contains("gpt-4.1")
+        || m.contains("o1")
+        || m.contains("deepseek")
+    {
+        128_000
+    } else {
+        64_000
+    }
+}
+
+/// Computes the message token budget after reserving output/reasoning space, system prompt, and
+/// tool JSON schemas.
+pub fn effective_message_budget(
+    context_window: usize,
+    system_prompt: &str,
+    tool_schemas: &BTreeMap<String, ToolSchema>,
+) -> usize {
+    let output_reserve = (context_window / 5).min(16_384);
+    let system_tokens = estimate_text_tokens(system_prompt) + 16;
+    let tools_tokens = estimate_tool_schemas_tokens(tool_schemas);
+    let overhead = output_reserve + system_tokens + tools_tokens;
+    let min_floor = (context_window / 4).min(1024);
+    context_window.saturating_sub(overhead).max(min_floor)
+}
+
+/// Calibrates our local token estimator against real `usage.prompt_tokens` returned by the
+/// model provider on previous steps.
+#[derive(Debug, Clone, Copy)]
+pub struct TokenCalibrator {
+    ratio: f64,
+}
+
+impl Default for TokenCalibrator {
+    fn default() -> Self {
+        Self { ratio: 1.0 }
+    }
+}
+
+impl TokenCalibrator {
+    pub fn observe(&mut self, estimated_prompt_tokens: usize, actual_prompt_tokens: u64) {
+        if estimated_prompt_tokens < 64 || actual_prompt_tokens == 0 {
+            return;
+        }
+        let sample = (actual_prompt_tokens as f64 / estimated_prompt_tokens as f64).clamp(0.5, 3.0);
+        self.ratio = (self.ratio * 0.4 + sample * 0.6).clamp(0.6, 2.5);
+    }
+
+    pub fn ratio(&self) -> f64 {
+        self.ratio
+    }
+
+    /// Scales a raw budget down when the provider consistently charges more tokens than estimated.
+    pub fn adjusted_budget(&self, raw_budget: usize) -> usize {
+        if self.ratio <= 1.02 {
+            raw_budget
+        } else {
+            ((raw_budget as f64) / self.ratio).round().max(128.0) as usize
+        }
+    }
+}
+
+/// Estimates token count separating ASCII (~4 bytes/token) from non-ASCII / CJK (~1.1 tokens/char).
+pub fn estimate_text_tokens(text: &str) -> usize {
+    let mut ascii_bytes = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    ascii_bytes.div_ceil(4) + (non_ascii_chars * 11).div_ceil(10)
+}
+
+pub fn estimate_tool_schemas_tokens(schemas: &BTreeMap<String, ToolSchema>) -> usize {
+    schemas
+        .values()
+        .map(|s| {
+            let params_len = serde_json::to_string(&s.parameters)
+                .map(|j| j.len())
+                .unwrap_or(64);
+            estimate_text_tokens(&s.name)
+                + estimate_text_tokens(&s.description)
+                + params_len.div_ceil(4)
+                + 16
+        })
+        .sum()
+}
+
+pub fn estimate_message_tokens(msg: &InferenceMessage) -> usize {
+    let mut tokens = estimate_text_tokens(&msg.content) + 8;
+    if let Some(rc) = &msg.reasoning_content {
+        tokens += estimate_text_tokens(rc);
+    }
+    for tc in &msg.tool_calls {
+        tokens += estimate_text_tokens(&tc.name) + estimate_text_tokens(&tc.arguments_json) + 12;
+    }
+    for img in &msg.images {
+        // High-res screenshots typically cost ~2k–3k vision tokens.
+        tokens += 2048 + img.data_base64.len() / 1024;
+    }
+    tokens
+}
+
+pub fn estimate_messages_tokens(msgs: &[InferenceMessage]) -> usize {
+    msgs.iter().map(estimate_message_tokens).sum()
+}
+
+/// Slice of events starting at the latest `ThreadEvent::Compacted` checkpoint (if any).
+pub fn active_event_window(events: &[ThreadEvent]) -> &[ThreadEvent] {
+    match events
+        .iter()
+        .rposition(|ev| matches!(ev, ThreadEvent::Compacted { .. }))
+    {
+        Some(idx) => &events[idx..],
+        None => events,
+    }
+}
+
+/// Returns whether the pre-turn history should be persisted into a `ThreadEvent::Compacted`
+/// checkpoint before appending the next user turn.
+pub fn should_persist_compaction(
+    history: &[ThreadEvent],
+    next_user_content: &str,
+    next_user_images: usize,
+    budget_tokens: usize,
+) -> Option<usize> {
+    let window = active_event_window(history);
+    // Require at least one non-Compacted event in the active window worth summarizing.
+    let compactable_count = window
+        .iter()
+        .filter(|e| !matches!(e, ThreadEvent::Compacted { .. }))
+        .count();
+    if compactable_count < 2 {
+        return None;
+    }
+    let raw_msgs = map_events_to_raw_messages(window, TurnId::new());
+    let next_est = estimate_text_tokens(next_user_content) + next_user_images * 2048 + 16;
+    let total = estimate_messages_tokens(&raw_msgs) + next_est;
+    let threshold = budget_tokens.saturating_mul(COMPACTION_TRIGGER_PCT) / 100;
+    (total >= threshold).then_some(compactable_count)
+}
+
+/// Builds a compact transcript of events to feed into the tool-less compaction summarizer.
+pub fn render_events_for_compaction(events: &[ThreadEvent], max_chars: usize) -> String {
+    let window = active_event_window(events);
+    let mut lines = Vec::new();
+    for ev in window {
+        match ev {
+            ThreadEvent::Compacted { summary, .. } => {
+                lines.push(format!("PREVIOUS SUMMARY:\n{summary}"));
+            }
+            ThreadEvent::UserMessage { content, .. } => {
+                lines.push(format!(
+                    "USER: {}",
+                    truncate_head_tail(content, 600, "trimmed")
+                ));
+            }
+            ThreadEvent::AssistantMessage { content, .. } => {
+                lines.push(format!(
+                    "ASSISTANT: {}",
+                    truncate_head_tail(content, 600, "trimmed")
+                ));
+            }
+            ThreadEvent::ToolInvoked { call, .. } => {
+                lines.push(format!(
+                    "TOOL CALL {}({})",
+                    call.name,
+                    truncate_head_tail(&call.arguments_json, 240, "args")
+                ));
+            }
+            ThreadEvent::ToolCompleted { result, .. } => {
+                let tag = if result.is_error { "ERROR" } else { "OK" };
+                lines.push(format!(
+                    "TOOL RESULT {} [{}]: {}",
+                    result.name,
+                    tag,
+                    truncate_head_tail(&result.output, 360, "output")
+                ));
+            }
+        }
+    }
+    let joined = lines.join("\n\n");
+    truncate_head_tail(&joined, max_chars, "earlier transcript omitted")
+}
+
+/// Deterministic working-set summary fallback used if the LLM summarization call fails.
+pub fn build_deterministic_compaction_summary(events: &[ThreadEvent]) -> String {
+    let window = active_event_window(events);
+    let mut prev_summary: Option<&str> = None;
+    let mut user_goals: Vec<String> = Vec::new();
+    let mut modified_files: Vec<String> = Vec::new();
+    let mut modified_seen: HashSet<String> = HashSet::new();
+    let mut read_files: Vec<String> = Vec::new();
+    let mut read_seen: HashSet<String> = HashSet::new();
+    let mut commands: Vec<String> = Vec::new();
+    let mut last_assistant: Option<String> = None;
+
+    for ev in window {
+        match ev {
+            ThreadEvent::Compacted { summary, .. } => prev_summary = Some(summary.as_str()),
+            ThreadEvent::UserMessage { content, .. } => {
+                let first = content.trim();
+                if !first.is_empty() {
+                    user_goals.push(truncate_head_tail(first, 240, "trimmed"));
+                }
+            }
+            ThreadEvent::ToolInvoked { call, .. } => {
+                let args: Value = serde_json::from_str(&call.arguments_json).unwrap_or(Value::Null);
+                match call.name.as_str() {
+                    "edit_file" | "write_file" => {
+                        if let Some(p) = args.get("path").and_then(Value::as_str)
+                            && modified_seen.insert(p.to_string())
+                        {
+                            modified_files.push(p.to_string());
+                        }
+                    }
+                    "read_file" => {
+                        if let Some(p) = args.get("path").and_then(Value::as_str)
+                            && read_seen.insert(p.to_string())
+                        {
+                            read_files.push(p.to_string());
+                        }
+                    }
+                    "run_command" => {
+                        if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+                            commands.push(truncate_head_tail(cmd, 120, "cmd"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ThreadEvent::AssistantMessage { content, .. } => {
+                let t = content.trim();
+                if !t.is_empty() {
+                    last_assistant = Some(truncate_head_tail(t, 400, "trimmed"));
+                }
+            }
+            ThreadEvent::ToolCompleted { .. } => {}
+        }
+    }
+
+    let mut sections = Vec::new();
+    if let Some(prev) = prev_summary {
+        sections.push(format!(
+            "Prior summary:\n{}",
+            truncate_head_tail(prev, 800, "trimmed")
+        ));
+    }
+    if !user_goals.is_empty() {
+        let recent: Vec<String> = user_goals.into_iter().rev().take(3).rev().collect();
+        sections.push(format!("User requests:\n- {}", recent.join("\n- ")));
+    }
+    if !modified_files.is_empty() {
+        sections.push(format!("Files modified: {}", modified_files.join(", ")));
+    }
+    if !read_files.is_empty() {
+        let sample: Vec<String> = read_files.into_iter().take(12).collect();
+        sections.push(format!("Files inspected: {}", sample.join(", ")));
+    }
+    if !commands.is_empty() {
+        let recent: Vec<String> = commands.into_iter().rev().take(5).rev().collect();
+        sections.push(format!("Recent commands:\n- {}", recent.join("\n- ")));
+    }
+    if let Some(asst) = last_assistant {
+        sections.push(format!("Latest assistant conclusion:\n{asst}"));
+    }
+    if sections.is_empty() {
+        "Earlier conversation context was compacted to fit the model context window.".into()
+    } else {
+        sections.join("\n\n")
+    }
+}
+
+/// Extract unique `@session:<id_or_hex_prefix>` references from text (works both with
+/// whitespace separation and adjacent to CJK/punctuation).
+pub fn extract_session_refs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = b"@session:";
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let start = i + needle.len();
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_hexdigit() || bytes[end] == b'-')
+                && end - start < 36
+            {
+                end += 1;
+            }
+            let raw = lower[start..end].trim_end_matches('-');
+            if raw.len() >= 6 && seen.insert(raw.to_string()) {
+                out.push(raw.to_string());
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Converts persisted Thread events into protocol-safe, budget-bounded messages:
+/// - Starts from the latest `ThreadEvent::Compacted` checkpoint (frozen prefix for cache hits).
+/// - Injects any resolved `@session:<id>` context blocks cleanly as `ModelRole::System`.
+/// - Tags multi-whale authors only when >1 distinct author participates in the thread.
+/// - Preserves `reasoning_content` within the active turn; strips old reasoning.
+/// - Repairs orphaned `ToolInvoked` entries with synthetic error tool results (`is_error: true`).
+/// - Propagates `ToolResult.is_error` onto `InferenceMessage`.
+/// - Keeps raw base64 images only on the latest 2 user turns.
+/// - Deduplicates superseded reads/listings, head+tail prunes older tool outputs (including within
+///   the active turn), and enforces the hard invariant `estimate_messages_tokens <= budget_tokens`.
+pub fn events_to_messages(
+    events: &[ThreadEvent],
+    current_turn_id: TurnId,
+    budget_tokens: usize,
+) -> Vec<InferenceMessage> {
+    events_to_messages_with_refs(events, current_turn_id, &[], budget_tokens)
+}
+
+pub fn events_to_messages_with_refs(
+    events: &[ThreadEvent],
+    current_turn_id: TurnId,
+    referenced_sessions: &[String],
+    budget_tokens: usize,
+) -> Vec<InferenceMessage> {
+    let window = active_event_window(events);
+    let mut out = Vec::with_capacity(referenced_sessions.len() + window.len());
+    for block in referenced_sessions {
+        out.push(InferenceMessage::text(ModelRole::System, block.clone()));
+    }
+    out.extend(map_events_to_raw_messages(window, current_turn_id));
+    fit_messages_to_budget(out, budget_tokens)
+}
+
+fn map_events_to_raw_messages(
+    window: &[ThreadEvent],
+    current_turn_id: TurnId,
+) -> Vec<InferenceMessage> {
+    let distinct_authors: HashSet<&str> = window
+        .iter()
+        .filter_map(|e| match e {
+            ThreadEvent::UserMessage { author, .. } => Some(author.0.as_str()),
+            _ => None,
+        })
+        .collect();
+    let multi_author = distinct_authors.len() > 1;
+
+    let mut out: Vec<InferenceMessage> = Vec::new();
+    let mut pending_calls: Vec<ToolCall> = Vec::new();
+    let mut pending_brief: Option<String> = None;
+    let mut pending_reasoning: Option<String> = None;
+    let mut pending_turn: Option<TurnId> = None;
+    let mut awaiting_tool_ids: Vec<String> = Vec::new();
+
+    let close_orphans = |out: &mut Vec<InferenceMessage>, awaiting: &mut Vec<String>| {
+        for missing_id in awaiting.drain(..) {
+            out.push(InferenceMessage::tool_result(
+                missing_id,
+                "[interrupted: tool execution did not complete]",
+                true,
+            ));
+        }
+    };
+
+    let flush_calls = |out: &mut Vec<InferenceMessage>,
+                       pending: &mut Vec<ToolCall>,
+                       brief: &mut Option<String>,
+                       reasoning: &mut Option<String>,
+                       p_turn: &mut Option<TurnId>,
+                       awaiting: &mut Vec<String>| {
+        if !pending.is_empty() {
+            close_orphans(out, awaiting);
+            let keep_reasoning = *p_turn == Some(current_turn_id);
+            let rc = if keep_reasoning {
+                Some(reasoning.take().unwrap_or_default())
+            } else {
+                reasoning.take();
+                None
+            };
+            let calls = std::mem::take(pending);
+            awaiting.extend(calls.iter().map(|c| c.id.clone()));
+            out.push(InferenceMessage {
+                role: ModelRole::Assistant,
+                content: brief.take().unwrap_or_default(),
+                images: vec![],
+                reasoning_content: rc,
+                tool_call_id: None,
+                tool_calls: calls,
+                is_error: false,
+            });
+            *p_turn = None;
+        }
+    };
+
+    for ev in window {
+        match ev {
+            ThreadEvent::Compacted { summary, .. } => {
+                flush_calls(
+                    &mut out,
+                    &mut pending_calls,
+                    &mut pending_brief,
+                    &mut pending_reasoning,
+                    &mut pending_turn,
+                    &mut awaiting_tool_ids,
+                );
+                close_orphans(&mut out, &mut awaiting_tool_ids);
+                out.push(InferenceMessage::text(
+                    ModelRole::System,
+                    format!("[Compacted conversation summary]\n{summary}"),
+                ));
+            }
+            ThreadEvent::ToolInvoked {
+                turn_id,
+                call,
+                brief,
+                reasoning_content,
+                ..
+            } => {
+                if pending_turn.is_some() && pending_turn != Some(*turn_id) {
+                    flush_calls(
+                        &mut out,
+                        &mut pending_calls,
+                        &mut pending_brief,
+                        &mut pending_reasoning,
+                        &mut pending_turn,
+                        &mut awaiting_tool_ids,
+                    );
+                }
+                pending_turn = Some(*turn_id);
+                if pending_brief.is_none() && brief.is_some() {
+                    pending_brief = brief.clone();
+                }
+                if pending_reasoning.is_none() && reasoning_content.is_some() {
+                    pending_reasoning = reasoning_content.clone();
+                }
+                pending_calls.push(call.clone());
+            }
+            ThreadEvent::ToolCompleted { result, .. } => {
+                flush_calls(
+                    &mut out,
+                    &mut pending_calls,
+                    &mut pending_brief,
+                    &mut pending_reasoning,
+                    &mut pending_turn,
+                    &mut awaiting_tool_ids,
+                );
+                if let Some(pos) = awaiting_tool_ids
+                    .iter()
+                    .position(|id| id == &result.tool_call_id)
+                {
+                    awaiting_tool_ids.remove(pos);
+                    out.push(InferenceMessage::tool_result(
+                        result.tool_call_id.clone(),
+                        result.output.clone(),
+                        result.is_error,
+                    ));
+                }
+            }
+            ThreadEvent::UserMessage {
+                author,
+                content,
+                images,
+                ..
+            } => {
+                flush_calls(
+                    &mut out,
+                    &mut pending_calls,
+                    &mut pending_brief,
+                    &mut pending_reasoning,
+                    &mut pending_turn,
+                    &mut awaiting_tool_ids,
+                );
+                close_orphans(&mut out, &mut awaiting_tool_ids);
+                let text = if multi_author {
+                    format!("[from {}]\n{}", author.0, content)
+                } else {
+                    content.clone()
+                };
+                out.push(InferenceMessage {
+                    role: ModelRole::User,
+                    content: text,
+                    images: images.clone(),
+                    reasoning_content: None,
+                    tool_call_id: None,
+                    tool_calls: vec![],
+                    is_error: false,
+                });
+            }
+            ThreadEvent::AssistantMessage { content, .. } => {
+                flush_calls(
+                    &mut out,
+                    &mut pending_calls,
+                    &mut pending_brief,
+                    &mut pending_reasoning,
+                    &mut pending_turn,
+                    &mut awaiting_tool_ids,
+                );
+                close_orphans(&mut out, &mut awaiting_tool_ids);
+                out.push(InferenceMessage::text(
+                    ModelRole::Assistant,
+                    content.clone(),
+                ));
+            }
+        }
+    }
+    flush_calls(
+        &mut out,
+        &mut pending_calls,
+        &mut pending_brief,
+        &mut pending_reasoning,
+        &mut pending_turn,
+        &mut awaiting_tool_ids,
+    );
+    close_orphans(&mut out, &mut awaiting_tool_ids);
+
+    // Strip raw base64 images from older turns (keep only the latest 2 user turns).
+    let mut seen_user_turns = 0usize;
+    for msg in out.iter_mut().rev() {
+        if msg.role == ModelRole::User {
+            seen_user_turns += 1;
+            if seen_user_turns > 2 && !msg.images.is_empty() {
+                let n = msg.images.len();
+                msg.images.clear();
+                let note = format!(
+                    "[attached {n} earlier image{}]",
+                    if n == 1 { "" } else { "s" }
+                );
+                if msg.content.trim().is_empty() {
+                    msg.content = note;
+                } else {
+                    msg.content = format!("{}\n{note}", msg.content);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Clone)]
+struct ToolCallMeta {
+    name: String,
+    path: String,
+    exact_key: String,
+}
+
+fn extract_tool_call_meta(call: &ToolCall) -> Option<ToolCallMeta> {
+    let args: Value = serde_json::from_str(&call.arguments_json).ok()?;
+    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+    let norm_path = path.trim_start_matches("./").to_string();
+    match call.name.as_str() {
+        "read_file" if !norm_path.is_empty() => {
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(0);
+            Some(ToolCallMeta {
+                name: call.name.clone(),
+                exact_key: format!("{norm_path}:{offset}:{limit}"),
+                path: norm_path,
+            })
+        }
+        "edit_file" | "write_file" if !norm_path.is_empty() => Some(ToolCallMeta {
+            name: call.name.clone(),
+            exact_key: norm_path.clone(),
+            path: norm_path,
+        }),
+        "list_dir" | "find_files" => {
+            let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+            Some(ToolCallMeta {
+                name: call.name.clone(),
+                exact_key: format!("{norm_path}:{pattern}"),
+                path: if norm_path.is_empty() {
+                    ".".into()
+                } else {
+                    norm_path
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Replaces superseded `read_file`/`list_dir`/`find_files` results (duplicate reads or reads
+/// invalidated by a subsequent `edit_file`/`write_file` on the same path) with concise pointers.
+fn deduplicate_superseded_tool_results(msgs: &mut [InferenceMessage]) {
+    let mut call_meta: HashMap<String, ToolCallMeta> = HashMap::new();
+    for msg in msgs.iter() {
+        if msg.role == ModelRole::Assistant {
+            for tc in &msg.tool_calls {
+                if let Some(meta) = extract_tool_call_meta(tc) {
+                    call_meta.insert(tc.id.clone(), meta);
+                }
+            }
+        }
+    }
+    if call_meta.is_empty() {
+        return;
+    }
+
+    let mut seen_exact: HashSet<(String, String)> = HashSet::new();
+    let mut modified_paths: HashSet<String> = HashSet::new();
+
+    for msg in msgs.iter_mut().rev() {
+        if msg.role != ModelRole::Tool {
+            continue;
+        }
+        let Some(id) = msg.tool_call_id.as_deref() else {
+            continue;
+        };
+        let Some(meta) = call_meta.get(id) else {
+            continue;
+        };
+        match meta.name.as_str() {
+            "edit_file" | "write_file" => {
+                if !msg.is_error {
+                    modified_paths.insert(meta.path.clone());
+                }
+            }
+            "read_file" => {
+                if modified_paths.contains(&meta.path) {
+                    msg.content = format!(
+                        "[superseded: {} was modified later in this conversation]",
+                        meta.path
+                    );
+                } else if !seen_exact.insert((meta.name.clone(), meta.exact_key.clone())) {
+                    msg.content = format!("[superseded: {} was read again later]", meta.path);
+                }
+            }
+            "list_dir" | "find_files"
+                if !seen_exact.insert((meta.name.clone(), meta.exact_key.clone())) =>
+            {
+                msg.content = format!(
+                    "[superseded: {} on {} was run again later]",
+                    meta.name, meta.path
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// UTF-8 safe head + tail truncation that preserves both headers and trailing errors/summaries.
+pub fn truncate_head_tail(s: &str, max_chars: usize, label: &str) -> String {
+    let total_chars = s.chars().count();
+    if total_chars <= max_chars || max_chars < 24 {
+        if total_chars <= max_chars {
+            return s.to_string();
+        }
+        return s.chars().take(max_chars).collect();
+    }
+    let head_len = (max_chars * 3) / 5;
+    let tail_len = max_chars.saturating_sub(head_len);
+    let head: String = s.chars().take(head_len).collect();
+    let tail: String = s
+        .chars()
+        .skip(total_chars.saturating_sub(tail_len))
+        .collect();
+    format!("{head}\n... [{label}: {} bytes] ...\n{tail}", s.len())
+}
+
+/// Multi-pass budget enforcer with a hard post-condition `estimate_messages_tokens <= budget_tokens`.
+pub fn fit_messages_to_budget(
+    mut msgs: Vec<InferenceMessage>,
+    budget_tokens: usize,
+) -> Vec<InferenceMessage> {
+    if estimate_messages_tokens(&msgs) <= budget_tokens {
+        return msgs;
+    }
+
+    // Pass 1: semantic deduplication & stale read invalidation across the whole active window.
+    deduplicate_superseded_tool_results(&mut msgs);
+    if estimate_messages_tokens(&msgs) <= budget_tokens {
+        return msgs;
+    }
+
+    // Pass 2: head+tail compact verbose tool outputs older than the latest K verbatim tool results
+    // (this also compacts earlier steps inside a long active turn!).
+    let tool_indices: Vec<usize> = msgs
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == ModelRole::Tool)
+        .map(|(i, _)| i)
+        .collect();
+    let protect_count = tool_indices.len().min(RECENT_TOOL_RESULTS_VERBATIM);
+    let prune_upto = tool_indices.len().saturating_sub(protect_count);
+    for &idx in &tool_indices[..prune_upto] {
+        if msgs[idx].content.chars().count() > 420 {
+            msgs[idx].content =
+                truncate_head_tail(&msgs[idx].content, 320, "compacted earlier tool output");
+        }
+    }
+    if estimate_messages_tokens(&msgs) <= budget_tokens {
+        return msgs;
+    }
+
+    // Pass 3: drop oldest turns on User boundaries (never splitting tool_calls/tool_result pairs,
+    // never injecting fake User placeholders — uses ModelRole::System instead).
+    let mut system_msgs: Vec<InferenceMessage> = Vec::new();
+    let mut turn_slices: Vec<Vec<InferenceMessage>> = Vec::new();
+    for m in msgs {
+        if m.role == ModelRole::System && turn_slices.is_empty() {
+            system_msgs.push(m);
+        } else if m.role == ModelRole::User || turn_slices.is_empty() {
+            turn_slices.push(vec![m]);
+        } else {
+            turn_slices.last_mut().unwrap().push(m);
+        }
+    }
+
+    let mut result = if turn_slices.len() > 1 {
+        let last_turn = turn_slices.pop().unwrap();
+        let sys_cost = estimate_messages_tokens(&system_msgs);
+        let note_msg = InferenceMessage::text(
+            ModelRole::System,
+            "[Earlier conversation turns omitted to fit context window]",
+        );
+        let mut used =
+            sys_cost + estimate_messages_tokens(&last_turn) + estimate_message_tokens(&note_msg);
+        let mut kept_older: Vec<Vec<InferenceMessage>> = Vec::new();
+        for turn in turn_slices.into_iter().rev() {
+            let cost = estimate_messages_tokens(&turn);
+            if used + cost <= budget_tokens {
+                used += cost;
+                kept_older.push(turn);
+            } else {
+                break;
+            }
+        }
+        kept_older.reverse();
+
+        let mut out = system_msgs;
+        out.push(note_msg);
+        for t in kept_older {
+            out.extend(t);
+        }
+        out.extend(last_turn);
+        out
+    } else {
+        let mut out = system_msgs;
+        for t in turn_slices {
+            out.extend(t);
+        }
+        out
+    };
+
+    if estimate_messages_tokens(&result) <= budget_tokens {
+        return result;
+    }
+
+    // Pass 4: Hard budget invariant enforcement (handles giant single turns or tiny model windows).
+    enforce_hard_budget(&mut result, budget_tokens);
+    result
+}
+
+/// Guarantees `estimate_messages_tokens(msgs) <= budget_tokens` without ever breaking
+/// `tool_calls` / `tool_result` protocol pairing.
+fn enforce_hard_budget(msgs: &mut Vec<InferenceMessage>, budget_tokens: usize) {
+    // 4a. Shrink remaining tool outputs (oldest first, including recent tail).
+    for target_chars in [160usize, 64] {
+        for idx in 0..msgs.len() {
+            if estimate_messages_tokens(msgs) <= budget_tokens {
+                return;
+            }
+            if msgs[idx].role == ModelRole::Tool && msgs[idx].content.chars().count() > target_chars
+            {
+                msgs[idx].content =
+                    truncate_head_tail(&msgs[idx].content, target_chars, "truncated");
+            }
+        }
+    }
+
+    // 4b. Drop oldest complete (Assistant[tool_calls] + matching Tool*) groups inside a massive turn.
+    let mut dropped_step = false;
+    while estimate_messages_tokens(msgs) > budget_tokens {
+        // Find the first Assistant message with tool_calls followed by its Tool results, while
+        // always keeping the very last tool step intact if possible.
+        let step_ranges: Vec<(usize, usize)> = find_tool_step_ranges(msgs);
+        if step_ranges.len() <= 1 {
+            break;
+        }
+        let (start, end) = step_ranges[0];
+        msgs.drain(start..end);
+        dropped_step = true;
+    }
+    if dropped_step {
+        let insert_at = msgs
+            .iter()
+            .position(|m| m.role != ModelRole::System)
+            .unwrap_or(0);
+        msgs.insert(
+            insert_at,
+            InferenceMessage::text(
+                ModelRole::System,
+                "[Earlier tool steps in this turn omitted to fit context window]",
+            ),
+        );
+    }
+
+    if estimate_messages_tokens(msgs) <= budget_tokens {
+        return;
+    }
+
+    // 4c. Last-resort truncation of oversized individual message contents (largest first)
+    // and dropping images if even a single message exceeds the budget.
+    for _ in 0..8 {
+        let cur = estimate_messages_tokens(msgs);
+        if cur <= budget_tokens {
+            return;
+        }
+        let excess = cur - budget_tokens;
+        // Drop raw images first if still over budget.
+        if let Some(m) = msgs.iter_mut().find(|m| !m.images.is_empty()) {
+            let n = m.images.len();
+            m.images.clear();
+            m.content
+                .push_str(&format!("\n[omitted {n} image(s) to fit context window]"));
+            continue;
+        }
+        // Strip reasoning_content on non-final messages if present.
+        if let Some(m) = msgs
+            .iter_mut()
+            .find(|m| m.reasoning_content.as_ref().is_some_and(|r| !r.is_empty()))
+        {
+            m.reasoning_content = Some(String::new());
+            continue;
+        }
+        // Shrink the largest message's content proportionally.
+        let Some((idx, _)) = msgs.iter().enumerate().max_by_key(|(_, m)| m.content.len()) else {
+            break;
+        };
+        let len_chars = msgs[idx].content.chars().count();
+        if len_chars <= 32 {
+            break;
+        }
+        let cut_chars = (excess * 3).max(len_chars / 3);
+        let new_chars = len_chars.saturating_sub(cut_chars).max(24);
+        msgs[idx].content = truncate_head_tail(&msgs[idx].content, new_chars, "truncated");
+    }
+}
+
+fn find_tool_step_ranges(msgs: &[InferenceMessage]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < msgs.len() {
+        if msgs[i].role == ModelRole::Assistant && !msgs[i].tool_calls.is_empty() {
+            let start = i;
+            i += 1;
+            while i < msgs.len() && msgs[i].role == ModelRole::Tool {
+                i += 1;
+            }
+            ranges.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}

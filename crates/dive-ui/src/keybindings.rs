@@ -192,9 +192,8 @@ pub fn keystroke_from_key_down(ev: &KeyDownEvent) -> Option<String> {
     }
 
     let mods = ks.modifiers;
-    let is_function_key = key.starts_with('f')
-        && key.len() >= 2
-        && key[1..].chars().all(|c| c.is_ascii_digit());
+    let is_function_key =
+        key.starts_with('f') && key.len() >= 2 && key[1..].chars().all(|c| c.is_ascii_digit());
     // Require at least one non-shift modifier (unless function key) so normal typing isn't stolen.
     if !mods.platform && !mods.control && !mods.alt && !is_function_key {
         return None;
@@ -257,12 +256,18 @@ mod tests {
         assert!(!store.has_any_custom());
 
         store.set_binding(KeybindingAction::ToggleTerminal, "cmd-shift-t".into());
-        assert_eq!(store.binding(KeybindingAction::ToggleTerminal), "cmd-shift-t");
+        assert_eq!(
+            store.binding(KeybindingAction::ToggleTerminal),
+            "cmd-shift-t"
+        );
         assert!(store.is_customized(KeybindingAction::ToggleTerminal));
 
         // Assigning the same key to another action clears the old conflicting override.
         store.set_binding(KeybindingAction::ToggleSidePanel, "cmd-shift-t".into());
-        assert_eq!(store.binding(KeybindingAction::ToggleSidePanel), "cmd-shift-t");
+        assert_eq!(
+            store.binding(KeybindingAction::ToggleSidePanel),
+            "cmd-shift-t"
+        );
         assert_eq!(store.binding(KeybindingAction::ToggleTerminal), "cmd-j");
 
         // Reload from disk.

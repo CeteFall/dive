@@ -6,15 +6,19 @@ use dive_proto::{
     IslandEndpoint, LocalIpcRequest, LocalIpcResponse, OceanId, OceanInvite, ProviderProtocol,
     RolePreset, RpcRequest, WhaleId, builtin_provider_presets, find_provider_preset,
 };
-use dive_server::ipc::{call_local_ipc, spawn_ipc_server};
+use dive_server::ipc::{call_local_ipc, spawn_ipc_server_with_shared_network};
 use dive_server::{DeepSeekConfig, WhaleDaemon, WhaleServerConfig, open_default_store};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "dive", version, about = "DeepSeek-native multiplayer Ocean harness")]
+#[command(
+    name = "dive",
+    version,
+    about = "DeepSeek-native multiplayer Ocean harness"
+)]
 struct Cli {
     /// Directory for persistent Whale identity key, SQLite store, and IPC socket.
     #[arg(long, global = true, default_value = ".dive")]
@@ -256,21 +260,45 @@ async fn main() -> Result<()> {
                 runtime_config_path: Some(cli.data_dir.join("runtime.json")),
             };
             let daemon = Arc::new(WhaleDaemon::new(keypair, config, store));
-            let net = Arc::new(
-                daemon
-                    .start_network(parsed_islands, islands.is_empty(), false)
-                    .await?,
-            );
-            let ipc_handle = spawn_ipc_server(sock.clone(), daemon.clone(), Some(net.clone()))?;
+            let shared_net = Arc::new(RwLock::new(None));
+            // Bind local IPC immediately so dive-ui loads sessions in milliseconds while
+            // Iroh P2P/relay discovery finishes asynchronously in the background.
+            let ipc_handle = spawn_ipc_server_with_shared_network(
+                sock.clone(),
+                daemon.clone(),
+                shared_net.clone(),
+            )?;
 
-            println!("Whale online: {}", net.whale_id());
+            let daemon_net = daemon.clone();
+            let shared_net_bg = shared_net.clone();
+            let allow_default_relays = islands.is_empty();
+            tokio::spawn(async move {
+                match daemon_net
+                    .start_network(parsed_islands, allow_default_relays, false)
+                    .await
+                {
+                    Ok(net) => {
+                        println!("Whale online: {}", net.whale_id());
+                        if let Ok(mut guard) = shared_net_bg.write() {
+                            *guard = Some(Arc::new(net));
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "background Ocean mesh failed to bind");
+                    }
+                }
+            });
+
             println!("Local IPC:    {}", sock.display());
             println!("Press Ctrl-C to surface and shut down.");
             tokio::signal::ctrl_c().await?;
 
             ipc_handle.abort();
             let _ = std::fs::remove_file(&sock);
-            if let Ok(owned_net) = Arc::try_unwrap(net) {
+            let net_opt = shared_net.write().ok().and_then(|mut g| g.take());
+            if let Some(net) = net_opt
+                && let Ok(owned_net) = Arc::try_unwrap(net)
+            {
                 owned_net.shutdown().await?;
             }
         }
@@ -362,10 +390,7 @@ async fn main() -> Result<()> {
         Commands::Providers { action } => match action {
             ProviderCommands::Presets => {
                 for preset in builtin_provider_presets() {
-                    let env_hint = preset
-                        .env_var
-                        .as_deref()
-                        .unwrap_or("none (local/optional)");
+                    let env_hint = preset.env_var.as_deref().unwrap_or("none (local/optional)");
                     println!(
                         "{:<12}  {:<20}  [{:<13}]  {}",
                         preset.id,
@@ -504,7 +529,8 @@ async fn main() -> Result<()> {
                 let LocalIpcResponse::RuntimeSettings(snap) = settings else {
                     bail!("unexpected response fetching runtime settings: {settings:?}");
                 };
-                let Some(provider) = snap.providers.into_iter().find(|p| p.id == provider_id) else {
+                let Some(provider) = snap.providers.into_iter().find(|p| p.id == provider_id)
+                else {
                     bail!("provider `{provider_id}` not found");
                 };
                 let resp = call_local_ipc(
@@ -520,11 +546,9 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
             ProviderCommands::Remove { provider_id } => {
-                let resp = call_local_ipc(
-                    &sock,
-                    &LocalIpcRequest::DeleteProvider { id: provider_id },
-                )
-                .await?;
+                let resp =
+                    call_local_ipc(&sock, &LocalIpcRequest::DeleteProvider { id: provider_id })
+                        .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         },
@@ -542,21 +566,20 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Status => {
-            if sock.exists() {
-                if let Ok(LocalIpcResponse::Status {
+            if sock.exists()
+                && let Ok(LocalIpcResponse::Status {
                     profile,
                     islands,
                     direct_addrs,
                 }) = call_local_ipc(&sock, &LocalIpcRequest::Status).await
-                {
-                    println!("Dive Whale Daemon (ONLINE)");
-                    println!("  Name:      {}", profile.display_name);
-                    println!("  WhaleId:   {}", profile.whale_id);
-                    println!("  Inference: {}", profile.offers_inference);
-                    println!("  Islands:   {}", islands.len());
-                    println!("  Addrs:     {:?}", direct_addrs);
-                    return Ok(());
-                }
+            {
+                println!("Dive Whale Daemon (ONLINE)");
+                println!("  Name:      {}", profile.display_name);
+                println!("  WhaleId:   {}", profile.whale_id);
+                println!("  Inference: {}", profile.offers_inference);
+                println!("  Islands:   {}", islands.len());
+                println!("  Addrs:     {:?}", direct_addrs);
+                return Ok(());
             }
             println!(
                 "Dive v{} — DeepSeek-native multiplayer Ocean harness (daemon offline)",
