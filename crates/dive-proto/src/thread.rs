@@ -86,6 +86,37 @@ pub struct TokenUsage {
     pub duration_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentRunStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Live & persisted status snapshot of a delegated subagent execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentActivity {
+    pub subagent_id: String,
+    pub child_thread_id: ThreadId,
+    pub task: String,
+    pub mode: String,
+    #[serde(default)]
+    pub background: bool,
+    pub status: SubagentRunStatus,
+    #[serde(default)]
+    pub steps: usize,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Structured append-only event stream for a Thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -137,6 +168,13 @@ pub enum ThreadEvent {
         estimated_tokens_before: u64,
         #[serde(default)]
         estimated_tokens_after: u64,
+        timestamp: DateTime<Utc>,
+    },
+    /// Lifecycle snapshot for a delegated subagent (ignored during LLM prompt replay so it
+    /// never pollutes the parent KV context, while enabling UI status & transcript drill-down).
+    SubagentUpdated {
+        thread_id: ThreadId,
+        activity: SubagentActivity,
         timestamp: DateTime<Utc>,
     },
 }

@@ -248,6 +248,7 @@ pub fn render_events_for_compaction(events: &[ThreadEvent], max_chars: usize) ->
                     truncate_head_tail(&result.output, 360, "output")
                 ));
             }
+            ThreadEvent::SubagentUpdated { .. } => {}
         }
     }
     let joined = lines.join("\n\n");
@@ -317,7 +318,7 @@ pub fn build_deterministic_compaction_summary(events: &[ThreadEvent]) -> String 
                     last_assistant = Some(truncate_head_tail(t, 400, "trimmed"));
                 }
             }
-            ThreadEvent::ToolCompleted { .. } => {}
+            ThreadEvent::ToolCompleted { .. } | ThreadEvent::SubagentUpdated { .. } => {}
         }
     }
 
@@ -767,6 +768,7 @@ fn map_events_to_raw_messages(
                     content.clone(),
                 ));
             }
+            ThreadEvent::SubagentUpdated { .. } => {}
         }
     }
     flush_calls(

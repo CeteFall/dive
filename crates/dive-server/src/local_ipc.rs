@@ -185,6 +185,40 @@ impl WhaleDaemon {
                 active_model.clone(),
                 effort,
             );
+            subagents.set_parent_store(self.store.clone());
+            {
+                let tx_sub = tx.clone();
+                let store_sub = self.store.clone();
+                let seen_started = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<
+                    String,
+                >::new()));
+                subagents.set_observer(Arc::new(move |activity| {
+                    let is_terminal =
+                        !matches!(activity.status, dive_proto::SubagentRunStatus::Running);
+                    let first_start = !is_terminal
+                        && seen_started
+                            .lock()
+                            .map(|mut s| s.insert(activity.subagent_id.clone()))
+                            .unwrap_or(false);
+                    if first_start || is_terminal {
+                        let _ = store_sub.append_event(
+                            thread_id,
+                            &ThreadEvent::SubagentUpdated {
+                                thread_id,
+                                activity: activity.clone(),
+                                timestamp: chrono::Utc::now(),
+                            },
+                        );
+                    }
+                    let _ = tx_sub.send(LocalIpcResponse::StreamChunk {
+                        thread_id,
+                        chunk: TurnStreamChunk::SubagentUpdated(activity),
+                    });
+                }));
+            }
+            if let Ok(mut map) = self.active_subagents.lock() {
+                map.insert(thread_id, subagents.clone());
+            }
             let harness = Arc::new(
                 HarnessEngine::new(
                     llm,
@@ -246,6 +280,9 @@ impl WhaleDaemon {
             )
             .await
             .map_err(|e| e.to_string());
+        if let Ok(mut map) = self.active_subagents.lock() {
+            map.remove(&thread_id);
+        }
         self.set_local_activity(WhaleActivity::Idle, Some("Ready".into()));
 
         if let Some(handle) = title_task {
@@ -379,6 +416,21 @@ impl WhaleDaemon {
                 Ok(answer) => LocalIpcResponse::TurnCompleted { thread_id, answer },
                 Err(message) => err_resp("HARNESS_ERROR", message),
             },
+            LocalIpcRequest::CancelSubagent {
+                thread_id,
+                subagent_id,
+            } => {
+                let cancelled = self
+                    .active_subagents
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&thread_id).cloned())
+                    .is_some_and(|reg| reg.cancel_by_id(&subagent_id));
+                LocalIpcResponse::SubagentCancelled {
+                    subagent_id,
+                    cancelled,
+                }
+            }
             LocalIpcRequest::GrantPeer {
                 peer,
                 role,

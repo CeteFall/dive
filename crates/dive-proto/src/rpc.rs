@@ -3,8 +3,8 @@ use crate::identity::{IslandEndpoint, OceanId, WhaleId, WhaleProfile};
 use crate::presence::{PresenceEvent, WhaleActivity};
 use crate::runtime::{ProviderProtocol, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode};
 use crate::thread::{
-    ImageAttachment, ModelRole, ThreadEvent, ThreadId, ThreadSummary, TokenUsage, ToolCall,
-    ToolResult,
+    ImageAttachment, ModelRole, SubagentActivity, ThreadEvent, ThreadId, ThreadSummary, TokenUsage,
+    ToolCall, ToolResult,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -177,6 +177,10 @@ pub enum LocalIpcRequest {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageAttachment>,
     },
+    CancelSubagent {
+        thread_id: ThreadId,
+        subagent_id: String,
+    },
     GrantPeer {
         peer: WhaleId,
         role: RolePreset,
@@ -269,6 +273,7 @@ pub enum TurnStreamChunk {
     ToolInvoked(ToolCall),
     ToolCompleted(ToolResult),
     Usage(TokenUsage),
+    SubagentUpdated(SubagentActivity),
     TitleGenerating,
     TitleUpdated(ThreadSummary),
 }
@@ -292,6 +297,10 @@ pub enum LocalIpcResponse {
     TurnCompleted {
         thread_id: ThreadId,
         answer: String,
+    },
+    SubagentCancelled {
+        subagent_id: String,
+        cancelled: bool,
     },
     Peers(Vec<CapabilityGrant>),
     Presence(Vec<PresenceEvent>),

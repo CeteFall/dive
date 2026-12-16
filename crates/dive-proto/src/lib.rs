@@ -18,6 +18,6 @@ pub use runtime::{
     find_provider_preset,
 };
 pub use thread::{
-    ImageAttachment, ModelRole, ThreadEvent, ThreadId, ThreadSummary, TokenUsage, ToolCall,
-    ToolResult, TurnId,
+    ImageAttachment, ModelRole, SubagentActivity, SubagentRunStatus, ThreadEvent, ThreadId,
+    ThreadSummary, TokenUsage, ToolCall, ToolResult, TurnId,
 };

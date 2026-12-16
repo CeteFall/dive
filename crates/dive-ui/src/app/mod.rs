@@ -19,7 +19,8 @@ use crate::text_input::{
 };
 use dive_proto::{
     ApprovalDecision, ApprovalRequest, CapabilityGrant, IslandEndpoint, PresenceEvent,
-    ProviderProtocol, RuntimeSettingsSnapshot, ThreadEvent, ThreadId, ThreadSummary, WhaleProfile,
+    ProviderProtocol, RuntimeSettingsSnapshot, SubagentActivity, SubagentRunStatus, ThreadEvent,
+    ThreadId, ThreadSummary, WhaleProfile,
 };
 use gpui::{
     App, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, KeyBinding, MouseButton,
@@ -266,7 +267,17 @@ pub struct DiveApp {
     workspace_card_pinned: bool,
     workspace_card_popover_open: bool,
     workspace_scripts_expanded: bool,
+    workspace_tasks_collapsed: bool,
+    workspace_subagents_collapsed: bool,
+    plan_strip_expanded: bool,
     workspace_info: WorkspaceInfo,
+
+    // Subagent transcript drill-down & sibling switcher (DSH-inspired, sidebar stays clean)
+    viewing_subagent: Option<SubagentActivity>,
+    subagent_events: Vec<ThreadEvent>,
+    loading_subagent_events: bool,
+    subagent_switcher_open: bool,
+    last_subagent_poll_at: Option<Instant>,
 
     // Composer autocomplete (@ files, $ skills, / commands)
     composer_trigger: Option<ActiveTrigger>,
@@ -657,7 +668,15 @@ impl DiveApp {
             workspace_card_pinned: true,
             workspace_card_popover_open: false,
             workspace_scripts_expanded: false,
+            workspace_tasks_collapsed: false,
+            workspace_subagents_collapsed: false,
+            plan_strip_expanded: false,
             workspace_info: WorkspaceInfo::initial(),
+            viewing_subagent: None,
+            subagent_events: Vec::new(),
+            loading_subagent_events: false,
+            subagent_switcher_open: false,
+            last_subagent_poll_at: None,
             composer_trigger: None,
             composer_candidates: Vec::new(),
             composer_selected_idx: 0,

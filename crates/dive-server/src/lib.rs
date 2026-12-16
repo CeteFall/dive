@@ -79,6 +79,8 @@ pub struct WhaleDaemon {
     pub(crate) llm: RwLock<Arc<DeepSeekProvider>>,
     pub(crate) harness: RwLock<Arc<HarnessEngine>>,
     pub(crate) jobs: Arc<JobRegistry>,
+    pub(crate) active_subagents:
+        std::sync::Mutex<std::collections::HashMap<ThreadId, Arc<dive_harness::SubagentRegistry>>>,
     pub(crate) thread_locks:
         std::sync::Mutex<std::collections::HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) worktree_root: PathBuf,
@@ -326,6 +328,7 @@ impl WhaleDaemon {
             llm: RwLock::new(llm),
             harness: RwLock::new(harness),
             jobs,
+            active_subagents: std::sync::Mutex::new(std::collections::HashMap::new()),
             thread_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             worktree_root: config.worktree_root,
         }

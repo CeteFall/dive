@@ -6,7 +6,10 @@ use crate::{CancelSignal, HarnessEngine, Tool, ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use chrono::Utc;
 use dive_llm::{ModelProvider, ToolSchema};
-use dive_proto::{ReasoningEffort, ThreadId, ThreadSummary, TurnStreamChunk, WhaleId};
+use dive_proto::{
+    ReasoningEffort, SubagentActivity, SubagentRunStatus, ThreadId, ThreadSummary, TurnStreamChunk,
+    WhaleId,
+};
 use dive_sandbox::{JobRegistry, SandboxPolicy, SandboxRunner};
 use dive_store::{EventStore, SqliteStore};
 use serde_json::{Value, json};
@@ -22,6 +25,8 @@ const MAX_SUBAGENT_RETURN_BYTES: usize = 48_000;
 const DEFAULT_WAIT_SECS: u64 = 60;
 const MAX_WAIT_SECS: u64 = 300;
 
+pub type SubagentObserver = Arc<dyn Fn(SubagentActivity) + Send + Sync>;
+
 #[derive(Debug, Clone)]
 enum SubagentState {
     Running,
@@ -32,6 +37,7 @@ enum SubagentState {
 struct SubagentEntry {
     id: String,
     mode: String,
+    background: bool,
     task_preview: String,
     started_at: Instant,
     steps_seen: Arc<AtomicUsize>,
@@ -42,17 +48,55 @@ struct SubagentEntry {
     notified_done: AtomicBool,
 }
 
-/// Registry tracking background subagents spawned during a parent agent session.
+/// Registry tracking subagents spawned during a parent agent session.
 /// Dropping the registry automatically signals cancellation to all still-running child agents.
 #[derive(Default)]
 pub struct SubagentRegistry {
     next_id: AtomicU64,
     entries: Mutex<HashMap<String, Arc<SubagentEntry>>>,
+    observer: Mutex<Option<SubagentObserver>>,
+    parent_store: Mutex<Option<Arc<dyn EventStore>>>,
 }
 
 impl SubagentRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach a live observer invoked whenever any subagent starts, progresses, or finishes.
+    pub fn set_observer(&self, observer: SubagentObserver) {
+        if let Ok(mut guard) = self.observer.lock() {
+            *guard = Some(observer);
+        }
+    }
+
+    /// Attach the parent session's persistent `EventStore` so child subagent transcripts are
+    /// persisted under their own `child_thread_id` (without polluting top-level `threads`).
+    pub fn set_parent_store(&self, store: Arc<dyn EventStore>) {
+        if let Ok(mut guard) = self.parent_store.lock() {
+            *guard = Some(store);
+        }
+    }
+
+    fn parent_store(&self) -> Option<Arc<dyn EventStore>> {
+        self.parent_store.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn emit(&self, activity: SubagentActivity) {
+        let obs = self.observer.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = obs {
+            cb(activity);
+        }
+    }
+
+    /// Request cancellation of a running subagent by its ID (e.g. `sub-1`).
+    pub fn cancel_by_id(&self, id: &str) -> bool {
+        let Some(entry) = self.get(id) else {
+            return false;
+        };
+        entry.notified_done.store(true, Ordering::Release);
+        entry.cancel.cancel();
+        true
     }
 
     fn alloc_id(&self) -> String {
@@ -85,6 +129,9 @@ impl SubagentRegistry {
     pub fn take_completed_notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
         for item in self.list() {
+            if !item.background {
+                continue;
+            }
             let st = item
                 .state
                 .lock()
@@ -134,6 +181,29 @@ fn truncate_subagent_body(answer: String) -> String {
         )
     } else {
         answer
+    }
+}
+
+fn summarize_subagent_tool_call(call: &dive_proto::ToolCall) -> String {
+    let v: Value = serde_json::from_str(&call.arguments_json).unwrap_or(Value::Null);
+    let detail = match call.name.as_str() {
+        "read_file" | "write_file" | "edit_file" => v["path"].as_str().unwrap_or(""),
+        "search_text" => v["query"].as_str().unwrap_or(""),
+        "find_files" => v["pattern"].as_str().unwrap_or(""),
+        "run_command" => v["command"]
+            .as_str()
+            .or_else(|| v["program"].as_str())
+            .unwrap_or(""),
+        "web_search" => v["query"].as_str().unwrap_or(""),
+        "web_fetch" => v["url"].as_str().unwrap_or(""),
+        _ => "",
+    };
+    let clipped = preview_task(detail);
+    if clipped.is_empty() {
+        call.name.clone()
+    } else {
+        let short: String = clipped.chars().take(48).collect();
+        format!("{}: {short}", call.name)
     }
 }
 
@@ -227,14 +297,19 @@ impl SubagentTool {
             policy.clone()
         };
 
-        let store = Arc::new(
-            SqliteStore::open_in_memory()
-                .map_err(|e| format!("failed to create ephemeral subagent store: {e}"))?,
-        );
         let thread_id = ThreadId::new();
-        let now = Utc::now();
-        store
-            .upsert_thread(&ThreadSummary {
+        let store: Arc<dyn EventStore> = if let Some(parent_store) = self.registry.parent_store() {
+            // Write child events directly into the parent store under `thread_id` without
+            // inserting a top-level `threads` row so the main sidebar stays clean while
+            // subagent transcripts remain persisted and inspectable via `GetThreadEvents`.
+            parent_store
+        } else {
+            let mem = Arc::new(
+                SqliteStore::open_in_memory()
+                    .map_err(|e| format!("failed to create ephemeral subagent store: {e}"))?,
+            );
+            let now = Utc::now();
+            mem.upsert_thread(&ThreadSummary {
                 id: thread_id,
                 title: "subagent".into(),
                 worktree: Some(policy.worktree_root.display().to_string()),
@@ -245,6 +320,8 @@ impl SubagentTool {
                 updated_at: now,
             })
             .map_err(|e| format!("failed to initialize ephemeral subagent thread: {e}"))?;
+            mem
+        };
 
         let system_prompt = format!(
             "You are a focused Dive subagent running in `{mode}` mode.\n\
@@ -401,34 +478,69 @@ impl Tool for SubagentTool {
         let (child_engine, thread_id, child_policy) =
             self.build_child_engine(ctx.policy, mode, max_steps, effort)?;
 
+        let id = self.registry.alloc_id();
         let steps_seen = Arc::new(AtomicUsize::new(0));
         let out_tokens = Arc::new(AtomicU64::new(0));
+        let cancel = CancelSignal::new();
+        let done = Arc::new(Notify::new());
+        let state = Arc::new(Mutex::new(SubagentState::Running));
+        let started_at = Instant::now();
+        let task_preview = preview_task(&task);
+        let entry = Arc::new(SubagentEntry {
+            id: id.clone(),
+            mode: mode.to_string(),
+            background: run_in_background,
+            task_preview: task_preview.clone(),
+            started_at,
+            steps_seen: steps_seen.clone(),
+            out_tokens: out_tokens.clone(),
+            cancel: cancel.clone(),
+            done: done.clone(),
+            state: state.clone(),
+            notified_done: AtomicBool::new(!run_in_background),
+        });
+        self.registry.insert(entry.clone());
+
+        let make_snapshot = |status: SubagentRunStatus,
+                             last_activity: Option<String>,
+                             error: Option<String>,
+                             steps: usize,
+                             tokens: u64,
+                             elapsed_ms: u64| SubagentActivity {
+            subagent_id: id.clone(),
+            child_thread_id: thread_id,
+            task: task_preview.clone(),
+            mode: mode.to_string(),
+            background: run_in_background,
+            status,
+            steps,
+            completion_tokens: tokens,
+            elapsed_ms,
+            last_activity,
+            error,
+        };
+
+        self.registry.emit(make_snapshot(
+            SubagentRunStatus::Running,
+            Some("Starting…".into()),
+            None,
+            0,
+            0,
+            0,
+        ));
 
         if run_in_background {
-            let id = self.registry.alloc_id();
-            let cancel = CancelSignal::new();
-            let done = Arc::new(Notify::new());
-            let state = Arc::new(Mutex::new(SubagentState::Running));
-            let entry = Arc::new(SubagentEntry {
-                id: id.clone(),
-                mode: mode.to_string(),
-                task_preview: preview_task(&task),
-                started_at: Instant::now(),
-                steps_seen: steps_seen.clone(),
-                out_tokens: out_tokens.clone(),
-                cancel: cancel.clone(),
-                done: done.clone(),
-                state: state.clone(),
-                notified_done: AtomicBool::new(false),
-            });
-            self.registry.insert(entry.clone());
-
-            let started_at = entry.started_at;
             let mode_owned = mode.to_string();
             let sub_id = id.clone();
+            let reg_bg = self.registry.clone();
+            let task_prev_bg = task_preview.clone();
             tokio::spawn(async move {
                 let steps_cb = steps_seen.clone();
                 let tokens_cb = out_tokens.clone();
+                let reg_cb = reg_bg.clone();
+                let sub_id_cb = sub_id.clone();
+                let mode_cb = mode_owned.clone();
+                let task_cb = task_prev_bg.clone();
                 let res = child_engine
                     .run_turn_cancellable(
                         thread_id,
@@ -438,40 +550,91 @@ impl Tool for SubagentTool {
                         &child_policy,
                         None,
                         Some(&cancel),
-                        &move |chunk| match chunk {
-                            TurnStreamChunk::StepStarted { step } => {
-                                steps_cb.fetch_max(step + 1, Ordering::Relaxed);
-                            }
-                            TurnStreamChunk::Usage(u) => {
-                                tokens_cb.fetch_add(u.completion_tokens, Ordering::Relaxed);
-                            }
-                            _ => {}
+                        &move |chunk| {
+                            let activity_label = match chunk {
+                                TurnStreamChunk::StepStarted { step } => {
+                                    steps_cb.fetch_max(step + 1, Ordering::Relaxed);
+                                    Some(format!("Step {}", step + 1))
+                                }
+                                TurnStreamChunk::ToolInvoked(ref call) => {
+                                    Some(summarize_subagent_tool_call(call))
+                                }
+                                TurnStreamChunk::Usage(u) => {
+                                    tokens_cb.fetch_add(u.completion_tokens, Ordering::Relaxed);
+                                    None
+                                }
+                                _ => return,
+                            };
+                            reg_cb.emit(SubagentActivity {
+                                subagent_id: sub_id_cb.clone(),
+                                child_thread_id: thread_id,
+                                task: task_cb.clone(),
+                                mode: mode_cb.clone(),
+                                background: true,
+                                status: SubagentRunStatus::Running,
+                                steps: steps_cb.load(Ordering::Relaxed),
+                                completion_tokens: tokens_cb.load(Ordering::Relaxed),
+                                elapsed_ms: started_at.elapsed().as_millis() as u64,
+                                last_activity: activity_label,
+                                error: None,
+                            });
                         },
                     )
                     .await;
-                let elapsed_secs = started_at.elapsed().as_secs_f64();
-                let next_state = match res {
+                let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                let elapsed_secs = elapsed_ms as f64 / 1000.0;
+                let steps = steps_seen.load(Ordering::Relaxed);
+                let completion_tokens = out_tokens.load(Ordering::Relaxed);
+                let was_cancelled = cancel.is_cancelled();
+                let (next_state, final_status, err_text) = match res {
                     Ok(answer) => {
-                        let steps = steps_seen.load(Ordering::Relaxed);
-                        let completion_tokens = out_tokens.load(Ordering::Relaxed);
                         let body = truncate_subagent_body(answer);
-                        SubagentState::Completed {
-                            output: format!(
-                                "[subagent {sub_id} ({mode_owned}) completed in {steps} step(s), {completion_tokens} output tokens, {elapsed_secs:.1}s]\n{body}"
-                            ),
-                            elapsed_secs,
-                        }
+                        (
+                            SubagentState::Completed {
+                                output: format!(
+                                    "[subagent {sub_id} ({mode_owned}) completed in {steps} step(s), {completion_tokens} output tokens, {elapsed_secs:.1}s]\n{body}"
+                                ),
+                                elapsed_secs,
+                            },
+                            SubagentRunStatus::Completed,
+                            None,
+                        )
                     }
-                    Err(e) => SubagentState::Failed {
-                        error: format!(
-                            "[subagent {sub_id} ({mode_owned}) failed after {elapsed_secs:.1}s]: {e}"
-                        ),
-                        elapsed_secs,
-                    },
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let st = if was_cancelled || msg.contains("cancelled") {
+                            SubagentRunStatus::Cancelled
+                        } else {
+                            SubagentRunStatus::Failed
+                        };
+                        (
+                            SubagentState::Failed {
+                                error: format!(
+                                    "[subagent {sub_id} ({mode_owned}) failed after {elapsed_secs:.1}s]: {msg}"
+                                ),
+                                elapsed_secs,
+                            },
+                            st,
+                            Some(msg),
+                        )
+                    }
                 };
                 if let Ok(mut guard) = state.lock() {
                     *guard = next_state;
                 }
+                reg_bg.emit(SubagentActivity {
+                    subagent_id: sub_id,
+                    child_thread_id: thread_id,
+                    task: task_prev_bg,
+                    mode: mode_owned,
+                    background: true,
+                    status: final_status,
+                    steps,
+                    completion_tokens,
+                    elapsed_ms,
+                    last_activity: None,
+                    error: err_text,
+                });
                 done.notify_waiters();
             });
 
@@ -483,34 +646,103 @@ impl Tool for SubagentTool {
 
         let steps_cb = steps_seen.clone();
         let tokens_cb = out_tokens.clone();
-        let started_at = Instant::now();
-        let answer = child_engine
-            .run_turn_streaming(
+        let reg_cb = self.registry.clone();
+        let sub_id_cb = id.clone();
+        let mode_cb = mode.to_string();
+        let task_cb = task_preview.clone();
+        let res = child_engine
+            .run_turn_cancellable(
                 thread_id,
                 WhaleId("subagent".into()),
                 task,
+                vec![],
                 &child_policy,
-                &move |chunk| match chunk {
-                    TurnStreamChunk::StepStarted { step } => {
-                        steps_cb.fetch_max(step + 1, Ordering::Relaxed);
-                    }
-                    TurnStreamChunk::Usage(u) => {
-                        tokens_cb.fetch_add(u.completion_tokens, Ordering::Relaxed);
-                    }
-                    _ => {}
+                None,
+                Some(&cancel),
+                &move |chunk| {
+                    let activity_label = match chunk {
+                        TurnStreamChunk::StepStarted { step } => {
+                            steps_cb.fetch_max(step + 1, Ordering::Relaxed);
+                            Some(format!("Step {}", step + 1))
+                        }
+                        TurnStreamChunk::ToolInvoked(ref call) => {
+                            Some(summarize_subagent_tool_call(call))
+                        }
+                        TurnStreamChunk::Usage(u) => {
+                            tokens_cb.fetch_add(u.completion_tokens, Ordering::Relaxed);
+                            None
+                        }
+                        _ => return,
+                    };
+                    reg_cb.emit(SubagentActivity {
+                        subagent_id: sub_id_cb.clone(),
+                        child_thread_id: thread_id,
+                        task: task_cb.clone(),
+                        mode: mode_cb.clone(),
+                        background: false,
+                        status: SubagentRunStatus::Running,
+                        steps: steps_cb.load(Ordering::Relaxed),
+                        completion_tokens: tokens_cb.load(Ordering::Relaxed),
+                        elapsed_ms: started_at.elapsed().as_millis() as u64,
+                        last_activity: activity_label,
+                        error: None,
+                    });
                 },
             )
-            .await
-            .map_err(|e| format!("subagent failed: {e}"))?;
+            .await;
 
+        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+        let elapsed_secs = elapsed_ms as f64 / 1000.0;
         let steps = steps_seen.load(Ordering::Relaxed);
         let completion_tokens = out_tokens.load(Ordering::Relaxed);
-        let elapsed_secs = started_at.elapsed().as_secs_f64();
-        let body = truncate_subagent_body(answer);
-
-        Ok(format!(
-            "[subagent ({mode}) completed in {steps} step(s), {completion_tokens} output tokens, {elapsed_secs:.1}s]\n{body}"
-        ))
+        match res {
+            Ok(answer) => {
+                let body = truncate_subagent_body(answer);
+                let formatted = format!(
+                    "[subagent {id} ({mode}) completed in {steps} step(s), {completion_tokens} output tokens, {elapsed_secs:.1}s]\n{body}"
+                );
+                if let Ok(mut guard) = state.lock() {
+                    *guard = SubagentState::Completed {
+                        output: formatted.clone(),
+                        elapsed_secs,
+                    };
+                }
+                self.registry.emit(make_snapshot(
+                    SubagentRunStatus::Completed,
+                    None,
+                    None,
+                    steps,
+                    completion_tokens,
+                    elapsed_ms,
+                ));
+                done.notify_waiters();
+                Ok(formatted)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let st = if cancel.is_cancelled() || msg.contains("cancelled") {
+                    SubagentRunStatus::Cancelled
+                } else {
+                    SubagentRunStatus::Failed
+                };
+                if let Ok(mut guard) = state.lock() {
+                    *guard = SubagentState::Failed {
+                        error: msg.clone(),
+                        elapsed_secs,
+                    };
+                }
+                self.registry.emit(make_snapshot(
+                    st,
+                    None,
+                    Some(msg.clone()),
+                    steps,
+                    completion_tokens,
+                    elapsed_ms,
+                ));
+                done.notify_waiters();
+                Err(format!("subagent failed: {msg}"))
+            }
+        }
     }
 }
 
@@ -550,7 +782,12 @@ impl Tool for SubagentOutputTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            let items = self.registry.list();
+            let items: Vec<_> = self
+                .registry
+                .list()
+                .into_iter()
+                .filter(|i| i.background)
+                .collect();
             if items.is_empty() {
                 return Ok("No background subagents.".into());
             }

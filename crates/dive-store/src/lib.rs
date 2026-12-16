@@ -338,7 +338,8 @@ impl EventStore for SqliteStore {
                 | ThreadEvent::AssistantMessage { thread_id, .. }
                 | ThreadEvent::ToolInvoked { thread_id, .. }
                 | ThreadEvent::ToolCompleted { thread_id, .. }
-                | ThreadEvent::Compacted { thread_id, .. } => {
+                | ThreadEvent::Compacted { thread_id, .. }
+                | ThreadEvent::SubagentUpdated { thread_id, .. } => {
                     *thread_id = new_id;
                 }
             }
@@ -354,6 +355,31 @@ impl EventStore for SqliteStore {
 
     fn delete_thread(&self, thread_id: ThreadId) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        // Cascade-delete any subagent child transcript rows owned by this parent thread.
+        let child_ids: Vec<String> = {
+            let mut stmt =
+                conn.prepare("SELECT payload_json FROM thread_events WHERE thread_id = ?1")?;
+            let rows =
+                stmt.query_map(params![thread_id.0.to_string()], |r| r.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows.flatten() {
+                if let Ok(ThreadEvent::SubagentUpdated { activity, .. }) =
+                    serde_json::from_str::<ThreadEvent>(&row)
+                {
+                    let cid = activity.child_thread_id.0.to_string();
+                    if !ids.contains(&cid) {
+                        ids.push(cid);
+                    }
+                }
+            }
+            ids
+        };
+        for cid in child_ids {
+            let _ = conn.execute(
+                "DELETE FROM thread_events WHERE thread_id = ?1",
+                params![cid],
+            );
+        }
         conn.execute(
             "DELETE FROM thread_events WHERE thread_id = ?1",
             params![thread_id.0.to_string()],

@@ -404,6 +404,10 @@ impl DiveApp {
 
     pub(super) fn has_active_animations(&self) -> bool {
         self.streaming.is_some()
+            || self
+                .viewing_subagent
+                .as_ref()
+                .is_some_and(|s| s.status == SubagentRunStatus::Running)
             || self.has_fast_ui_animations()
             || (self.side_panel_open
                 && self.side_panel_tab == SidePanelTab::Browser
@@ -506,14 +510,44 @@ impl DiveApp {
         {
             self.copied_message = None;
         }
-        if self.side_panel_open
+        if let Some(browser) = &self.side_browser
+            && self.side_panel_open
             && self.side_panel_tab == SidePanelTab::Browser
-            && let Some(browser) = &self.side_browser
         {
             let next = browser.nav_state();
             if next != self.browser_state {
                 self.browser_state = next;
                 advanced = true;
+            }
+        }
+
+        // Keep inspected subagent metadata synced with live stream updates and periodically
+        // refresh its child transcript while it is still running.
+        if let Some(viewing_id) = self
+            .viewing_subagent
+            .as_ref()
+            .map(|s| s.subagent_id.clone())
+            && let Some(updated) = self
+                .active_session_subagents()
+                .into_iter()
+                .find(|s| s.subagent_id == viewing_id)
+        {
+            let became_terminal = self
+                .viewing_subagent
+                .as_ref()
+                .is_some_and(|prev| prev.status == SubagentRunStatus::Running)
+                && updated.status != SubagentRunStatus::Running;
+            if self.viewing_subagent.as_ref() != Some(&updated) {
+                self.viewing_subagent = Some(updated.clone());
+                advanced = true;
+            }
+            if became_terminal
+                || (updated.status == SubagentRunStatus::Running
+                    && self
+                        .last_subagent_poll_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200)))
+            {
+                self.refresh_subagent_events(cx);
             }
         }
         advanced
@@ -870,8 +904,13 @@ impl DiveApp {
         } else if self.project_menu_open {
             self.project_menu_open = false;
             self.project_menu_opened_at = None;
+        } else if self.subagent_switcher_open {
+            self.subagent_switcher_open = false;
         } else if self.workspace_card_popover_open {
             self.workspace_card_popover_open = false;
+        } else if self.viewing_subagent.is_some() {
+            self.close_subagent_view(cx);
+            return;
         } else if self.renaming_thread.take().is_some() || self.settings_open.take().is_some() {
             self.focus_prompt(w, cx);
         } else if !self.sidebar_search_query.is_empty()
@@ -1209,6 +1248,11 @@ impl DiveApp {
         self.composer_popover = None;
         self.active_thread = Some(thread_id);
         self.loading_thread = Some(thread_id);
+        self.viewing_subagent = None;
+        self.subagent_events.clear();
+        self.loading_subagent_events = false;
+        self.subagent_switcher_open = false;
+        self.last_subagent_poll_at = None;
         self.events.clear();
         self.expanded_items.clear();
         self.expanded_full_items.clear();
@@ -1290,6 +1334,11 @@ impl DiveApp {
         self.project_menu_opened_at = None;
         self.active_thread = None;
         self.loading_thread = None;
+        self.viewing_subagent = None;
+        self.subagent_events.clear();
+        self.loading_subagent_events = false;
+        self.subagent_switcher_open = false;
+        self.last_subagent_poll_at = None;
         self.events.clear();
         self.expanded_items.clear();
         self.expanded_full_items.clear();
@@ -1764,6 +1813,7 @@ impl DiveApp {
             step_briefs: Vec::new(),
             live_tools: Vec::new(),
             live_entries: Vec::new(),
+            live_subagents: Vec::new(),
             next_live_entry_id: 0,
             live_work_expanded: self.appearance.working_expanded(),
             expanded_live_entries: HashSet::new(),
@@ -2766,6 +2816,121 @@ impl DiveApp {
         } else {
             self.threads.insert(0, updated);
         }
+    }
+
+    pub(super) fn active_session_tasks(&self) -> Vec<SessionTaskItem> {
+        let live_tools = self
+            .streaming
+            .as_ref()
+            .filter(|s| self.active_thread == Some(s.thread_id))
+            .map(|s| s.live_tools.as_slice());
+        extract_session_tasks(&self.events, live_tools)
+    }
+
+    pub(super) fn active_session_subagents(&self) -> Vec<SubagentActivity> {
+        let live_subs = self
+            .streaming
+            .as_ref()
+            .filter(|s| self.active_thread == Some(s.thread_id))
+            .map(|s| s.live_subagents.as_slice());
+        extract_session_subagents(&self.events, live_subs)
+    }
+
+    pub(super) fn open_subagent_view(&mut self, sub: SubagentActivity, cx: &mut Context<Self>) {
+        let target_cid = sub.child_thread_id;
+        let same_target = self
+            .viewing_subagent
+            .as_ref()
+            .is_some_and(|cur| cur.child_thread_id == target_cid);
+        self.viewing_subagent = Some(sub);
+        self.subagent_switcher_open = false;
+        self.workspace_card_popover_open = false;
+        if !same_target {
+            self.subagent_events.clear();
+            self.expanded_items.clear();
+            self.expanded_full_items.clear();
+            self.text_selection.clear();
+            self.auto_scroll_pinned = true;
+            self.pending_scroll_to_bottom = true;
+        }
+        self.refresh_subagent_events(cx);
+        self.ensure_anim_loop(cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_subagent_view(&mut self, cx: &mut Context<Self>) {
+        if self.viewing_subagent.is_none() {
+            return;
+        }
+        self.viewing_subagent = None;
+        self.subagent_events.clear();
+        self.loading_subagent_events = false;
+        self.subagent_switcher_open = false;
+        self.last_subagent_poll_at = None;
+        self.expanded_items.clear();
+        self.expanded_full_items.clear();
+        self.text_selection.clear();
+        self.auto_scroll_pinned = true;
+        self.pending_scroll_to_bottom = true;
+        cx.notify();
+    }
+
+    pub(super) fn refresh_subagent_events(&mut self, cx: &mut Context<Self>) {
+        let Some(cid) = self.viewing_subagent.as_ref().map(|s| s.child_thread_id) else {
+            return;
+        };
+        self.loading_subagent_events = self.subagent_events.is_empty();
+        self.last_subagent_poll_at = Some(Instant::now());
+        self.spawn_ipc(
+            LocalIpcRequest::GetThreadEvents { thread_id: cid },
+            move |app, res, cx| {
+                if app
+                    .viewing_subagent
+                    .as_ref()
+                    .is_some_and(|cur| cur.child_thread_id == cid)
+                {
+                    app.loading_subagent_events = false;
+                    if let Ok(LocalIpcResponse::ThreadEvents(events)) = res {
+                        let grew = events.len() > app.subagent_events.len();
+                        app.subagent_events = events;
+                        if grew && app.auto_scroll_pinned {
+                            app.pending_scroll_to_bottom = true;
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn cancel_subagent(&mut self, subagent_id: String, cx: &mut Context<Self>) {
+        let Some(tid) = self.active_thread else {
+            return;
+        };
+        let label = subagent_id.clone();
+        self.spawn_ipc(
+            LocalIpcRequest::CancelSubagent {
+                thread_id: tid,
+                subagent_id,
+            },
+            move |app, res, cx| match res {
+                Ok(LocalIpcResponse::SubagentCancelled {
+                    cancelled: true, ..
+                }) => {
+                    app.show_toast(format!("Stopping subagent {label}…"), false, cx);
+                }
+                Ok(LocalIpcResponse::SubagentCancelled {
+                    cancelled: false, ..
+                }) => {
+                    app.show_toast(format!("Subagent {label} already finished."), false, cx);
+                }
+                Ok(LocalIpcResponse::Error(e)) => app.show_toast(e.message, true, cx),
+                Err(e) => app.show_toast(e, true, cx),
+                _ => {}
+            },
+            cx,
+        );
     }
 
     pub(super) fn replace_thread_summary_animated(

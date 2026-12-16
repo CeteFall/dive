@@ -145,6 +145,7 @@ impl DiveApp {
         let is_actively_working = active_stream_elapsed.is_some();
 
         let theme = self.theme();
+        let viewing_sub = self.viewing_subagent.clone();
         div()
             .relative()
             .flex()
@@ -168,14 +169,26 @@ impl DiveApp {
                 total_work_secs,
                 cx,
             ))
+            .when_some(viewing_sub.clone(), |el, sub| {
+                el.child(self.render_subagent_breadcrumb_bar(&sub, cx))
+            })
             .when_some(self.renaming_thread, |el, _| {
                 el.child(self.render_rename_bar(cx))
             })
             .child(self.render_conversation_column(cx))
-            .child(self.render_composer(in_no_project, cx))
+            .child(if let Some(sub) = viewing_sub {
+                self.render_subagent_readonly_footer(&sub, cx)
+                    .into_any_element()
+            } else {
+                self.render_composer(in_no_project, cx).into_any_element()
+            })
             .when(self.terminal_open, |el| {
                 el.child(self.render_bottom_terminal_panel(cx))
             })
+            .when(
+                self.subagent_switcher_open && self.viewing_subagent.is_some(),
+                |el| el.child(self.render_subagent_switcher_popover(cx)),
+            )
             .when_some(self.toast.clone(), |el, (msg, is_err)| {
                 el.child(self.render_toast_banner(msg, is_err, cx))
             })
@@ -313,13 +326,126 @@ impl DiveApp {
                         )
                     }),
             )
-            .child(
+            .child({
+                let tasks = self.active_session_tasks();
+                let tasks_done = tasks.iter().filter(|t| t.status == "completed").count();
+                let tasks_total = tasks.len();
+                let show_tasks_pill = tasks_total > 0 && tasks_done < tasks_total;
+                let subagents = self.active_session_subagents();
+                let running_subs = subagents
+                    .iter()
+                    .filter(|s| s.status == dive_proto::SubagentRunStatus::Running)
+                    .count();
+                let first_sub_target = subagents
+                    .iter()
+                    .find(|s| s.status == dive_proto::SubagentRunStatus::Running)
+                    .or_else(|| subagents.last())
+                    .cloned();
+                let spin_rad =
+                    (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
+
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .flex_shrink_0()
                     .gap_1()
+                    .when(show_tasks_pill, |el| {
+                        let expanded = self.plan_strip_expanded;
+                        el.child(
+                            div()
+                                .id("topbar-tasks-pill")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if expanded {
+                                    rgb(theme.row_active)
+                                } else {
+                                    rgb(theme.surface)
+                                })
+                                .border_1()
+                                .border_color(rgb(theme.border_subtle))
+                                .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.plan_strip_expanded = !this.plan_strip_expanded;
+                                        cx.notify();
+                                    }),
+                                )
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.text_muted))
+                                .child(icon(Icon::CircleCheck, 11.0, theme.accent))
+                                .child(format!("{tasks_done}/{tasks_total}")),
+                        )
+                    })
+                    .when_some(first_sub_target, |el, target_sub| {
+                        let count = subagents.len();
+                        let label = if running_subs > 0 {
+                            format!("{running_subs} active")
+                        } else if count == 1 {
+                            "1 subagent".to_string()
+                        } else {
+                            format!("{count} subagents")
+                        };
+                        let active_view = self.viewing_subagent.is_some();
+                        el.child(
+                            div()
+                                .id("topbar-subagents-pill")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if running_subs > 0 || active_view {
+                                    rgb(theme.accent_surface)
+                                } else {
+                                    rgb(theme.surface)
+                                })
+                                .border_1()
+                                .border_color(if running_subs > 0 || active_view {
+                                    rgb(theme.border_strong)
+                                } else {
+                                    rgb(theme.border_subtle)
+                                })
+                                .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if this.viewing_subagent.is_some() {
+                                            this.subagent_switcher_open =
+                                                !this.subagent_switcher_open;
+                                            cx.notify();
+                                        } else {
+                                            this.open_subagent_view(target_sub.clone(), cx);
+                                        }
+                                    }),
+                                )
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if running_subs > 0 || active_view {
+                                    rgb(theme.accent)
+                                } else {
+                                    rgb(theme.text_muted)
+                                })
+                                .child(if running_subs > 0 {
+                                    icon_rotated(Icon::Loader, 11.0, theme.accent, spin_rad)
+                                        .into_any_element()
+                                } else {
+                                    icon(Icon::Sparkles, 11.0, theme.accent).into_any_element()
+                                })
+                                .child(label),
+                        )
+                    })
                     .when(is_actively_working || total_work_secs >= 1.0, |el| {
                         let work_label = if is_actively_working {
                             format!("Working {}", format_elapsed_compact(total_work_secs))
@@ -453,8 +579,8 @@ impl DiveApp {
                                     theme.text_muted
                                 },
                             )),
-                    ),
-            )
+                    )
+            })
     }
 
     fn render_rename_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -571,6 +697,642 @@ impl DiveApp {
             )
     }
 
+    fn render_subagent_breadcrumb_bar(
+        &self,
+        sub: &dive_proto::SubagentActivity,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme();
+        let siblings = self.active_session_subagents();
+        let has_siblings = siblings.len() > 1;
+        let is_running = sub.status == dive_proto::SubagentRunStatus::Running;
+        let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
+        let (status_col, status_bg) = match sub.status {
+            dive_proto::SubagentRunStatus::Running => (theme.accent, theme.accent_surface),
+            dive_proto::SubagentRunStatus::Completed => (theme.success, theme.surface_raised),
+            dive_proto::SubagentRunStatus::Failed => (theme.error, theme.error_surface),
+            dive_proto::SubagentRunStatus::Cancelled => (theme.text_muted, theme.surface_raised),
+        };
+        let mut stats = Vec::new();
+        if sub.steps > 0 {
+            stats.push(format!(
+                "{} {}",
+                sub.steps,
+                if sub.steps == 1 { "step" } else { "steps" }
+            ));
+        }
+        if sub.completion_tokens > 0 {
+            stats.push(format!(
+                "{} tok",
+                format_compact_tokens(sub.completion_tokens)
+            ));
+        }
+        if sub.elapsed_ms > 0 || !is_running {
+            stats.push(format_subagent_elapsed_ms(sub.elapsed_ms));
+        }
+        let stats_text = stats.join(" · ");
+        let cancel_id = sub.subagent_id.clone();
+
+        div()
+            .h(px(38.0))
+            .flex_shrink_0()
+            .w_full()
+            .px_4()
+            .bg(rgb(theme.surface))
+            .border_b_1()
+            .border_color(rgb(theme.border_subtle))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("subagent-bc-back")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.close_subagent_view(cx)),
+                            )
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_muted))
+                            .child(icon(Icon::ArrowLeft, 12.0, theme.text_muted))
+                            .child("Main Session"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(theme.text_faint))
+                            .child("/"),
+                    )
+                    .child(
+                        div()
+                            .id("subagent-bc-switcher")
+                            .min_w_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if self.subagent_switcher_open {
+                                rgb(theme.row_active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.subagent_switcher_open = !this.subagent_switcher_open;
+                                    cx.notify();
+                                }),
+                            )
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(icon(Icon::Sparkles, 12.0, theme.accent))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text))
+                                    .child(sub.subagent_id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(format!("· {}", sub.task)),
+                            )
+                            .when(has_siblings, |el| {
+                                el.child(icon(Icon::ChevronDown, 11.0, theme.text_faint))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .when(!stats_text.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme.text_faint))
+                                .child(stats_text),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(rgb(status_bg))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(status_col))
+                            .when(is_running, |el| {
+                                el.child(icon_rotated(Icon::Loader, 10.5, status_col, spin_rad))
+                            })
+                            .child(subagent_status_label(sub.status)),
+                    )
+                    .child(
+                        icon_btn_hover("subagent-bc-refresh", 24.0, theme.row_hover)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.refresh_subagent_events(cx)),
+                            )
+                            .child(icon(Icon::RefreshCw, 12.0, theme.text_muted)),
+                    )
+                    .when(is_running, |el| {
+                        el.child(
+                            div()
+                                .id("subagent-bc-stop")
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgb(theme.error_surface))
+                                .hover(move |s| s.opacity(0.85))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.cancel_subagent(cancel_id.clone(), cx);
+                                    }),
+                                )
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.error))
+                                .child(icon(Icon::Square, 8.5, theme.error))
+                                .child("Stop"),
+                        )
+                    }),
+            )
+    }
+
+    fn render_subagent_switcher_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let siblings = self.active_session_subagents();
+        let current_cid = self.viewing_subagent.as_ref().map(|s| s.child_thread_id);
+        let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
+
+        let mut list = div()
+            .id("subagent-switcher-card")
+            .occlude()
+            .w(px(340.0))
+            .max_h(px(320.0))
+            .overflow_y_scroll()
+            .p_1p5()
+            .rounded_xl()
+            .bg(rgb(theme.surface_overlay))
+            .border_1()
+            .border_color(rgb(theme.border_strong))
+            .shadow_xl()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("subagent-sw-main")
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.close_subagent_view(cx)),
+                    )
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text))
+                    .child(icon(Icon::ArrowLeft, 12.0, theme.text_muted))
+                    .child("Return to Main Session"),
+            )
+            .child(
+                div()
+                    .my_1()
+                    .h(px(1.0))
+                    .w_full()
+                    .bg(rgb(theme.border_subtle)),
+            );
+
+        for sub in siblings {
+            let sel = current_cid == Some(sub.child_thread_id);
+            let is_running = sub.status == dive_proto::SubagentRunStatus::Running;
+            let status_ic = match sub.status {
+                dive_proto::SubagentRunStatus::Running => {
+                    icon_rotated(Icon::Loader, 11.5, theme.accent, spin_rad).into_any_element()
+                }
+                dive_proto::SubagentRunStatus::Completed => {
+                    icon(Icon::CircleCheck, 11.5, theme.success).into_any_element()
+                }
+                dive_proto::SubagentRunStatus::Failed => {
+                    icon(Icon::AlertTriangle, 11.5, theme.error).into_any_element()
+                }
+                dive_proto::SubagentRunStatus::Cancelled => {
+                    icon(Icon::Square, 9.5, theme.text_faint).into_any_element()
+                }
+            };
+            let target = sub.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("sub-sw-{}", sub.subagent_id)))
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .bg(if sel {
+                        rgb(theme.row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_subagent_view(target.clone(), cx);
+                        }),
+                    )
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(status_ic)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.text))
+                                            .child(sub.subagent_id.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(rgb(theme.surface_raised))
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(theme.text_muted))
+                                            .child(sub.mode.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(if is_running {
+                                        rgb(theme.accent)
+                                    } else {
+                                        rgb(theme.text_faint)
+                                    })
+                                    .child(format!(
+                                        "{} steps · {}",
+                                        sub.steps,
+                                        format_subagent_elapsed_ms(sub.elapsed_ms)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(sub.task.clone()),
+                    ),
+            );
+        }
+
+        div()
+            .id("subagent-switcher-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.subagent_switcher_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(div().absolute().top(px(86.0)).left(px(140.0)).child(list))
+    }
+
+    fn render_subagent_readonly_footer(
+        &self,
+        sub: &dive_proto::SubagentActivity,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme();
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .px_6()
+            .py_2p5()
+            .border_t_1()
+            .border_color(rgb(theme.border_subtle))
+            .bg(rgb(theme.canvas))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(780.0))
+                    .px_3()
+                    .py_2()
+                    .rounded_xl()
+                    .bg(rgb(theme.surface))
+                    .border_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .min_w_0()
+                            .gap_2()
+                            .child(icon(Icon::Sparkles, 13.0, theme.accent))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(format!(
+                                        "Inspecting subagent {} ({}) · read-only transcript",
+                                        sub.subagent_id, sub.mode
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("subagent-footer-return")
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(rgb(theme.surface_raised))
+                            .border_1()
+                            .border_color(rgb(theme.border_subtle))
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.close_subagent_view(cx)),
+                            )
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text))
+                            .child(icon(Icon::ArrowLeft, 11.5, theme.text_muted))
+                            .child("Back to session (Esc)"),
+                    ),
+            )
+    }
+
+    fn render_docked_plan_strip(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let tasks = self.active_session_tasks();
+        if tasks.is_empty() {
+            return None;
+        }
+        let done = tasks.iter().filter(|t| t.status == "completed").count();
+        let total = tasks.len();
+        if done == total && !self.plan_strip_expanded {
+            return None;
+        }
+        let theme = self.theme();
+        let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
+        let pct = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+        let active_item = tasks
+            .iter()
+            .find(|t| t.status == "in_progress")
+            .or_else(|| tasks.iter().find(|t| t.status != "completed"));
+        let headline = if let Some(item) = active_item {
+            item.content.clone()
+        } else {
+            format!("All {total} tasks completed")
+        };
+        let is_active = active_item.is_some_and(|i| i.status == "in_progress");
+        let expanded = self.plan_strip_expanded;
+
+        let mut strip = div()
+            .mx_auto()
+            .w_full()
+            .max_w(px(780.0))
+            .min_w_0()
+            .rounded_xl()
+            .bg(rgb(theme.surface))
+            .border_1()
+            .border_color(rgb(theme.border_subtle))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("composer-plan-strip-toggle")
+                    .px_3()
+                    .py_1p5()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.plan_strip_expanded = !this.plan_strip_expanded;
+                            cx.notify();
+                        }),
+                    )
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_2()
+                            .child(if done == total {
+                                icon(Icon::CircleCheck, 13.0, theme.success).into_any_element()
+                            } else if is_active {
+                                icon_rotated(Icon::Loader, 13.0, theme.accent, spin_rad)
+                                    .into_any_element()
+                            } else {
+                                icon(Icon::CircleDashed, 13.0, theme.text_faint).into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if done == total {
+                                        rgb(theme.text_muted)
+                                    } else {
+                                        rgb(theme.text)
+                                    })
+                                    .child(headline),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(44.0))
+                                    .h(px(3.0))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(rgb(theme.surface_raised))
+                                    .child(
+                                        div().h_full().w(gpui::relative(pct)).rounded_full().bg(
+                                            if done == total {
+                                                rgb(theme.success)
+                                            } else {
+                                                rgb(theme.accent)
+                                            },
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if done == total {
+                                        rgb(theme.success)
+                                    } else {
+                                        rgb(theme.text_muted)
+                                    })
+                                    .child(format!("{done}/{total}")),
+                            )
+                            .child(icon(
+                                if expanded {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                12.0,
+                                theme.text_faint,
+                            )),
+                    ),
+            );
+
+        if expanded {
+            let mut body = div()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(theme.border_subtle))
+                .flex()
+                .flex_col()
+                .gap_1();
+            for item in &tasks {
+                let (ic, col, weight) = match item.status.as_str() {
+                    "completed" => (
+                        icon(Icon::CircleCheck, 12.5, theme.success).into_any_element(),
+                        theme.text_faint,
+                        FontWeight::NORMAL,
+                    ),
+                    "in_progress" => (
+                        icon_rotated(Icon::Loader, 12.5, theme.accent, spin_rad).into_any_element(),
+                        theme.text,
+                        FontWeight::MEDIUM,
+                    ),
+                    _ => (
+                        icon(Icon::CircleDashed, 12.5, theme.text_faint).into_any_element(),
+                        theme.text_muted,
+                        FontWeight::NORMAL,
+                    ),
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_2()
+                        .child(div().pt(px(1.5)).flex_shrink_0().child(ic))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(weight)
+                                .text_color(rgb(col))
+                                .child(item.content.clone()),
+                        ),
+                );
+            }
+            strip = strip.child(body);
+        }
+
+        Some(strip.into_any_element())
+    }
+
     fn render_composer(&self, in_no_project: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let active_model = self.runtime_settings.active_model.clone();
@@ -624,7 +1386,10 @@ impl DiveApp {
             .flex()
             .flex_col()
             .items_center()
-            .gap_2()
+            .gap_1p5()
+            .when_some(self.render_docked_plan_strip(cx), |el, strip| {
+                el.child(strip)
+            })
             .child(
                 div()
                     .mx_auto()
@@ -1174,7 +1939,17 @@ impl DiveApp {
             .items_center()
             .gap(row_gap);
 
-        let is_loading = self.active_thread.is_some() && self.loading_thread == self.active_thread;
+        let inspecting_sub = self.viewing_subagent.is_some();
+        let active_events: &[ThreadEvent] = if inspecting_sub {
+            &self.subagent_events
+        } else {
+            &self.events
+        };
+        let is_loading = if inspecting_sub {
+            self.loading_subagent_events
+        } else {
+            self.active_thread.is_some() && self.loading_thread == self.active_thread
+        };
         let mut nav_turns: Vec<(usize, usize, String)> = Vec::new();
         let mut rendered_count = 0usize;
 
@@ -1250,13 +2025,37 @@ impl DiveApp {
                             ),
                     ),
             );
-        } else if self.events.is_empty()
-            && !self
-                .streaming
-                .as_ref()
-                .is_some_and(|s| self.active_thread == Some(s.thread_id))
+        } else if active_events.is_empty()
+            && (inspecting_sub
+                || !self
+                    .streaming
+                    .as_ref()
+                    .is_some_and(|s| self.active_thread == Some(s.thread_id)))
         {
-            if self.active_thread.is_none() {
+            if inspecting_sub {
+                let sub_running = self
+                    .viewing_subagent
+                    .as_ref()
+                    .is_some_and(|s| s.status == dive_proto::SubagentRunStatus::Running);
+                scroll_col = scroll_col.child(
+                    div()
+                        .mt_20()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(Icon::Sparkles, 18.0, theme.accent))
+                        .child(div().text_sm().text_color(rgb(theme.text_muted)).child(
+                            if sub_running {
+                                "Subagent is starting up…"
+                            } else {
+                                "No persisted transcript events for this subagent."
+                            },
+                        )),
+                );
+            } else if self.active_thread.is_none() {
                 let proj_label = self.active_project().map(|p| p.name.clone());
                 let is_no_proj = proj_label.is_none();
                 scroll_col = scroll_col.child(
@@ -1356,16 +2155,20 @@ impl DiveApp {
                 },
             }
 
-            let is_streaming_here = self
-                .streaming
-                .as_ref()
-                .is_some_and(|s| self.active_thread == Some(s.thread_id));
+            let is_streaming_here = !inspecting_sub
+                && self
+                    .streaming
+                    .as_ref()
+                    .is_some_and(|s| self.active_thread == Some(s.thread_id));
             let skip_in_flight_tools_from =
-                compute_active_turn_skip_from(&self.events, is_streaming_here);
+                compute_active_turn_skip_from(active_events, is_streaming_here);
             let mut turn_started_ts: Option<DateTime<Utc>> = None;
 
             let mut feed: Vec<FeedItem<'_>> = Vec::new();
-            for (idx, ev) in self.events.iter().enumerate() {
+            for (idx, ev) in active_events.iter().enumerate() {
+                if matches!(ev, ThreadEvent::SubagentUpdated { .. }) {
+                    continue;
+                }
                 if let Some(skip_from) = skip_in_flight_tools_from
                     && idx >= skip_from
                     && matches!(
@@ -1542,10 +2345,11 @@ impl DiveApp {
                     }
                 }
             }
-            if let Some(stream) = self
-                .streaming
-                .as_ref()
-                .filter(|s| self.active_thread == Some(s.thread_id))
+            if !inspecting_sub
+                && let Some(stream) = self
+                    .streaming
+                    .as_ref()
+                    .filter(|s| self.active_thread == Some(s.thread_id))
             {
                 scroll_col = scroll_col.child(
                     div()
@@ -1556,7 +2360,7 @@ impl DiveApp {
                         .child(self.render_streaming_block(stream, &select_ctx, cx)),
                 );
                 rendered_count += 1;
-            } else if self.sending_prompt {
+            } else if !inspecting_sub && self.sending_prompt {
                 let spin = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
                 scroll_col = scroll_col.child(
                     div()
@@ -2280,6 +3084,249 @@ impl DiveApp {
                         rendered_diff_input = true;
                     }
                 }
+                "todo_write" => {
+                    let items = parse_todo_write_args(&call.arguments_json);
+                    if !items.is_empty() {
+                        let done = items.iter().filter(|i| i.status == "completed").count();
+                        let total = items.len();
+                        let pct = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                        let mut card = div()
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(theme.surface))
+                            .border_1()
+                            .border_color(rgb(theme.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.text_muted))
+                                            .child("Task checklist"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(px(40.0))
+                                                    .h(px(2.5))
+                                                    .rounded_full()
+                                                    .overflow_hidden()
+                                                    .bg(rgb(theme.surface_raised))
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(gpui::relative(pct))
+                                                            .rounded_full()
+                                                            .bg(if done == total {
+                                                                rgb(theme.success)
+                                                            } else {
+                                                                rgb(theme.accent)
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if done == total {
+                                                        rgb(theme.success)
+                                                    } else {
+                                                        rgb(theme.text_muted)
+                                                    })
+                                                    .child(format!("{done}/{total}")),
+                                            ),
+                                    ),
+                            );
+                        for item in &items {
+                            let (ic, col, weight) = match item.status.as_str() {
+                                "completed" => (
+                                    icon(Icon::CircleCheck, 11.5, theme.success).into_any_element(),
+                                    theme.text_faint,
+                                    FontWeight::NORMAL,
+                                ),
+                                "in_progress" => (
+                                    icon(Icon::Loader, 11.5, theme.accent).into_any_element(),
+                                    theme.text,
+                                    FontWeight::MEDIUM,
+                                ),
+                                _ => (
+                                    icon(Icon::CircleDashed, 11.5, theme.text_faint)
+                                        .into_any_element(),
+                                    theme.text_muted,
+                                    FontWeight::NORMAL,
+                                ),
+                            };
+                            card = card.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap_1p5()
+                                    .child(div().pt(px(1.5)).flex_shrink_0().child(ic))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.5))
+                                            .font_weight(weight)
+                                            .text_color(rgb(col))
+                                            .child(item.content.clone()),
+                                    ),
+                            );
+                        }
+                        detail_body = detail_body.child(card);
+                        rendered_diff_input = true;
+                    }
+                }
+                "subagent" | "subagent_output" => {
+                    let matched_sub = {
+                        let subs = self.active_session_subagents();
+                        let explicit_id = parsed_args["subagent_id"].as_str().map(str::to_string);
+                        let out_id = res.and_then(|r| {
+                            r.output
+                                .strip_prefix("[subagent ")
+                                .or_else(|| r.output.strip_prefix("Started background subagent "))
+                                .and_then(|rest| rest.split_whitespace().next())
+                                .filter(|tok| tok.starts_with("sub-"))
+                                .map(str::to_string)
+                        });
+                        let target_id = explicit_id.or(out_id);
+                        if let Some(ref sid) = target_id {
+                            subs.into_iter().find(|s| &s.subagent_id == sid)
+                        } else if let Some(task_arg) = parsed_args["task"].as_str() {
+                            let prefix: String = task_arg.trim().chars().take(40).collect();
+                            subs.into_iter()
+                                .find(|s| !prefix.is_empty() && s.task.starts_with(&prefix))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(sub) = matched_sub {
+                        let open_sub = sub.clone();
+                        let sub_running = sub.status == dive_proto::SubagentRunStatus::Running;
+                        let (st_col, st_bg) = match sub.status {
+                            dive_proto::SubagentRunStatus::Running => {
+                                (theme.accent, theme.accent_surface)
+                            }
+                            dive_proto::SubagentRunStatus::Completed => {
+                                (theme.success, theme.surface_raised)
+                            }
+                            dive_proto::SubagentRunStatus::Failed => {
+                                (theme.error, theme.error_surface)
+                            }
+                            dive_proto::SubagentRunStatus::Cancelled => {
+                                (theme.text_muted, theme.surface_raised)
+                            }
+                        };
+                        let meta = format!(
+                            "{} · {} steps · {} tok · {}",
+                            sub.mode,
+                            sub.steps,
+                            format_compact_tokens(sub.completion_tokens),
+                            format_subagent_elapsed_ms(sub.elapsed_ms)
+                        );
+                        detail_body = detail_body.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(theme.surface))
+                                .border_1()
+                                .border_color(rgb(theme.border_subtle))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .child(icon(Icon::Sparkles, 12.0, theme.accent))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme.text))
+                                                .child(sub.subagent_id.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(0.5))
+                                                .rounded_full()
+                                                .bg(rgb(st_bg))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(st_col))
+                                                .child(if sub_running {
+                                                    "Running"
+                                                } else {
+                                                    subagent_status_label(sub.status)
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(theme.text_faint))
+                                                .child(meta),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{row_id}-inspect-sub")))
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(rgb(theme.surface_raised))
+                                        .border_1()
+                                        .border_color(rgb(theme.border_subtle))
+                                        .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_subagent_view(open_sub.clone(), cx);
+                                            }),
+                                        )
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme.text))
+                                        .child("Inspect")
+                                        .child(icon(Icon::ArrowRight, 10.5, theme.accent)),
+                                ),
+                        );
+                    }
+                }
                 _ => {}
             }
 
@@ -2342,7 +3389,9 @@ impl DiveApp {
                 }
             }
 
-            if let Some(r) = res {
+            if let Some(r) = res
+                && !(call.name == "todo_write" && rendered_diff_input && !r.is_error)
+            {
                 let output_text = if r.output.trim().is_empty() {
                     "(no output)".to_string()
                 } else {
@@ -3666,7 +4715,9 @@ impl DiveApp {
                 };
                 self.wrap_hover_meta(idx, content, *timestamp, false, body, cx)
             }
-            ThreadEvent::ToolInvoked { .. } => div().into_any_element(),
+            ThreadEvent::ToolInvoked { .. } | ThreadEvent::SubagentUpdated { .. } => {
+                div().into_any_element()
+            }
             ThreadEvent::ToolCompleted { result, .. } => div()
                 .w_full()
                 .min_w_0()
@@ -3829,7 +4880,7 @@ fn compute_total_work_secs(events: &[ThreadEvent], active_stream_elapsed: Option
                     flush_turn(&mut turn_start, &mut turn_last_work, &mut total_secs);
                 }
             }
-            ThreadEvent::Compacted { .. } => {}
+            ThreadEvent::Compacted { .. } | ThreadEvent::SubagentUpdated { .. } => {}
         }
     }
     flush_turn(&mut turn_start, &mut turn_last_work, &mut total_secs);
@@ -3945,5 +4996,131 @@ mod tests {
         // Without active stream: turn 1 (45s) + persisted turn 2 work (5s) = 50s.
         let idle_total = compute_total_work_secs(&events, None);
         assert!((idle_total - 50.0).abs() < 0.01, "idle_total={idle_total}");
+    }
+
+    #[test]
+    fn projects_latest_tasks_and_merges_live_subagent_activities() {
+        use crate::app::helpers::{
+            LiveToolEntry, extract_session_subagents, extract_session_tasks,
+        };
+        use dive_proto::{SubagentActivity, SubagentRunStatus};
+
+        let tid = ThreadId::new();
+        let turn = TurnId::new();
+        let now = Utc::now();
+        let child_a = ThreadId::new();
+        let child_b = ThreadId::new();
+
+        let events = vec![
+            ThreadEvent::ToolInvoked {
+                thread_id: tid,
+                turn_id: turn,
+                call: ToolCall {
+                    id: "t1".into(),
+                    name: "todo_write".into(),
+                    arguments_json: r#"{"items":[{"content":"Step A","status":"completed"},{"content":"Step B","status":"in_progress"}]}"#.into(),
+                },
+                brief: None,
+                reasoning_content: None,
+                usage: None,
+                timestamp: now,
+            },
+            // Errored todo_write must be ignored.
+            ThreadEvent::ToolInvoked {
+                thread_id: tid,
+                turn_id: turn,
+                call: ToolCall {
+                    id: "t2".into(),
+                    name: "todo_write".into(),
+                    arguments_json: r#"{"items":[{"content":"Bad","status":"pending"}]}"#.into(),
+                },
+                brief: None,
+                reasoning_content: None,
+                usage: None,
+                timestamp: now,
+            },
+            ThreadEvent::ToolCompleted {
+                thread_id: tid,
+                turn_id: turn,
+                result: ToolResult {
+                    tool_call_id: "t2".into(),
+                    name: "todo_write".into(),
+                    output: "invalid".into(),
+                    is_error: true,
+                },
+                timestamp: now,
+            },
+            ThreadEvent::SubagentUpdated {
+                thread_id: tid,
+                activity: SubagentActivity {
+                    subagent_id: "sub-1".into(),
+                    child_thread_id: child_a,
+                    task: "Inspect ABI".into(),
+                    mode: "read_only".into(),
+                    background: true,
+                    status: SubagentRunStatus::Running,
+                    steps: 1,
+                    completion_tokens: 120,
+                    elapsed_ms: 1500,
+                    last_activity: Some("read_file: abi.rs".into()),
+                    error: None,
+                },
+                timestamp: now,
+            },
+        ];
+
+        // Persisted projection picks t1 and ignores errored t2.
+        let persisted_tasks = extract_session_tasks(&events, None);
+        assert_eq!(persisted_tasks.len(), 2);
+        assert_eq!(persisted_tasks[0].content, "Step A");
+        assert_eq!(persisted_tasks[1].status, "in_progress");
+
+        // Live overlay supersedes persisted tasks cleanly.
+        let live_tools = vec![LiveToolEntry {
+            call: ToolCall {
+                id: "t3".into(),
+                name: "todo_write".into(),
+                arguments_json: r#"{"items":[{"content":"Step A","status":"completed"},{"content":"Step B","status":"completed"}]}"#.into(),
+            },
+            result: None,
+        }];
+        let live_tasks = extract_session_tasks(&events, Some(&live_tools));
+        assert!(live_tasks.iter().all(|t| t.status == "completed"));
+
+        // Live subagent updates overwrite matching IDs in place while preserving order.
+        let live_subs = vec![
+            SubagentActivity {
+                subagent_id: "sub-1".into(),
+                child_thread_id: child_a,
+                task: "Inspect ABI".into(),
+                mode: "read_only".into(),
+                background: true,
+                status: SubagentRunStatus::Completed,
+                steps: 3,
+                completion_tokens: 640,
+                elapsed_ms: 4200,
+                last_activity: None,
+                error: None,
+            },
+            SubagentActivity {
+                subagent_id: "sub-2".into(),
+                child_thread_id: child_b,
+                task: "Build nginx".into(),
+                mode: "workspace".into(),
+                background: true,
+                status: SubagentRunStatus::Running,
+                steps: 2,
+                completion_tokens: 300,
+                elapsed_ms: 2100,
+                last_activity: Some("run_command: make".into()),
+                error: None,
+            },
+        ];
+        let merged = extract_session_subagents(&events, Some(&live_subs));
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].subagent_id, "sub-1");
+        assert_eq!(merged[0].status, SubagentRunStatus::Completed);
+        assert_eq!(merged[0].steps, 3);
+        assert_eq!(merged[1].subagent_id, "sub-2");
     }
 }

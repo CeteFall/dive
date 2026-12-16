@@ -2,8 +2,9 @@ use base64::Engine as _;
 use chrono::{DateTime, Local, Utc};
 use dive_proto::{
     ImageAttachment, ProjectEntry, ProviderCategory, ProviderProfile, ProviderProtocol,
-    ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, ThreadEvent, ThreadId, ThreadSummary,
-    TokenUsage, ToolCall, ToolResult, TurnStreamChunk, WhaleId, find_provider_preset,
+    ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, SubagentActivity, SubagentRunStatus,
+    ThreadEvent, ThreadId, ThreadSummary, TokenUsage, ToolCall, ToolResult, TurnStreamChunk,
+    WhaleId, find_provider_preset,
 };
 use gpui::{Image, ImageFormat};
 use std::collections::{HashMap, HashSet};
@@ -270,6 +271,7 @@ pub struct ActiveStreamState {
     pub step_briefs: Vec<String>,
     pub live_tools: Vec<LiveToolEntry>,
     pub live_entries: Vec<LiveWorkEntry>,
+    pub live_subagents: Vec<SubagentActivity>,
     pub next_live_entry_id: usize,
     pub live_work_expanded: bool,
     pub expanded_live_entries: HashSet<usize>,
@@ -361,6 +363,17 @@ impl ActiveStreamState {
                     self.live_usage.duration_ms += u.duration_ms;
                     if u.prompt_tokens + u.completion_tokens > 0 {
                         self.live_context_tokens = u.prompt_tokens + u.completion_tokens;
+                    }
+                }
+                TurnStreamChunk::SubagentUpdated(act) => {
+                    if let Some(slot) = self
+                        .live_subagents
+                        .iter_mut()
+                        .find(|s| s.subagent_id == act.subagent_id)
+                    {
+                        *slot = act;
+                    } else {
+                        self.live_subagents.push(act);
                     }
                 }
                 TurnStreamChunk::TitleGenerating => title_generating = true,
@@ -586,6 +599,7 @@ pub fn compute_session_telemetry(
                 }
                 prev_was_tool_step = false;
             }
+            ThreadEvent::SubagentUpdated { .. } => {}
         }
     }
 
@@ -1342,5 +1356,136 @@ pub fn format_elapsed_compact(secs: f32) -> String {
         format!("{total}s")
     } else {
         format!("{secs:.1}s")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTaskItem {
+    pub id: String,
+    pub content: String,
+    pub status: String,
+}
+
+pub fn parse_todo_write_args(args_json: &str) -> Vec<SessionTaskItem> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args_json) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.get("items").and_then(|a| a.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let content = item
+                .get("content")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let status = item
+                .get("status")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| matches!(*s, "pending" | "in_progress" | "completed"))
+                .unwrap_or("pending")
+                .to_string();
+            let id = item
+                .get("id")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{}", idx + 1));
+            Some(SessionTaskItem {
+                id,
+                content,
+                status,
+            })
+        })
+        .collect()
+}
+
+/// Projects the latest structured checklist (`todo_write`, last-write-wins) from persisted
+/// thread events overlaid with any live in-flight streaming tool calls.
+pub fn extract_session_tasks(
+    events: &[ThreadEvent],
+    live_tools: Option<&[LiveToolEntry]>,
+) -> Vec<SessionTaskItem> {
+    let mut errored_ids: HashSet<&str> = HashSet::new();
+    for ev in events {
+        if let ThreadEvent::ToolCompleted { result, .. } = ev
+            && result.is_error
+        {
+            errored_ids.insert(result.tool_call_id.as_str());
+        }
+    }
+    let mut latest: Vec<SessionTaskItem> = Vec::new();
+    for ev in events {
+        if let ThreadEvent::ToolInvoked { call, .. } = ev
+            && call.name == "todo_write"
+            && !errored_ids.contains(call.id.as_str())
+        {
+            let parsed = parse_todo_write_args(&call.arguments_json);
+            if !parsed.is_empty() || call.arguments_json.contains("\"items\"") {
+                latest = parsed;
+            }
+        }
+    }
+    if let Some(tools) = live_tools {
+        for entry in tools {
+            if entry.call.name == "todo_write" && !entry.result.as_ref().is_some_and(|r| r.is_error)
+            {
+                let parsed = parse_todo_write_args(&entry.call.arguments_json);
+                if !parsed.is_empty() || entry.call.arguments_json.contains("\"items\"") {
+                    latest = parsed;
+                }
+            }
+        }
+    }
+    latest
+}
+
+/// Projects ordered subagent activity records for the current session by merging persisted
+/// `ThreadEvent::SubagentUpdated` snapshots with live streaming updates (live wins per ID).
+pub fn extract_session_subagents(
+    events: &[ThreadEvent],
+    live_subagents: Option<&[SubagentActivity]>,
+) -> Vec<SubagentActivity> {
+    let mut out: Vec<SubagentActivity> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+
+    for ev in events {
+        if let ThreadEvent::SubagentUpdated { activity, .. } = ev {
+            if let Some(&idx) = index_by_id.get(&activity.subagent_id) {
+                out[idx] = activity.clone();
+            } else {
+                index_by_id.insert(activity.subagent_id.clone(), out.len());
+                out.push(activity.clone());
+            }
+        }
+    }
+    if let Some(live) = live_subagents {
+        for activity in live {
+            if let Some(&idx) = index_by_id.get(&activity.subagent_id) {
+                out[idx] = activity.clone();
+            } else {
+                index_by_id.insert(activity.subagent_id.clone(), out.len());
+                out.push(activity.clone());
+            }
+        }
+    }
+    out
+}
+
+pub fn format_subagent_elapsed_ms(elapsed_ms: u64) -> String {
+    format_elapsed_compact(elapsed_ms as f32 / 1000.0)
+}
+
+pub fn subagent_status_label(status: SubagentRunStatus) -> &'static str {
+    match status {
+        SubagentRunStatus::Running => "Running",
+        SubagentRunStatus::Completed => "Completed",
+        SubagentRunStatus::Failed => "Failed",
+        SubagentRunStatus::Cancelled => "Cancelled",
     }
 }

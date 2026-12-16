@@ -2493,13 +2493,21 @@ mod tests {
         let store = Arc::new(SqliteStore::open_in_memory().unwrap());
         let mut registry = ToolRegistry::new();
         register_default_tools(&mut registry);
-        register_subagent_tool(
+        let sub_reg = register_subagent_tool(
             &mut registry,
             provider.clone(),
             sandbox.clone(),
             "deepseek-flash",
             ReasoningEffort::Medium,
         );
+        sub_reg.set_parent_store(store.clone());
+        let observed = Arc::new(std::sync::Mutex::new(
+            Vec::<dive_proto::SubagentActivity>::new(),
+        ));
+        let obs_cb = observed.clone();
+        sub_reg.set_observer(Arc::new(move |act| {
+            obs_cb.lock().unwrap().push(act);
+        }));
 
         let engine = HarnessEngine::new(
             provider,
@@ -2550,13 +2558,13 @@ mod tests {
             .await;
         assert!(!bg_cancelled);
         assert!(!bg_res[0].0.is_error);
-        assert!(bg_res[0].0.output.contains("sub-1"));
+        assert!(bg_res[0].0.output.contains("sub-3"));
 
         let wait_calls = vec![
             ToolCall {
                 id: "s-wait".into(),
                 name: "subagent_output".into(),
-                arguments_json: r#"{"subagent_id":"sub-1","wait_secs":10}"#.into(),
+                arguments_json: r#"{"subagent_id":"sub-3","wait_secs":10}"#.into(),
             },
             ToolCall {
                 id: "s-list".into(),
@@ -2575,10 +2583,22 @@ mod tests {
                 .output
                 .contains("summary for: inspect virtio spec")
         );
-        assert!(wait_res[1].0.output.contains("sub-1"));
+        assert!(wait_res[1].0.output.contains("sub-3"));
 
-        // Parent store must remain completely untouched by ephemeral subagent runs.
+        // Parent top-level threads table must remain completely untouched, while child transcripts
+        // are persisted under their own child_thread_id and live observer received lifecycle snapshots.
         assert!(store.list_threads().unwrap().is_empty());
+        let snaps = observed.lock().unwrap();
+        assert!(
+            snaps.iter().any(|s| s.subagent_id == "sub-3"
+                && s.status == dive_proto::SubagentRunStatus::Completed)
+        );
+        let sub3_cid = snaps
+            .iter()
+            .find(|s| s.subagent_id == "sub-3")
+            .unwrap()
+            .child_thread_id;
+        assert!(!store.load_events(sub3_cid).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
