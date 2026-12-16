@@ -186,6 +186,7 @@ impl WhaleDaemon {
                 effort,
             );
             subagents.set_parent_store(self.store.clone());
+            subagents.set_host_env(crate::cached_host_environment_summary());
             {
                 let tx_sub = tx.clone();
                 let store_sub = self.store.clone();

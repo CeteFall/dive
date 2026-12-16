@@ -2337,10 +2337,11 @@ impl DiveApp {
                 );
         }
 
-        // Session Tasks section (rendered only when the session has `todo_write` items)
+        // Session Tasks section (rendered only while there are active incomplete `todo_write` items)
         let tasks = self.active_session_tasks();
-        if !tasks.is_empty() {
-            let done = tasks.iter().filter(|t| t.status == "completed").count();
+        let tasks_done = tasks.iter().filter(|t| t.status == "completed").count();
+        if !tasks.is_empty() && tasks_done < tasks.len() {
+            let done = tasks_done;
             let total = tasks.len();
             let pct = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
             let collapsed = self.workspace_tasks_collapsed;

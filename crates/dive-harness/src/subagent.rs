@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-const DEFAULT_SUBAGENT_MAX_STEPS: usize = 24;
-const MAX_SUBAGENT_STEPS: usize = 60;
+const DEFAULT_SUBAGENT_MAX_STEPS: usize = 36;
+const MAX_SUBAGENT_STEPS: usize = 80;
 const MAX_SUBAGENT_RETURN_BYTES: usize = 48_000;
 const DEFAULT_WAIT_SECS: u64 = 60;
 const MAX_WAIT_SECS: u64 = 300;
@@ -56,11 +56,24 @@ pub struct SubagentRegistry {
     entries: Mutex<HashMap<String, Arc<SubagentEntry>>>,
     observer: Mutex<Option<SubagentObserver>>,
     parent_store: Mutex<Option<Arc<dyn EventStore>>>,
+    host_env: Mutex<Option<String>>,
 }
 
 impl SubagentRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach a cached host environment summary injected into child subagent prompts so
+    /// workers know available OS/PATH tools without wasting steps probing.
+    pub fn set_host_env(&self, summary: impl Into<String>) {
+        if let Ok(mut guard) = self.host_env.lock() {
+            *guard = Some(summary.into());
+        }
+    }
+
+    fn host_env(&self) -> Option<String> {
+        self.host_env.lock().ok().and_then(|g| g.clone())
     }
 
     /// Attach a live observer invoked whenever any subagent starts, progresses, or finishes.
@@ -323,11 +336,17 @@ impl SubagentTool {
             mem
         };
 
+        let env_block = self
+            .registry
+            .host_env()
+            .map(|e| format!("\n## Host Environment\n{e}\n"))
+            .unwrap_or_default();
         let system_prompt = format!(
             "You are a focused Dive subagent running in `{mode}` mode.\n\
-             - Active working directory: `{}`\n\
-             - Complete the delegated task autonomously within {max_steps} steps and return a concise, high-signal report with exact file paths, line numbers, symbol names, command results, and concrete conclusions.\n\
-             - Batch independent read-only tool calls in parallel. Do not include filler or restate the prompt.",
+             - Active working directory (default cwd for all tools): `{}`\n\
+             {env_block}\
+             - Complete ONLY the delegated subtask autonomously within {max_steps} steps and stay strictly within the files/scope assigned by the coordinator.\n\
+             - Batch independent read-only calls and disjoint `write_file`/`edit_file` calls in parallel. Keep reasoning concise and return a high-signal report with exact file paths, public interfaces/symbols written, command results, and any caveats.",
             policy.worktree_root.display()
         );
 
@@ -385,10 +404,17 @@ impl Tool for SubagentTool {
         !matches!(args["mode"].as_str(), Some("workspace"))
     }
 
+    fn supports_parallel_batch(&self, _args: &Value) -> bool {
+        // Multiple subagents emitted in the same step ALWAYS execute concurrently (including
+        // `mode: "workspace"` workers assigned disjoint files/subsystems), multiplying effective
+        // LLM decode throughput across workers.
+        true
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "subagent".into(),
-            description: "Delegate a self-contained research, log/disassembly analysis, or independent build/setup subtask to an isolated child agent with its own fresh context window. Set `run_in_background: true` to launch asynchronously and keep coding in parallel (collect results later via `subagent_output`).".into(),
+            description: "Delegate a self-contained subsystem implementation, asset/build prep, or verbose research subtask to an isolated worker agent with its own fresh context window. Multiple `subagent` calls in the SAME step ALWAYS execute concurrently in parallel (both `read_only` and `workspace` modes) — fan out 2-4 workers with disjoint file ownership and explicit interface signatures to multiply speed on large multi-component tasks. Set `run_in_background: true` to keep coding on the main line while a worker runs (collect via `subagent_output`).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -462,15 +488,12 @@ impl Tool for SubagentTool {
                 return Err(format!("invalid reasoning_effort `{other}`"));
             }
             None => {
-                // Step background subagents down one notch by default for faster parallel turnaround.
-                if run_in_background {
-                    match self.default_reasoning_effort {
-                        ReasoningEffort::Max => ReasoningEffort::High,
-                        ReasoningEffort::High => ReasoningEffort::Medium,
-                        other => other,
-                    }
-                } else {
-                    self.default_reasoning_effort
+                // Scoped worker subagents step down one reasoning notch by default for faster
+                // parallel decode turnaround unless the coordinator overrides `reasoning_effort`.
+                match self.default_reasoning_effort {
+                    ReasoningEffort::Max => ReasoningEffort::High,
+                    ReasoningEffort::High => ReasoningEffort::Medium,
+                    other => other,
                 }
             }
         };

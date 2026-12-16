@@ -96,10 +96,15 @@ pub trait Tool: Send + Sync {
     fn is_read_only(&self) -> bool {
         false
     }
-    /// Argument-aware read-only check used by the parallel batch scheduler (e.g. `run_command`
-    /// with `git status` or `rg` is read-only even though the tool itself can run mutating shells).
+    /// Argument-aware read-only check used by SSE speculative prefetch and parallel dedup.
     fn is_read_only_call(&self, _args: &Value) -> bool {
         self.is_read_only()
+    }
+    /// Whether sibling calls in the same tool batch may execute concurrently in parallel.
+    /// Defaults to `is_read_only_call(args)`; `subagent` overrides this to `true` so multiple
+    /// delegated workers (including disjoint `workspace` workers) fan out concurrently.
+    fn supports_parallel_batch(&self, args: &Value) -> bool {
+        self.is_read_only_call(args)
     }
     async fn execute(&self, ctx: &ToolContext<'_>, args: Value) -> Result<String, String>;
 }
@@ -947,7 +952,10 @@ impl HarnessEngine {
                 let args: Value = serde_json::from_str(&c.arguments_json).unwrap_or(Value::Null);
                 let tool = self.registry.get(&c.name);
                 let is_read_only = tool.as_ref().is_some_and(|t| t.is_read_only_call(&args));
-                let disjoint_write_target = if !is_read_only
+                let can_parallel_batch = tool
+                    .as_ref()
+                    .is_some_and(|t| t.supports_parallel_batch(&args));
+                let disjoint_write_target = if !can_parallel_batch
                     && tool.is_some()
                     && matches!(c.name.as_str(), "write_file" | "edit_file")
                 {
@@ -962,6 +970,7 @@ impl HarnessEngine {
                     tool,
                     args,
                     is_read_only,
+                    can_parallel_batch,
                     disjoint_write_target,
                 }
             })
@@ -974,14 +983,16 @@ impl HarnessEngine {
                 return (results, true);
             }
 
-            // Collect a maximal consecutive run of read-only calls.
-            if parsed[cursor].is_read_only {
+            // Collect a maximal consecutive run of parallel-safe calls (read-only tools and
+            // delegated `subagent` workers in either `read_only` or `workspace` mode).
+            if parsed[cursor].can_parallel_batch {
                 let run_start = cursor;
-                while cursor < calls.len() && parsed[cursor].is_read_only {
+                while cursor < calls.len() && parsed[cursor].can_parallel_batch {
                     cursor += 1;
                 }
                 let run_len = cursor - run_start;
                 if run_len >= 2 {
+                    let all_read_only = parsed[run_start..cursor].iter().all(|p| p.is_read_only);
                     let (run_results, cancelled) = self
                         .execute_parallel_run(
                             &calls[run_start..cursor],
@@ -991,7 +1002,7 @@ impl HarnessEngine {
                             cancel,
                             prefetched,
                             on_chunk,
-                            true,
+                            all_read_only,
                         )
                         .await;
                     results.extend(run_results);
@@ -1000,7 +1011,7 @@ impl HarnessEngine {
                     }
                     continue;
                 }
-                // Single read-only call: run directly without JoinSet overhead.
+                // Single parallel-safe call: run directly without JoinSet overhead.
                 cursor = run_start;
             } else if parsed[cursor].disjoint_write_target.is_some() {
                 // Collect a maximal consecutive run of file writes/edits targeting strictly
@@ -1336,6 +1347,7 @@ struct ParsedCall {
     tool: Option<Arc<dyn Tool>>,
     args: Value,
     is_read_only: bool,
+    can_parallel_batch: bool,
     disjoint_write_target: Option<std::path::PathBuf>,
 }
 
@@ -2754,5 +2766,100 @@ mod tests {
         assert_eq!(ans, "all done");
         // Must execute each call exactly once (c1 reused from prefetch, c2 executed in batch).
         assert_eq!(exec_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn workspace_subagents_execute_genuinely_in_parallel_with_host_env_and_lighter_effort() {
+        struct SlowWorkspaceSubProvider {
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+            saw_env_and_medium: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ModelProvider for SlowWorkspaceSubProvider {
+            async fn complete(
+                &self,
+                req: &CompletionRequest,
+            ) -> Result<InferenceResponse, LlmError> {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                if req.system_prompt.contains("Host Environment")
+                    && req.system_prompt.contains("test-os")
+                    && req.reasoning_effort == ReasoningEffort::Medium
+                {
+                    self.saw_env_and_medium.fetch_add(1, Ordering::SeqCst);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(InferenceResponse {
+                    model: req.model.clone(),
+                    content: "worker done".into(),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    prompt_cache_hit_tokens: None,
+                    usage: None,
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dive-sub-par-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let saw_env_and_medium = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn ModelProvider> = Arc::new(SlowWorkspaceSubProvider {
+            in_flight,
+            max_in_flight: max_in_flight.clone(),
+            saw_env_and_medium: saw_env_and_medium.clone(),
+        });
+        let sandbox: Arc<dyn SandboxRunner> = Arc::new(LocalProcessSandbox);
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let mut registry = ToolRegistry::new();
+        register_default_tools(&mut registry);
+        let sub_reg = register_subagent_tool(
+            &mut registry,
+            provider.clone(),
+            sandbox.clone(),
+            "deepseek-flash",
+            ReasoningEffort::High,
+        );
+        sub_reg.set_host_env("- OS: test-os");
+
+        let engine = HarnessEngine::new(
+            provider,
+            sandbox,
+            store,
+            registry,
+            "You are Dive.",
+            "deepseek-flash",
+        );
+        let policy = SandboxPolicy::strict(dir.clone());
+        let calls = vec![
+            ToolCall {
+                id: "w1".into(),
+                name: "subagent".into(),
+                arguments_json: r#"{"task":"implement net.rs","mode":"workspace"}"#.into(),
+            },
+            ToolCall {
+                id: "w2".into(),
+                name: "subagent".into(),
+                arguments_json: r#"{"task":"implement fs.rs","mode":"workspace"}"#.into(),
+            },
+        ];
+
+        let (results, cancelled) = engine
+            .execute_tool_batch(&calls, &policy, None, None, &|_| {})
+            .await;
+        assert!(!cancelled);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|(r, _)| !r.is_error));
+        // Both workspace subagents must run concurrently (not serialized)!
+        assert!(max_in_flight.load(Ordering::SeqCst) >= 2);
+        // Both must receive injected Host Environment and default High->Medium effort step-down.
+        assert_eq!(saw_env_and_medium.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

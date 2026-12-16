@@ -327,10 +327,6 @@ impl DiveApp {
                     }),
             )
             .child({
-                let tasks = self.active_session_tasks();
-                let tasks_done = tasks.iter().filter(|t| t.status == "completed").count();
-                let tasks_total = tasks.len();
-                let show_tasks_pill = tasks_total > 0 && tasks_done < tasks_total;
                 let subagents = self.active_session_subagents();
                 let running_subs = subagents
                     .iter()
@@ -350,41 +346,6 @@ impl DiveApp {
                     .items_center()
                     .flex_shrink_0()
                     .gap_1()
-                    .when(show_tasks_pill, |el| {
-                        let expanded = self.plan_strip_expanded;
-                        el.child(
-                            div()
-                                .id("topbar-tasks-pill")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(if expanded {
-                                    rgb(theme.row_active)
-                                } else {
-                                    rgb(theme.surface)
-                                })
-                                .border_1()
-                                .border_color(rgb(theme.border_subtle))
-                                .hover(move |s| s.bg(rgb(theme.row_hover)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.plan_strip_expanded = !this.plan_strip_expanded;
-                                        cx.notify();
-                                    }),
-                                )
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme.text_muted))
-                                .child(icon(Icon::CircleCheck, 11.0, theme.accent))
-                                .child(format!("{tasks_done}/{tasks_total}")),
-                        )
-                    })
                     .when_some(first_sub_target, |el, target_sub| {
                         let count = subagents.len();
                         let label = if running_subs > 0 {
@@ -1152,7 +1113,7 @@ impl DiveApp {
         }
         let done = tasks.iter().filter(|t| t.status == "completed").count();
         let total = tasks.len();
-        if done == total && !self.plan_strip_expanded {
+        if done == total {
             return None;
         }
         let theme = self.theme();
@@ -3611,7 +3572,7 @@ impl DiveApp {
         let theme = self.theme();
         // Finished work groups stay collapsed until explicitly opened; inner entries also toggle independently.
         let expanded = self.expanded_items.contains(&key_idx);
-        let (summary, failed) = summarize_tool_calls(entries.iter().filter_map(|e| match e {
+        let (summary, _failed) = summarize_tool_calls(entries.iter().filter_map(|e| match e {
             WorkLogEntry::Tool { call, result, .. } => Some((*call, *result)),
             WorkLogEntry::Thinking { .. } => None,
         }));
@@ -3672,15 +3633,6 @@ impl DiveApp {
                     )
                 })
                 .child(div().flex_shrink_0().whitespace_nowrap().child(summary))
-                .when(failed > 0, |el| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_color(rgb(theme.error))
-                            .child(format!("· {failed} failed")),
-                    )
-                })
                 .when(!expanded, |el| {
                     el.when_some(last_brief, |e, brief_text| {
                         e.child(
@@ -3808,7 +3760,7 @@ impl DiveApp {
 
         if !is_answering {
             let work_open = stream.live_work_expanded;
-            let (summary_opt, failed_count) = if !stream.live_tools.is_empty() {
+            let (summary_opt, _failed_count) = if !stream.live_tools.is_empty() {
                 let (s, f) = summarize_tool_calls(
                     stream
                         .live_tools
@@ -3867,13 +3819,6 @@ impl DiveApp {
                                 div()
                                     .text_color(rgb(theme.text_faint))
                                     .child(format!("· {s}")),
-                            )
-                        })
-                        .when(failed_count > 0, |e| {
-                            e.child(
-                                div()
-                                    .text_color(rgb(theme.error))
-                                    .child(format!("· {failed_count} failed")),
                             )
                         })
                     }),
@@ -4012,7 +3957,7 @@ impl DiveApp {
         } else {
             // Final answer streaming: compact summary above + bounded scrollable reasoning + streaming Markdown.
             if !stream.live_tools.is_empty() {
-                let (summary, failed) = summarize_tool_calls(
+                let (summary, _failed) = summarize_tool_calls(
                     stream
                         .live_tools
                         .iter()
@@ -4047,16 +3992,7 @@ impl DiveApp {
                                     .child("·"),
                             )
                         })
-                        .child(div().flex_shrink_0().whitespace_nowrap().child(summary))
-                        .when(failed > 0, |el| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(theme.error))
-                                    .child(format!("· {failed} failed")),
-                            )
-                        }),
+                        .child(div().flex_shrink_0().whitespace_nowrap().child(summary)),
                 );
             }
             if !reasoning_shown.is_empty() {
