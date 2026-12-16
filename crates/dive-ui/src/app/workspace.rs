@@ -191,7 +191,9 @@ impl DiveApp {
                             icon_btn_hover("topbar-new-thread", 26.0, theme.row_hover)
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.create_new_thread(cx)),
+                                    cx.listener(|this, _, w, cx| {
+                                        this.open_new_session_modal(w, cx);
+                                    }),
                                 )
                                 .child(icon(Icon::SquarePen, 15.0, theme.text_muted)),
                         )

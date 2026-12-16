@@ -53,6 +53,20 @@ pub enum SidebarViewMode {
     Settled,
 }
 
+#[derive(Debug, Clone)]
+pub enum NewSessionItem {
+    Project {
+        project: ProjectEntry,
+        pinned: bool,
+        is_current: bool,
+        shortcut_digit: Option<u8>,
+    },
+    NoProject {
+        is_current: bool,
+    },
+    AddFolder,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidePanelTab {
     Browser,

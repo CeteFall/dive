@@ -1288,8 +1288,7 @@ impl DiveApp {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, w, cx| {
-                                            this.create_new_thread(cx);
-                                            this.focus_prompt(w, cx);
+                                            this.open_new_session_modal(w, cx);
                                         }),
                                     )
                                     .child(icon(Icon::SquarePen, 15.0, theme.text_muted)),

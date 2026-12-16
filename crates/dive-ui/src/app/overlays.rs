@@ -1683,4 +1683,477 @@ impl DiveApp {
                     ),
             )
     }
+
+    pub(super) fn render_new_session_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let p = ease_out_cubic(anim_progress(self.new_session_opened_at, 120.0));
+        let items = self.build_new_session_items();
+        let selected_idx = self
+            .new_session_picker_idx
+            .min(items.len().saturating_sub(1));
+        let card_w = (self.window_width_px - 32.0).clamp(360.0, 560.0);
+        let max_list_h = (self.window_height_px - 220.0).clamp(180.0, 360.0);
+
+        let keycap = |label: &str| {
+            div()
+                .min_w(px(20.0))
+                .h(px(20.0))
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(theme.surface_raised))
+                .border_1()
+                .border_color(rgb(theme.border_subtle))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_muted))
+                .child(label.to_string())
+        };
+
+        let mut list = div()
+            .id("new-session-modal-list")
+            .w_full()
+            .max_h(px(max_list_h))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.new_session_scroll)
+            .px_2()
+            .pb_2()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        for (idx, item) in items.into_iter().enumerate() {
+            let is_selected = idx == selected_idx;
+            let row_bg = if is_selected {
+                rgb(theme.row_active)
+            } else {
+                rgba(0x00000000)
+            };
+            match item {
+                NewSessionItem::Project {
+                    project,
+                    pinned,
+                    is_current,
+                    shortcut_digit,
+                } => {
+                    let pid = project.id.clone();
+                    let pid_pin = project.id.clone();
+                    let (badge_bg, badge_fg) = project_badge_palette(Some(&project.name));
+                    let mono = project_monogram(Some(&project.name));
+                    let subtitle = if is_current {
+                        format!("Current · Local · {}", project.path)
+                    } else {
+                        format!("Local · {}", project.path)
+                    };
+
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("new-sess-proj-{idx}")))
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(row_bg)
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.start_new_session_in_project(pid.clone(), w, cx);
+                                }),
+                            )
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .mt(px(2.0))
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .flex_shrink_0()
+                                            .rounded_md()
+                                            .bg(rgb(badge_bg))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(badge_fg))
+                                            .child(mono),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme.text))
+                                                    .child(project.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .truncate()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(theme.text_faint))
+                                                    .child(subtitle),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("new-sess-pin-{idx}")))
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(theme.surface_raised)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_pin_project_in_modal(&pid_pin, cx);
+                                                }),
+                                            )
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(
+                                                Icon::Pin,
+                                                13.0,
+                                                if pinned {
+                                                    theme.text
+                                                } else {
+                                                    theme.border_strong
+                                                },
+                                            )),
+                                    )
+                                    .when_some(shortcut_digit, |el, digit| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(keycap("⌘"))
+                                                .child(keycap(&digit.to_string())),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+                NewSessionItem::NoProject { is_current } => {
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("new-sess-noproj-{idx}")))
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(row_bg)
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.start_new_session_no_project(w, cx);
+                                }),
+                            )
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(
+                                                Icon::DashedSquare,
+                                                16.0,
+                                                theme.text_muted,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme.text))
+                                                    .child("No project"),
+                                            )
+                                            .when(is_current, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(rgb(theme.text_faint))
+                                                        .child("Current"),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(keycap("⌥"))
+                                    .child(keycap("⌘"))
+                                    .child(keycap("N")),
+                            ),
+                    );
+                }
+                NewSessionItem::AddFolder => {
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("new-sess-add-{idx}")))
+                            .mt_1()
+                            .pt_1p5()
+                            .border_t_1()
+                            .border_color(rgb(theme.border_subtle))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_2p5()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(row_bg)
+                                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            cx.stop_propagation();
+                                            this.close_new_session_modal(w, cx);
+                                            this.open_add_project_picker(cx);
+                                        }),
+                                    )
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(Icon::FolderPlus, 15.0, theme.text_muted)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(theme.text_secondary))
+                                            .child("Add project folder..."),
+                                    ),
+                            ),
+                    );
+                }
+            }
+        }
+
+        div()
+            .id("new-session-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000066))
+            .opacity(p)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| this.close_new_session_modal(w, cx)),
+            )
+            .child(
+                div()
+                    .id("new-session-modal-card")
+                    .w(px(card_w))
+                    .rounded_xl()
+                    .bg(rgb(theme.surface_overlay))
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header: back arrow + search input
+                    .child(
+                        div()
+                            .w_full()
+                            .px_3p5()
+                            .py_2p5()
+                            .border_b_1()
+                            .border_color(rgb(theme.border_subtle))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                icon_btn_hover("new-session-back", 24.0, theme.row_hover)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            cx.stop_propagation();
+                                            this.close_new_session_modal(w, cx);
+                                        }),
+                                    )
+                                    .child(icon(Icon::ArrowLeft, 14.0, theme.text_muted)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.new_session_search_input.clone()),
+                            )
+                            .when(!self.new_session_search_query.is_empty(), |el| {
+                                el.child(
+                                    icon_btn_hover("new-session-clear", 22.0, theme.row_hover)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, w, cx| {
+                                                cx.stop_propagation();
+                                                this.new_session_search_query.clear();
+                                                this.new_session_picker_idx = 0;
+                                                this.new_session_search_input
+                                                    .update(cx, |i, cx| i.clear(w, cx));
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(icon(Icon::X, 12.0, theme.text_muted)),
+                                )
+                            }),
+                    )
+                    // Section header
+                    .child(
+                        div()
+                            .px_4()
+                            .pt_2p5()
+                            .pb_1()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_faint))
+                            .child("Projects"),
+                    )
+                    // Scrollable project rows
+                    .child(list)
+                    // Bottom shortcut hint bar
+                    .child(
+                        div()
+                            .w_full()
+                            .px_3p5()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(rgb(theme.border_subtle))
+                            .bg(rgb(theme.surface))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(keycap("↑"))
+                                    .child(keycap("↓"))
+                                    .child("Navigate"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(keycap("Enter"))
+                                    .child("Select"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(keycap("⌘"))
+                                    .child(keycap("P"))
+                                    .child("Pin"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(keycap("Backspace"))
+                                    .child("Back"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(keycap("Esc"))
+                                    .child("Close"),
+                            ),
+                    ),
+            )
+    }
 }

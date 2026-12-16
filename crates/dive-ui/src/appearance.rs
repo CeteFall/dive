@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const MIN_UI_FONT_SIZE: u16 = 12;
@@ -743,6 +744,10 @@ pub struct AppearanceConfig {
     pub cmd_click_inverts_link_target: bool,
     #[serde(default)]
     pub working_expanded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_last_used: BTreeMap<String, i64>,
 }
 
 impl Default for AppearanceConfig {
@@ -760,6 +765,8 @@ impl Default for AppearanceConfig {
             link_open_target: LinkOpenTarget::SidePanel,
             cmd_click_inverts_link_target: true,
             working_expanded: false,
+            pinned_projects: Vec::new(),
+            project_last_used: BTreeMap::new(),
         }
     }
 }
@@ -964,6 +971,85 @@ impl AppearanceStore {
             self.save();
         }
     }
+
+    /// Toggle pin state for a project while preserving exact pinned insertion order.
+    pub fn toggle_project_pin(&mut self, project_id: &str) -> bool {
+        if let Some(pos) = self
+            .config
+            .pinned_projects
+            .iter()
+            .position(|id| id == project_id)
+        {
+            self.config.pinned_projects.remove(pos);
+            self.save();
+            false
+        } else {
+            self.config.pinned_projects.push(project_id.to_string());
+            self.save();
+            true
+        }
+    }
+
+    /// Record the most recent usage timestamp (ms) for a project so unpinned projects sort by MRU.
+    pub fn touch_project_used(&mut self, project_id: &str, timestamp_ms: i64) {
+        self.config
+            .project_last_used
+            .insert(project_id.to_string(), timestamp_ms);
+        self.save();
+    }
+
+    /// Order projects for the New Session picker:
+    /// 1. Pinned projects first, strictly in their pinned order (for stable `⌘1..⌘9` shortcuts).
+    /// 2. Unpinned projects sorted by `project_last_used` descending (MRU), with active project
+    ///    and original order as stable tie-breakers.
+    pub fn ordered_projects<'a>(
+        &self,
+        projects: &'a [dive_proto::ProjectEntry],
+        active_project_id: Option<&str>,
+    ) -> Vec<(&'a dive_proto::ProjectEntry, bool)> {
+        let mut out = Vec::with_capacity(projects.len());
+        let mut used_ids = std::collections::HashSet::new();
+
+        for pinned_id in &self.config.pinned_projects {
+            if let Some(p) = projects.iter().find(|p| p.id == *pinned_id)
+                && used_ids.insert(p.id.as_str())
+            {
+                out.push((p, true));
+            }
+        }
+
+        let mut unpinned: Vec<(usize, &'a dive_proto::ProjectEntry)> = projects
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !used_ids.contains(p.id.as_str()))
+            .collect();
+        unpinned.sort_by(|(idx_a, a), (idx_b, b)| {
+            let ts_a = self
+                .config
+                .project_last_used
+                .get(&a.id)
+                .copied()
+                .unwrap_or(0);
+            let ts_b = self
+                .config
+                .project_last_used
+                .get(&b.id)
+                .copied()
+                .unwrap_or(0);
+            ts_b.cmp(&ts_a)
+                .then_with(|| {
+                    let act_a = active_project_id == Some(a.id.as_str());
+                    let act_b = active_project_id == Some(b.id.as_str());
+                    act_b.cmp(&act_a)
+                })
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+
+        for (_, p) in unpinned {
+            out.push((p, false));
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -1000,6 +1086,66 @@ mod tests {
         assert_eq!(
             store.resolve_link_target(true),
             LinkOpenTarget::DefaultBrowser
+        );
+    }
+
+    #[test]
+    fn ordered_projects_preserves_pin_order_and_sorts_unpinned_by_mru() {
+        let projects = vec![
+            dive_proto::ProjectEntry {
+                id: "alpha".into(),
+                name: "alpha".into(),
+                path: "/tmp/alpha".into(),
+            },
+            dive_proto::ProjectEntry {
+                id: "beta".into(),
+                name: "beta".into(),
+                path: "/tmp/beta".into(),
+            },
+            dive_proto::ProjectEntry {
+                id: "gamma".into(),
+                name: "gamma".into(),
+                path: "/tmp/gamma".into(),
+            },
+            dive_proto::ProjectEntry {
+                id: "delta".into(),
+                name: "delta".into(),
+                path: "/tmp/delta".into(),
+            },
+        ];
+
+        let mut store = AppearanceStore {
+            path: PathBuf::from("/tmp/dive-test-appearance-unused.json"),
+            config: AppearanceConfig::default(),
+        };
+
+        // 1. Default (no pins): sorts by last-used descending, tie-broken by active then list order.
+        store.config.project_last_used.insert("gamma".into(), 300);
+        store.config.project_last_used.insert("alpha".into(), 100);
+        let ids: Vec<&str> = store
+            .ordered_projects(&projects, Some("delta"))
+            .into_iter()
+            .map(|(p, _)| p.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["gamma", "alpha", "delta", "beta"]);
+
+        // 2. Pinning preserves exact pin order (delta first, then alpha), ignoring MRU timestamps.
+        store.config.pinned_projects = vec!["delta".into(), "alpha".into()];
+        store.config.project_last_used.insert("alpha".into(), 999);
+        store.config.project_last_used.insert("beta".into(), 500);
+        let ordered = store.ordered_projects(&projects, Some("gamma"));
+        let pairs: Vec<(&str, bool)> = ordered
+            .into_iter()
+            .map(|(p, pinned)| (p.id.as_str(), pinned))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("delta", true),
+                ("alpha", true),
+                ("beta", false),
+                ("gamma", false),
+            ]
         );
     }
 }

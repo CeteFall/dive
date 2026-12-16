@@ -62,8 +62,226 @@ impl DiveApp {
     }
 
     pub(super) fn on_new_thread(&mut self, _: &NewThread, w: &mut Window, cx: &mut Context<Self>) {
-        self.create_new_thread(cx);
+        if self.new_session_modal_open {
+            self.close_new_session_modal(w, cx);
+        } else {
+            self.open_new_session_modal(w, cx);
+        }
+    }
+
+    pub(super) fn on_new_no_project_thread(
+        &mut self,
+        _: &NewNoProjectThread,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_new_session_no_project(w, cx);
+    }
+
+    pub(super) fn open_new_session_modal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.thread_menu = None;
+        self.composer_popover = None;
+        self.project_menu_open = false;
+        self.project_menu_opened_at = None;
+        self.workspace_card_popover_open = false;
+        self.new_session_modal_open = true;
+        self.new_session_opened_at = Some(Instant::now());
+        self.new_session_search_query.clear();
+        self.new_session_picker_idx = 0;
+        self.new_session_search_input
+            .update(cx, |input, cx| input.clear(w, cx));
+        w.focus(&self.new_session_search_input.focus_handle(cx), cx);
+        self.ensure_anim_loop(cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_new_session_modal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.new_session_modal_open {
+            return;
+        }
+        self.new_session_modal_open = false;
+        self.new_session_opened_at = None;
+        self.new_session_search_query.clear();
+        self.new_session_picker_idx = 0;
+        self.new_session_search_input
+            .update(cx, |input, cx| input.clear(w, cx));
         self.focus_prompt(w, cx);
+        cx.notify();
+    }
+
+    pub(super) fn build_new_session_items(&self) -> Vec<NewSessionItem> {
+        let active_id = self.runtime_settings.active_project_id.as_deref();
+        let ordered = self
+            .appearance
+            .ordered_projects(&self.runtime_settings.projects, active_id);
+        let q = self.new_session_search_query.trim().to_ascii_lowercase();
+
+        let no_project_item = NewSessionItem::NoProject {
+            is_current: active_id.is_none(),
+        };
+
+        if q.is_empty() {
+            let pinned_count = ordered.iter().filter(|(_, pinned)| *pinned).count();
+            // Place `No project` right after pinned projects (or after the #1 MRU project when
+            // nothing is pinned) so index 0 is always the top project for `⌘N` + `Enter`.
+            let no_proj_slot = if ordered.is_empty() {
+                0
+            } else if pinned_count > 0 {
+                pinned_count
+            } else {
+                1
+            };
+
+            let mut items = Vec::with_capacity(ordered.len() + 2);
+            for (idx, (proj, pinned)) in ordered.into_iter().enumerate() {
+                if idx == no_proj_slot {
+                    items.push(no_project_item.clone());
+                }
+                items.push(NewSessionItem::Project {
+                    is_current: active_id == Some(proj.id.as_str()),
+                    project: proj.clone(),
+                    pinned,
+                    shortcut_digit: (idx < 9).then_some((idx + 1) as u8),
+                });
+            }
+            if no_proj_slot >= items.len() {
+                items.push(no_project_item);
+            }
+            items.push(NewSessionItem::AddFolder);
+            return items;
+        }
+
+        let mut items = Vec::new();
+        for (idx, (proj, pinned)) in ordered.into_iter().enumerate() {
+            if proj.name.to_ascii_lowercase().contains(&q)
+                || proj.path.to_ascii_lowercase().contains(&q)
+            {
+                items.push(NewSessionItem::Project {
+                    is_current: active_id == Some(proj.id.as_str()),
+                    project: proj.clone(),
+                    pinned,
+                    shortcut_digit: (idx < 9).then_some((idx + 1) as u8),
+                });
+            }
+        }
+        if "no project".contains(&q) || "scratch".contains(&q) {
+            items.push(no_project_item);
+        }
+        if "add project folder".contains(&q) || items.is_empty() {
+            items.push(NewSessionItem::AddFolder);
+        }
+        items
+    }
+
+    pub(super) fn handle_new_session_nav(&mut self, key: InputNavKey, cx: &mut Context<Self>) {
+        if !self.new_session_modal_open {
+            return;
+        }
+        let len = self.build_new_session_items().len();
+        if len == 0 {
+            return;
+        }
+        match key {
+            InputNavKey::Up => {
+                self.new_session_picker_idx = if self.new_session_picker_idx == 0 {
+                    len - 1
+                } else {
+                    self.new_session_picker_idx - 1
+                };
+            }
+            InputNavKey::Down | InputNavKey::Tab => {
+                self.new_session_picker_idx = (self.new_session_picker_idx + 1) % len;
+            }
+        }
+        self.new_session_scroll
+            .scroll_to_item(self.new_session_picker_idx);
+        cx.notify();
+    }
+
+    pub(super) fn accept_new_session_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.new_session_modal_open {
+            return;
+        }
+        let items = self.build_new_session_items();
+        let Some(item) = items
+            .get(self.new_session_picker_idx)
+            .or_else(|| items.first())
+            .cloned()
+        else {
+            self.close_new_session_modal(w, cx);
+            return;
+        };
+        match item {
+            NewSessionItem::Project { project, .. } => {
+                self.start_new_session_in_project(project.id, w, cx);
+            }
+            NewSessionItem::NoProject { .. } => {
+                self.start_new_session_no_project(w, cx);
+            }
+            NewSessionItem::AddFolder => {
+                self.close_new_session_modal(w, cx);
+                self.open_add_project_picker(cx);
+            }
+        }
+    }
+
+    pub(super) fn start_new_session_in_project(
+        &mut self,
+        project_id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_new_session_modal(w, cx);
+        self.appearance
+            .touch_project_used(&project_id, Utc::now().timestamp_millis());
+        if self.runtime_settings.active_project_id.as_deref() == Some(project_id.as_str()) {
+            self.create_new_thread(cx);
+        } else {
+            self.select_project(Some(project_id), cx);
+        }
+        self.focus_prompt(w, cx);
+    }
+
+    pub(super) fn start_new_session_no_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_new_session_modal(w, cx);
+        if self.runtime_settings.active_project_id.is_none() {
+            self.create_new_thread(cx);
+        } else {
+            self.select_project(None, cx);
+        }
+        self.focus_prompt(w, cx);
+    }
+
+    pub(super) fn select_new_session_project_slot(
+        &mut self,
+        slot_idx: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active_id = self.runtime_settings.active_project_id.as_deref();
+        let ordered = self
+            .appearance
+            .ordered_projects(&self.runtime_settings.projects, active_id);
+        let Some((proj, _)) = ordered.get(slot_idx) else {
+            return false;
+        };
+        let pid = proj.id.clone();
+        self.start_new_session_in_project(pid, w, cx);
+        true
+    }
+
+    pub(super) fn toggle_pin_project_in_modal(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        self.appearance.toggle_project_pin(project_id);
+        let items = self.build_new_session_items();
+        if let Some(pos) = items.iter().position(|item| match item {
+            NewSessionItem::Project { project, .. } => project.id == project_id,
+            _ => false,
+        }) {
+            self.new_session_picker_idx = pos;
+        } else if !items.is_empty() {
+            self.new_session_picker_idx = self.new_session_picker_idx.min(items.len() - 1);
+        }
+        cx.notify();
     }
 
     pub(super) fn focus_session_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -177,6 +395,7 @@ impl DiveApp {
             t.is_some_and(|x| x.elapsed() < Duration::from_millis(ms))
         };
         recent(self.modal_opened_at, 200)
+            || recent(self.new_session_opened_at, 160)
             || recent(self.popover_opened_at, 160)
             || recent(self.project_menu_opened_at, 160)
             || recent(self.menu_opened_at, 160)
@@ -323,6 +542,7 @@ impl DiveApp {
             &self.code_font_input,
             &self.terminal_font_input,
             &self.model_search_input,
+            &self.new_session_search_input,
             &self.browser_url_input,
         ] {
             input.update(cx, |i, cx| i.apply_theme(palette, cx));
@@ -466,9 +686,57 @@ impl DiveApp {
     pub(super) fn handle_key_down(
         &mut self,
         ev: &KeyDownEvent,
-        _w: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.new_session_modal_open && self.recording_keybinding.is_none() {
+            let ks = &ev.keystroke;
+            let cmd_only = ks.modifiers.platform
+                && !ks.modifiers.alt
+                && !ks.modifiers.control
+                && !ks.modifiers.shift;
+            if cmd_only && ks.key.len() == 1 {
+                let b = ks.key.as_bytes()[0];
+                if (b'1'..=b'9').contains(&b) {
+                    let slot = (b - b'1') as usize;
+                    if self.select_new_session_project_slot(slot, w, cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if b.eq_ignore_ascii_case(&b'p') {
+                    let items = self.build_new_session_items();
+                    if let Some(NewSessionItem::Project { project, .. }) =
+                        items.get(self.new_session_picker_idx)
+                    {
+                        let pid = project.id.clone();
+                        self.toggle_pin_project_in_modal(&pid, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+            }
+            if ks.modifiers.platform
+                && ks.modifiers.alt
+                && !ks.modifiers.control
+                && ks.key.eq_ignore_ascii_case("n")
+            {
+                self.start_new_session_no_project(w, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("backspace")
+                && !ks.modifiers.platform
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && self.new_session_search_query.is_empty()
+            {
+                self.close_new_session_modal(w, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         let Some(action) = self.recording_keybinding else {
             return;
         };
@@ -576,6 +844,10 @@ impl DiveApp {
         if self.active_terminal_is_focused(w, cx) {
             return;
         }
+        if self.new_session_modal_open {
+            self.close_new_session_modal(w, cx);
+            return;
+        }
         if self.open_font_picker.is_some() {
             self.close_font_picker_and_revert(w, cx);
             return;
@@ -677,33 +949,49 @@ impl DiveApp {
     pub(super) fn on_select_slot_1(
         &mut self,
         _: &SelectSlot1,
-        _: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.new_session_modal_open {
+            self.select_new_session_project_slot(0, w, cx);
+            return;
+        }
         self.select_slot(0, cx);
     }
     pub(super) fn on_select_slot_2(
         &mut self,
         _: &SelectSlot2,
-        _: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.new_session_modal_open {
+            self.select_new_session_project_slot(1, w, cx);
+            return;
+        }
         self.select_slot(1, cx);
     }
     pub(super) fn on_select_slot_3(
         &mut self,
         _: &SelectSlot3,
-        _: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.new_session_modal_open {
+            self.select_new_session_project_slot(2, w, cx);
+            return;
+        }
         self.select_slot(2, cx);
     }
     pub(super) fn on_select_slot_4(
         &mut self,
         _: &SelectSlot4,
-        _: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.new_session_modal_open {
+            self.select_new_session_project_slot(3, w, cx);
+            return;
+        }
         self.select_slot(3, cx);
     }
 
@@ -994,6 +1282,10 @@ impl DiveApp {
     }
 
     pub(super) fn select_project(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
+        if let Some(ref pid) = project_id {
+            self.appearance
+                .touch_project_used(pid, Utc::now().timestamp_millis());
+        }
         self.project_menu_open = false;
         self.project_menu_opened_at = None;
         self.active_thread = None;
@@ -1421,6 +1713,10 @@ impl DiveApp {
 
         self.sending_prompt = true;
         self.toast = None;
+        if let Some(pid) = self.runtime_settings.active_project_id.clone() {
+            self.appearance
+                .touch_project_used(&pid, Utc::now().timestamp_millis());
+        }
 
         // Sending a message to a settled thread reactivates it immediately.
         if let Some(tid) = self.active_thread {

@@ -38,6 +38,7 @@ actions!(
     dive_workspace,
     [
         NewThread,
+        NewNoProjectThread,
         FocusSessionSearch,
         ToggleSettings,
         ToggleSidebar,
@@ -64,6 +65,7 @@ pub fn bind_workspace_keys(cx: &mut App, kb: &KeybindingStore) {
         .any(|a| kb.binding(a).eq_ignore_ascii_case("cmd-k"));
     let mut bindings = vec![
         KeyBinding::new("escape", EscapeAction, None),
+        KeyBinding::new("alt-cmd-n", NewNoProjectThread, None),
         KeyBinding::new("ctrl-shift-tab", PrevThread, None),
         KeyBinding::new("ctrl-tab", NextThread, None),
         KeyBinding::new("cmd-1", SelectSlot1, None),
@@ -149,6 +151,12 @@ pub struct DiveApp {
     effort_slider_bounds: Arc<Mutex<Option<(f32, f32)>>>,
     effort_slider_dragging: bool,
     project_menu_open: bool,
+    new_session_modal_open: bool,
+    new_session_opened_at: Option<Instant>,
+    new_session_search_input: Entity<TextInput>,
+    new_session_search_query: String,
+    new_session_picker_idx: usize,
+    new_session_scroll: ScrollHandle,
     renaming_thread: Option<ThreadId>,
     generating_title: Option<ThreadId>,
     message_style: MessageStyle,
@@ -313,6 +321,12 @@ impl DiveApp {
                 .compact()
                 .allow_empty_submit()
         });
+        let new_session_search_input = cx.new(|cx| {
+            TextInput::new("Search...", cx)
+                .borderless()
+                .compact()
+                .allow_empty_submit()
+        });
         let rename_input = cx.new(|cx| TextInput::new("Enter session title...", cx));
         let peer_input = cx.new(|cx| TextInput::new("Paste peer WhaleId (64-char hex)...", cx));
         let provider_name_input =
@@ -446,6 +460,32 @@ impl DiveApp {
         )
         .detach();
         cx.subscribe_in(
+            &new_session_search_input,
+            window,
+            |this, _, ev: &InputChangedEvent, _, cx| {
+                this.new_session_search_query = ev.text.clone();
+                this.new_session_picker_idx = 0;
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &new_session_search_input,
+            window,
+            |this, _, ev: &InputNavEvent, _, cx| {
+                this.handle_new_session_nav(ev.key, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &new_session_search_input,
+            window,
+            |this, _, _ev: &InputSubmitEvent, w, cx| {
+                this.accept_new_session_selection(w, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
             &browser_url_input,
             window,
             |this, _, ev: &InputSubmitEvent, w, cx| {
@@ -515,6 +555,12 @@ impl DiveApp {
             effort_slider_bounds: Arc::new(Mutex::new(None)),
             effort_slider_dragging: false,
             project_menu_open: false,
+            new_session_modal_open: false,
+            new_session_opened_at: None,
+            new_session_search_input,
+            new_session_search_query: String::new(),
+            new_session_picker_idx: 0,
+            new_session_scroll: ScrollHandle::new(),
             renaming_thread: None,
             generating_title: None,
             message_style: MessageStyle::Subtle,
@@ -661,6 +707,8 @@ impl Render for DiveApp {
         self.sync_side_browser_state(window, cx);
         let bg_opacity = if self.settings_open.is_some() {
             1.0 - 0.55 * anim_progress(self.modal_opened_at, 150.0)
+        } else if self.new_session_modal_open {
+            1.0 - 0.45 * anim_progress(self.new_session_opened_at, 120.0)
         } else {
             1.0
         };
@@ -704,6 +752,7 @@ impl Render for DiveApp {
                 this.attach_image_paths(paths.0.iter().cloned().collect(), cx);
             }))
             .on_action(cx.listener(Self::on_new_thread))
+            .on_action(cx.listener(Self::on_new_no_project_thread))
             .on_action(cx.listener(Self::on_focus_session_search))
             .on_action(cx.listener(Self::on_toggle_settings))
             .on_action(cx.listener(Self::on_toggle_sidebar))
@@ -749,6 +798,9 @@ impl Render for DiveApp {
             })
             .when_some(self.composer_popover, |el, pop| {
                 el.child(self.render_composer_popover_overlay(pop, cx))
+            })
+            .when(self.new_session_modal_open, |el| {
+                el.child(self.render_new_session_modal(cx))
             })
             .when_some(self.settings_open, |el, tab| {
                 el.child(self.render_settings_modal(tab, cx))
