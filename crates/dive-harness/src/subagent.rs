@@ -438,7 +438,7 @@ impl Tool for SubagentTool {
                     "reasoning_effort": {
                         "type": "string",
                         "enum": ["off", "low", "medium", "high", "max"],
-                        "description": "Optional reasoning effort override for this subagent"
+                        "description": "Reasoning effort for this subagent: choose based on subtask difficulty (e.g. `low`/`medium` for routine asset prep, file/log inspection, or mechanical builds; `high`/`max` for complex subsystem design or tricky debugging). Omit to inherit the parent session's reasoning effort."
                     }
                 },
                 "required": ["task"]
@@ -487,15 +487,7 @@ impl Tool for SubagentTool {
             Some(other) => {
                 return Err(format!("invalid reasoning_effort `{other}`"));
             }
-            None => {
-                // Scoped worker subagents step down one reasoning notch by default for faster
-                // parallel decode turnaround unless the coordinator overrides `reasoning_effort`.
-                match self.default_reasoning_effort {
-                    ReasoningEffort::Max => ReasoningEffort::High,
-                    ReasoningEffort::High => ReasoningEffort::Medium,
-                    other => other,
-                }
-            }
+            None => self.default_reasoning_effort,
         };
 
         let (child_engine, thread_id, child_policy) =

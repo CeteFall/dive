@@ -2769,11 +2769,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_subagents_execute_genuinely_in_parallel_with_host_env_and_lighter_effort() {
+    async fn workspace_subagents_execute_genuinely_in_parallel_with_host_env_and_model_effort() {
         struct SlowWorkspaceSubProvider {
             in_flight: Arc<AtomicUsize>,
             max_in_flight: Arc<AtomicUsize>,
-            saw_env_and_medium: Arc<AtomicUsize>,
+            saw_env_and_high: Arc<AtomicUsize>,
+            saw_env_and_low: Arc<AtomicUsize>,
         }
 
         #[async_trait]
@@ -2786,9 +2787,12 @@ mod tests {
                 self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
                 if req.system_prompt.contains("Host Environment")
                     && req.system_prompt.contains("test-os")
-                    && req.reasoning_effort == ReasoningEffort::Medium
                 {
-                    self.saw_env_and_medium.fetch_add(1, Ordering::SeqCst);
+                    if req.reasoning_effort == ReasoningEffort::High {
+                        self.saw_env_and_high.fetch_add(1, Ordering::SeqCst);
+                    } else if req.reasoning_effort == ReasoningEffort::Low {
+                        self.saw_env_and_low.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -2808,11 +2812,13 @@ mod tests {
 
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
-        let saw_env_and_medium = Arc::new(AtomicUsize::new(0));
+        let saw_env_and_high = Arc::new(AtomicUsize::new(0));
+        let saw_env_and_low = Arc::new(AtomicUsize::new(0));
         let provider: Arc<dyn ModelProvider> = Arc::new(SlowWorkspaceSubProvider {
             in_flight,
             max_in_flight: max_in_flight.clone(),
-            saw_env_and_medium: saw_env_and_medium.clone(),
+            saw_env_and_high: saw_env_and_high.clone(),
+            saw_env_and_low: saw_env_and_low.clone(),
         });
         let sandbox: Arc<dyn SandboxRunner> = Arc::new(LocalProcessSandbox);
         let store = Arc::new(SqliteStore::open_in_memory().unwrap());
@@ -2845,7 +2851,9 @@ mod tests {
             ToolCall {
                 id: "w2".into(),
                 name: "subagent".into(),
-                arguments_json: r#"{"task":"implement fs.rs","mode":"workspace"}"#.into(),
+                arguments_json:
+                    r#"{"task":"pack initramfs","mode":"workspace","reasoning_effort":"low"}"#
+                        .into(),
             },
         ];
 
@@ -2857,8 +2865,9 @@ mod tests {
         assert!(results.iter().all(|(r, _)| !r.is_error));
         // Both workspace subagents must run concurrently (not serialized)!
         assert!(max_in_flight.load(Ordering::SeqCst) >= 2);
-        // Both must receive injected Host Environment and default High->Medium effort step-down.
-        assert_eq!(saw_env_and_medium.load(Ordering::SeqCst), 2);
+        // w1 inherits parent High effort; w2 uses model-selected Low effort.
+        assert_eq!(saw_env_and_high.load(Ordering::SeqCst), 1);
+        assert_eq!(saw_env_and_low.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
