@@ -234,6 +234,12 @@ enum ProviderCommands {
         /// Optional model list override (repeatable or comma-separated).
         #[arg(long = "model", value_delimiter = ',')]
         models: Vec<String>,
+        /// Optional provider-level context window override (e.g. `1048576`, `1M`, `200k`).
+        #[arg(long)]
+        context_window: Option<String>,
+        /// Optional default max output tokens per completion step (e.g. `65536`, `16k`).
+        #[arg(long)]
+        max_output_tokens: Option<String>,
         /// Do not switch the active provider to this newly added provider.
         #[arg(long, default_value_t = false)]
         no_activate: bool,
@@ -251,6 +257,12 @@ enum ProviderCommands {
         /// Model IDs (repeatable or comma-separated).
         #[arg(long = "model", value_delimiter = ',')]
         models: Vec<String>,
+        /// Optional provider-level context window override (e.g. `1048576`, `1M`, `200k`).
+        #[arg(long)]
+        context_window: Option<String>,
+        /// Optional default max output tokens per completion step (e.g. `65536`, `16k`).
+        #[arg(long)]
+        max_output_tokens: Option<String>,
         /// Do not switch the active provider to this newly added provider.
         #[arg(long, default_value_t = false)]
         no_activate: bool,
@@ -645,6 +657,30 @@ async fn main() -> Result<()> {
                             );
                             println!("    url:    {}", p.base_url);
                             println!("    models: {}", p.models.join(", "));
+                            if p.context_window.is_some()
+                                || p.max_output_tokens.is_some()
+                                || !p.model_context_windows.is_empty()
+                            {
+                                let cw = p
+                                    .context_window
+                                    .map(|w| w.to_string())
+                                    .unwrap_or_else(|| "auto".into());
+                                let mo = p
+                                    .max_output_tokens
+                                    .map(|m| m.to_string())
+                                    .unwrap_or_else(|| "auto".into());
+                                println!(
+                                    "    limits: context_window={cw}, max_output_tokens={mo}{}",
+                                    if p.model_context_windows.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(
+                                            " (+{} per-model override(s))",
+                                            p.model_context_windows.len()
+                                        )
+                                    }
+                                );
+                            }
                         }
                         println!(
                             "\nActive: {} / {} (effort: {}, sandbox: {})",
@@ -663,6 +699,8 @@ async fn main() -> Result<()> {
                 base_url,
                 api_key,
                 models,
+                context_window,
+                max_output_tokens,
                 no_activate,
             } => {
                 let Some(meta) = find_provider_preset(&preset) else {
@@ -674,6 +712,24 @@ async fn main() -> Result<()> {
                         "unknown provider preset `{preset}`. Available presets: {}",
                         valid.join(", ")
                     );
+                };
+                let parsed_cw = match context_window.as_deref() {
+                    Some(raw) => Some(
+                        dive_proto::parse_token_count_shorthand(raw)
+                            .ok_or_else(|| anyhow::anyhow!("invalid --context-window `{raw}`"))?,
+                    ),
+                    None => None,
+                };
+                let parsed_max_out = match max_output_tokens.as_deref() {
+                    Some(raw) => {
+                        let v = dive_proto::parse_token_count_shorthand(raw)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("invalid --max-output-tokens `{raw}`")
+                            })?;
+                        Some(v)
+                    }
+                    None => None,
                 };
                 let resolved_models = if models.is_empty() {
                     meta.default_models
@@ -690,6 +746,8 @@ async fn main() -> Result<()> {
                         api_key,
                         models: resolved_models,
                         preset_id: Some(meta.id),
+                        context_window: parsed_cw,
+                        max_output_tokens: parsed_max_out,
                         make_active: !no_activate,
                     },
                 )
@@ -703,11 +761,31 @@ async fn main() -> Result<()> {
                 protocol,
                 api_key,
                 models,
+                context_window,
+                max_output_tokens,
                 no_activate,
             } => {
                 if models.is_empty() {
                     bail!("at least one --model is required for a custom provider");
                 }
+                let parsed_cw = match context_window.as_deref() {
+                    Some(raw) => Some(
+                        dive_proto::parse_token_count_shorthand(raw)
+                            .ok_or_else(|| anyhow::anyhow!("invalid --context-window `{raw}`"))?,
+                    ),
+                    None => None,
+                };
+                let parsed_max_out = match max_output_tokens.as_deref() {
+                    Some(raw) => {
+                        let v = dive_proto::parse_token_count_shorthand(raw)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("invalid --max-output-tokens `{raw}`")
+                            })?;
+                        Some(v)
+                    }
+                    None => None,
+                };
                 let resp = call_local_ipc(
                     &sock,
                     &LocalIpcRequest::UpsertProvider {
@@ -718,6 +796,8 @@ async fn main() -> Result<()> {
                         api_key,
                         models,
                         preset_id: None,
+                        context_window: parsed_cw,
+                        max_output_tokens: parsed_max_out,
                         make_active: !no_activate,
                     },
                 )

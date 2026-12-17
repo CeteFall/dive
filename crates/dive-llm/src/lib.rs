@@ -2,7 +2,7 @@ mod provider;
 mod repair;
 mod sse;
 
-pub use provider::{DeepSeekConfig, DeepSeekProvider, ProviderConfig};
+pub use provider::{DeepSeekConfig, DeepSeekProvider, DiscoveredModel, ProviderConfig};
 pub use repair::repair_tool_arguments_json;
 pub use sse::{AnthropicSseAccumulator, SseAccumulator};
 
@@ -214,6 +214,7 @@ mod tests {
                         images: vec![],
                         files: vec![],
                         reasoning_content: None,
+                        reasoning_signature: None,
                         tool_call_id: None,
                         tool_calls: vec![
                             ToolCall {
@@ -397,6 +398,7 @@ mod tests {
                 images: vec![img],
                 files: vec![],
                 reasoning_content: None,
+                reasoning_signature: None,
                 tool_call_id: None,
                 tool_calls: vec![],
                 is_error: false,
@@ -592,6 +594,7 @@ mod tests {
                         images: vec![],
                         files: vec![],
                         reasoning_content: Some("Need to inspect workspace dependencies.".into()),
+                        reasoning_signature: None,
                         tool_call_id: None,
                         tool_calls: vec![ToolCall {
                             id: "toolu_ds_1".into(),
@@ -893,6 +896,7 @@ mod tests {
                     b"%PDF-1.4\nhello",
                 )],
                 reasoning_content: None,
+                reasoning_signature: None,
                 tool_call_id: None,
                 tool_calls: vec![],
                 is_error: false,
@@ -960,6 +964,7 @@ mod tests {
                 images: vec![],
                 files: vec![sample_file("design.pdf", "application/pdf", b"%PDF-1.7")],
                 reasoning_content: None,
+                reasoning_signature: None,
                 tool_call_id: None,
                 tool_calls: vec![],
                 is_error: false,
@@ -1021,6 +1026,7 @@ mod tests {
                 images: vec![],
                 files: vec![sample_file("main.rs", "text/plain", b"fn main() {}")],
                 reasoning_content: None,
+                reasoning_signature: None,
                 tool_call_id: None,
                 tool_calls: vec![],
                 is_error: false,
@@ -1069,5 +1075,87 @@ mod tests {
         let resp = p_400.complete(&req_txt).await.unwrap();
         assert_eq!(resp.content, "recovered");
         assert_eq!(chat_attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn anthropic_sse_captures_signature_delta_and_passes_signed_thinking_to_claude() {
+        let mut acc = AnthropicSseAccumulator::new("claude-sonnet-4-6");
+        let lines = [
+            r#"data: {"type":"message_start","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":100,"cache_read_input_tokens":64}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Check router."}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-part-1"}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"-part-2"}}"#,
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"src/lib.rs\"}"}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}"#,
+        ];
+        for l in lines {
+            acc.feed_sse_line(l).unwrap();
+        }
+        let resp = acc.finish();
+        assert_eq!(resp.reasoning_content.as_deref(), Some("Check router."));
+        assert_eq!(
+            resp.reasoning_signature.as_deref(),
+            Some("sig-part-1-part-2")
+        );
+
+        let provider = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
+            ProviderProtocol::Anthropic,
+            "https://api.anthropic.com/v1",
+            "sk-ant",
+            "claude-sonnet-4-6",
+        ));
+        let req = CompletionRequest {
+            model: "claude-sonnet-4-6".into(),
+            system_prompt: "sys".into(),
+            messages: vec![
+                InferenceMessage::text(ModelRole::User, "inspect"),
+                // Signed thinking block MUST be passed back to Claude with its signature.
+                InferenceMessage {
+                    role: ModelRole::Assistant,
+                    content: String::new(),
+                    images: vec![],
+                    files: vec![],
+                    reasoning_content: resp.reasoning_content.clone(),
+                    reasoning_signature: resp.reasoning_signature.clone(),
+                    tool_call_id: None,
+                    tool_calls: resp.tool_calls.clone(),
+                    is_error: false,
+                },
+                InferenceMessage::tool_result("toolu_1", "ok", false),
+                // Unsigned thinking block on Claude MUST still be omitted safely.
+                InferenceMessage {
+                    role: ModelRole::Assistant,
+                    content: String::new(),
+                    images: vec![],
+                    files: vec![],
+                    reasoning_content: Some("unsigned legacy thought".into()),
+                    reasoning_signature: None,
+                    tool_call_id: None,
+                    tool_calls: vec![ToolCall {
+                        id: "toolu_2".into(),
+                        name: "read_file".into(),
+                        arguments_json: r#"{"path":"a.rs"}"#.into(),
+                    }],
+                    is_error: false,
+                },
+                InferenceMessage::tool_result("toolu_2", "ok", false),
+            ],
+            tools: BTreeMap::new(),
+            enable_reasoning: true,
+            reasoning_effort: ReasoningEffort::High,
+            max_tokens: None,
+        };
+        let payload = provider.build_anthropic_payload(&req, false);
+        let msg1_blocks = payload["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(msg1_blocks[0]["type"], "thinking");
+        assert_eq!(msg1_blocks[0]["thinking"], "Check router.");
+        assert_eq!(msg1_blocks[0]["signature"], "sig-part-1-part-2");
+        assert_eq!(msg1_blocks[1]["type"], "tool_use");
+
+        let msg3_blocks = payload["messages"][3]["content"].as_array().unwrap();
+        assert_eq!(msg3_blocks.len(), 1);
+        assert_eq!(msg3_blocks[0]["type"], "tool_use");
     }
 }

@@ -57,11 +57,35 @@ pub struct SubagentRegistry {
     observer: Mutex<Option<SubagentObserver>>,
     parent_store: Mutex<Option<Arc<dyn EventStore>>>,
     host_env: Mutex<Option<String>>,
+    context_window: Mutex<Option<usize>>,
+    max_output_tokens: Mutex<Option<u32>>,
 }
 
 impl SubagentRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configure the effective context window inherited by spawned child subagents.
+    pub fn set_context_window(&self, context_window: Option<usize>) {
+        if let Ok(mut guard) = self.context_window.lock() {
+            *guard = context_window;
+        }
+    }
+
+    fn context_window(&self) -> Option<usize> {
+        self.context_window.lock().ok().and_then(|g| *g)
+    }
+
+    /// Configure the default max output tokens inherited by spawned child subagents.
+    pub fn set_max_output_tokens(&self, max_output_tokens: Option<u32>) {
+        if let Ok(mut guard) = self.max_output_tokens.lock() {
+            *guard = max_output_tokens;
+        }
+    }
+
+    fn max_output_tokens(&self) -> Option<u32> {
+        self.max_output_tokens.lock().ok().and_then(|g| *g)
     }
 
     /// Attach a cached host environment summary injected into child subagent prompts so
@@ -387,7 +411,9 @@ impl SubagentTool {
             self.model.clone(),
         )
         .with_reasoning_effort(effort)
-        .with_max_steps(Some(max_steps));
+        .with_max_steps(Some(max_steps))
+        .with_context_window(self.registry.context_window())
+        .with_max_output_tokens(self.registry.max_output_tokens());
 
         Ok((child_engine, thread_id, child_policy))
     }

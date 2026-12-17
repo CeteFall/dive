@@ -7,28 +7,31 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// Number of most recent tool results preserved verbatim before Pass 2 head+tail pruning.
 const RECENT_TOOL_RESULTS_VERBATIM: usize = 4;
 
-/// Trigger persistent `ThreadEvent::Compacted` checkpoint once active context reaches this %
-/// of the effective message budget.
-pub const COMPACTION_TRIGGER_PCT: usize = 82;
+/// Default auto-compaction threshold (% of effective message budget), aligned with mainstream
+/// coding harnesses (80% trigger leaves 20% headroom for generation and tool outputs).
+pub const COMPACTION_TRIGGER_PCT: usize = 80;
 
-/// Hard-limit % of effective budget at which low-yield/cooldown guards are bypassed so
-/// compaction always runs before hitting per-step truncation or context overflow.
-pub const HARD_COMPACTION_OVERRIDE_PCT: usize = 92;
-
-/// Maximum number of recent completed tool-step batches carried verbatim across a mid-turn
-/// `ThreadEvent::Compacted` boundary so the model keeps exact working context immediately
-/// after compaction without bloating the post-compaction baseline.
+/// Maximum number of recent completed tool-step batches carried across a mid-turn
+/// `ThreadEvent::Compacted` boundary so the model keeps immediate working context.
 const MID_TURN_HOT_TAIL_MAX_BATCHES: usize = 3;
 
-/// Token ceiling for the carried mid-turn hot tail window.
-const MID_TURN_HOT_TAIL_MAX_TOKENS: usize = 10_000;
+/// Computes the hard-ceiling % relative to `trigger_pct` at which cooldown / low-yield guards
+/// are bypassed so compaction always runs before per-step truncation or context overflow.
+pub fn hard_compaction_override_pct(trigger_pct: usize) -> usize {
+    trigger_pct.saturating_add(10).min(95)
+}
 
-/// Character cap for individual tool outputs carried inside a mid-turn hot tail.
-const HOT_TAIL_MAX_TOOL_OUTPUT_CHARS: usize = 3_000;
+/// Scales the carried mid-turn hot-tail budget proportionally to the model's effective message
+/// budget (10%, clamped to `[2_000, 32_000]` tokens) so small local models aren't choked and
+/// large-context models retain rich immediate working state across compaction.
+fn hot_tail_token_budget(budget_tokens: usize) -> usize {
+    (budget_tokens / 10).clamp(2_000, 32_000)
+}
 
-/// Character cap for large file-write/edit payloads inside carried hot-tail or older compacted
-/// assistant tool-call arguments (the file edits are already on disk).
-const HOT_TAIL_MAX_WRITE_ARG_CHARS: usize = 1_500;
+/// Character cap for oversized already-written file-body arguments in Pass 2 / hot-tail folding.
+fn write_arg_fold_chars(hot_tail_tokens: usize) -> usize {
+    (hot_tail_tokens / 2).clamp(1_000, 4_000)
+}
 
 pub const COMPACTION_SYSTEM_PROMPT: &str = "\
 You are compacting an ongoing software-engineering conversation so the assistant can continue seamlessly without losing critical context.
@@ -39,18 +42,9 @@ Produce a concise, high-signal structured summary in Markdown with these exact s
 4. **Open Items / Next Steps**: Anything unfinished or agreed upon next.
 Be terse, factual, and preserve exact file paths, symbol names, and error messages. Do not include filler.";
 
-/// Context window lookup by model name (matches upstream DeepSeek / Anthropic / OpenAI / Gemini specs).
+/// Context window fallback lookup by model name (delegates to shared `dive-proto` heuristic).
 pub fn model_context_window(model: &str) -> usize {
-    let m = model.to_ascii_lowercase();
-    if m.contains("gemini") || m.contains("gpt-4.1") {
-        1_000_000
-    } else if m.contains("gpt-5") {
-        400_000
-    } else if m.contains("claude") || m.contains("o3") || m.contains("o4") {
-        200_000
-    } else {
-        128_000
-    }
+    dive_proto::default_model_context_window(model) as usize
 }
 
 /// Computes the message token budget after reserving output/reasoning space, system prompt, and
@@ -185,6 +179,7 @@ pub fn should_persist_compaction(
     next_user_images: usize,
     next_user_files: usize,
     budget_tokens: usize,
+    trigger_pct: usize,
 ) -> Option<usize> {
     let window = active_event_window(history);
     // Require at least one non-Compacted event in the active window worth summarizing.
@@ -201,18 +196,19 @@ pub fn should_persist_compaction(
         + next_user_files * 4096
         + 16;
     let total = estimate_messages_tokens(&raw_msgs) + next_est;
-    let threshold = budget_tokens.saturating_mul(COMPACTION_TRIGGER_PCT) / 100;
+    let pct = trigger_pct.clamp(50, 95);
+    let threshold = budget_tokens.saturating_mul(pct) / 100;
     (total >= threshold).then_some(compactable_count)
 }
 
 /// Returns whether a long single-turn execution should persist a mid-turn `ThreadEvent::Compacted`
-/// checkpoint before sending the next step request, avoiding per-step truncation, KV-cache churn,
-/// and long-context decode degradation on 400K/1M-window models.
+/// checkpoint before sending the next step request, avoiding per-step truncation and KV-cache churn.
 pub fn should_persist_mid_turn_compaction(
     history: &[ThreadEvent],
     current_turn_id: TurnId,
     step_budget: usize,
     soft_cap_tokens: Option<usize>,
+    trigger_pct: usize,
 ) -> Option<(usize, u64)> {
     let window = active_event_window(history);
     let compactable_count = window
@@ -222,9 +218,10 @@ pub fn should_persist_mid_turn_compaction(
     if compactable_count < 8 {
         return None;
     }
-    let raw_msgs = build_active_messages(history, current_turn_id);
+    let pct = trigger_pct.clamp(50, 95);
+    let raw_msgs = build_active_messages(history, current_turn_id, step_budget);
     let estimated = estimate_messages_tokens(&raw_msgs);
-    let pct_threshold = step_budget.saturating_mul(COMPACTION_TRIGGER_PCT) / 100;
+    let pct_threshold = step_budget.saturating_mul(pct) / 100;
     let threshold = match soft_cap_tokens {
         Some(cap) => pct_threshold.min(cap),
         None => pct_threshold,
@@ -236,7 +233,7 @@ pub fn should_persist_mid_turn_compaction(
     // Prevent back-to-back low-yield compactions right after an earlier checkpoint: unless we
     // are approaching the hard context ceiling, require substantial new history beyond the
     // previous summary + carried hot tail before invalidating the KV cache again.
-    let hard_override = step_budget.saturating_mul(HARD_COMPACTION_OVERRIDE_PCT) / 100;
+    let hard_override = step_budget.saturating_mul(hard_compaction_override_pct(pct)) / 100;
     if estimated < hard_override
         && matches!(window.first(), Some(ThreadEvent::Compacted { .. }))
         && window.len() > 1
@@ -493,7 +490,7 @@ pub fn events_to_messages_with_refs(
     referenced_sessions: &[String],
     budget_tokens: usize,
 ) -> Vec<InferenceMessage> {
-    let active_msgs = build_active_messages(events, current_turn_id);
+    let active_msgs = build_active_messages(events, current_turn_id, budget_tokens);
     let mut out = Vec::with_capacity(referenced_sessions.len() + active_msgs.len());
     for block in referenced_sessions {
         out.push(InferenceMessage::text(ModelRole::System, block.clone()));
@@ -507,7 +504,11 @@ pub fn events_to_messages_with_refs(
 /// turn's tool loop), preserves a deterministic hot tail of the most recent completed tool-step
 /// batches right after the summary + continuation anchor so the model retains exact working state
 /// without breaking KV-cache prefix stability across subsequent steps.
-fn build_active_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec<InferenceMessage> {
+fn build_active_messages(
+    events: &[ThreadEvent],
+    current_turn_id: TurnId,
+    budget_tokens: usize,
+) -> Vec<InferenceMessage> {
     let Some(compacted_idx) = events
         .iter()
         .rposition(|ev| matches!(ev, ThreadEvent::Compacted { .. }))
@@ -515,7 +516,7 @@ fn build_active_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec
         return map_events_to_raw_messages(events, current_turn_id);
     };
 
-    let hot_tail = extract_mid_turn_hot_tail(events, compacted_idx, current_turn_id);
+    let hot_tail = extract_mid_turn_hot_tail(events, compacted_idx, current_turn_id, budget_tokens);
     let mut post_msgs = map_events_to_raw_messages(&events[compacted_idx..], current_turn_id);
     if hot_tail.is_empty() {
         return post_msgs;
@@ -619,11 +620,12 @@ fn compact_oversized_tool_call_args(call: &mut ToolCall, max_field_chars: usize)
 }
 
 /// Extracts up to `MID_TURN_HOT_TAIL_MAX_BATCHES` complete tool-call/result batches immediately
-/// preceding a mid-turn `ThreadEvent::Compacted` event (bounded by `MID_TURN_HOT_TAIL_MAX_TOKENS`).
+/// preceding a mid-turn `ThreadEvent::Compacted` event, scaled proportionally to `budget_tokens`.
 fn extract_mid_turn_hot_tail(
     events: &[ThreadEvent],
     compacted_idx: usize,
     current_turn_id: TurnId,
+    budget_tokens: usize,
 ) -> Vec<InferenceMessage> {
     let ThreadEvent::Compacted {
         turn_id: compact_turn_id,
@@ -668,25 +670,28 @@ fn extract_mid_turn_hot_tail(
     // is no `UserMessage` in the slice.
     pre_msgs.retain(|m| m.role != ModelRole::User);
 
-    // Deterministically normalize carried hot-tail messages so a single giant write_file payload
-    // or verbose tool output cannot bloat the post-compaction baseline:
-    // - Strip verbose pre-compaction reasoning text (keeping empty `Some("")` for DeepSeek).
+    // Deterministically normalize carried hot-tail messages scaled to `budget_tokens` so a single
+    // giant write_file payload or verbose tool output cannot bloat the post-compaction baseline:
+    // - Strip verbose pre-compaction reasoning text & signature (keeping empty `Some("")` for DeepSeek).
     // - Fold oversized write_file/edit_file/multi_edit payloads already applied on disk.
-    // - Cap individual hot-tail tool outputs.
+    // - Cap individual hot-tail tool outputs proportionally.
+    let hot_tail_budget = hot_tail_token_budget(budget_tokens);
+    let max_write_chars = write_arg_fold_chars(hot_tail_budget);
+    let max_tool_output_chars = (hot_tail_budget * 4 / 3).clamp(1_500, 12_000);
     for msg in &mut pre_msgs {
         if msg.role == ModelRole::Assistant {
             if msg.reasoning_content.is_some() {
                 msg.reasoning_content = Some(String::new());
             }
+            msg.reasoning_signature = None;
             for tc in &mut msg.tool_calls {
-                compact_oversized_tool_call_args(tc, HOT_TAIL_MAX_WRITE_ARG_CHARS);
+                compact_oversized_tool_call_args(tc, max_write_chars);
             }
-        } else if msg.role == ModelRole::Tool
-            && msg.content.chars().count() > HOT_TAIL_MAX_TOOL_OUTPUT_CHARS
+        } else if msg.role == ModelRole::Tool && msg.content.chars().count() > max_tool_output_chars
         {
             msg.content = truncate_head_tail(
                 &msg.content,
-                HOT_TAIL_MAX_TOOL_OUTPUT_CHARS,
+                max_tool_output_chars,
                 "trimmed hot-tail tool output",
             );
         }
@@ -702,10 +707,10 @@ fn extract_mid_turn_hot_tail(
     let mut out = Vec::new();
     for &(s, e) in ranges.iter().rev().take(MID_TURN_HOT_TAIL_MAX_BATCHES) {
         let step_tokens = estimate_messages_tokens(&pre_msgs[s..e]);
-        if !selected_ranges.is_empty() && used_tokens + step_tokens > MID_TURN_HOT_TAIL_MAX_TOKENS {
+        if !selected_ranges.is_empty() && used_tokens + step_tokens > hot_tail_budget {
             break;
         }
-        if selected_ranges.is_empty() && step_tokens > MID_TURN_HOT_TAIL_MAX_TOKENS {
+        if selected_ranges.is_empty() && step_tokens > hot_tail_budget {
             // Still preserve the single most recent step with bounded tool outputs so the model
             // always sees the immediate result it was acting on.
             out.extend_from_slice(&pre_msgs[s..e]);
@@ -840,6 +845,7 @@ fn map_events_to_raw_messages(
     let mut pending_calls: Vec<ToolCall> = Vec::new();
     let mut pending_brief: Option<String> = None;
     let mut pending_reasoning: Option<String> = None;
+    let mut pending_signature: Option<String> = None;
     let mut pending_turn: Option<TurnId> = None;
     let mut awaiting_tool_ids: Vec<String> = Vec::new();
 
@@ -857,16 +863,18 @@ fn map_events_to_raw_messages(
                        pending: &mut Vec<ToolCall>,
                        brief: &mut Option<String>,
                        reasoning: &mut Option<String>,
+                       signature: &mut Option<String>,
                        p_turn: &mut Option<TurnId>,
                        awaiting: &mut Vec<String>| {
         if !pending.is_empty() {
             close_orphans(out, awaiting);
             let keep_reasoning = *p_turn == Some(current_turn_id);
-            let rc = if keep_reasoning {
-                Some(reasoning.take().unwrap_or_default())
+            let (rc, sig) = if keep_reasoning {
+                (Some(reasoning.take().unwrap_or_default()), signature.take())
             } else {
                 reasoning.take();
-                None
+                signature.take();
+                (None, None)
             };
             let calls = std::mem::take(pending);
             awaiting.extend(calls.iter().map(|c| c.id.clone()));
@@ -876,6 +884,7 @@ fn map_events_to_raw_messages(
                 images: vec![],
                 files: vec![],
                 reasoning_content: rc,
+                reasoning_signature: sig,
                 tool_call_id: None,
                 tool_calls: calls,
                 is_error: false,
@@ -892,6 +901,7 @@ fn map_events_to_raw_messages(
                     &mut pending_calls,
                     &mut pending_brief,
                     &mut pending_reasoning,
+                    &mut pending_signature,
                     &mut pending_turn,
                     &mut awaiting_tool_ids,
                 );
@@ -906,6 +916,7 @@ fn map_events_to_raw_messages(
                 call,
                 brief,
                 reasoning_content,
+                reasoning_signature,
                 ..
             } => {
                 if pending_turn.is_some() && pending_turn != Some(*turn_id) {
@@ -914,6 +925,7 @@ fn map_events_to_raw_messages(
                         &mut pending_calls,
                         &mut pending_brief,
                         &mut pending_reasoning,
+                        &mut pending_signature,
                         &mut pending_turn,
                         &mut awaiting_tool_ids,
                     );
@@ -925,6 +937,9 @@ fn map_events_to_raw_messages(
                 if pending_reasoning.is_none() && reasoning_content.is_some() {
                     pending_reasoning = reasoning_content.clone();
                 }
+                if pending_signature.is_none() && reasoning_signature.is_some() {
+                    pending_signature = reasoning_signature.clone();
+                }
                 pending_calls.push(call.clone());
             }
             ThreadEvent::ToolCompleted { result, .. } => {
@@ -933,6 +948,7 @@ fn map_events_to_raw_messages(
                     &mut pending_calls,
                     &mut pending_brief,
                     &mut pending_reasoning,
+                    &mut pending_signature,
                     &mut pending_turn,
                     &mut awaiting_tool_ids,
                 );
@@ -960,6 +976,7 @@ fn map_events_to_raw_messages(
                     &mut pending_calls,
                     &mut pending_brief,
                     &mut pending_reasoning,
+                    &mut pending_signature,
                     &mut pending_turn,
                     &mut awaiting_tool_ids,
                 );
@@ -976,6 +993,7 @@ fn map_events_to_raw_messages(
                     images: images.clone(),
                     files: files.clone(),
                     reasoning_content: None,
+                    reasoning_signature: None,
                     tool_call_id: None,
                     tool_calls: vec![],
                     is_error: false,
@@ -987,6 +1005,7 @@ fn map_events_to_raw_messages(
                     &mut pending_calls,
                     &mut pending_brief,
                     &mut pending_reasoning,
+                    &mut pending_signature,
                     &mut pending_turn,
                     &mut awaiting_tool_ids,
                 );
@@ -1004,6 +1023,7 @@ fn map_events_to_raw_messages(
         &mut pending_calls,
         &mut pending_brief,
         &mut pending_reasoning,
+        &mut pending_signature,
         &mut pending_turn,
         &mut awaiting_tool_ids,
     );
@@ -1220,10 +1240,11 @@ pub fn fit_messages_to_budget(
                 truncate_head_tail(&msgs[idx].content, 320, "compacted earlier tool output");
         }
     }
+    let fold_chars = write_arg_fold_chars(hot_tail_token_budget(budget_tokens));
     for msg in &mut msgs[..protected_from] {
         if msg.role == ModelRole::Assistant {
             for tc in &mut msg.tool_calls {
-                compact_oversized_tool_call_args(tc, HOT_TAIL_MAX_WRITE_ARG_CHARS);
+                compact_oversized_tool_call_args(tc, fold_chars);
             }
         }
     }
@@ -1391,12 +1412,13 @@ fn enforce_hard_budget(msgs: &mut Vec<InferenceMessage>, budget_tokens: usize) {
             ));
             continue;
         }
-        // Strip reasoning_content on non-final messages if present.
+        // Strip reasoning_content & signature on non-final messages if present.
         if let Some(m) = msgs
             .iter_mut()
             .find(|m| m.reasoning_content.as_ref().is_some_and(|r| !r.is_empty()))
         {
             m.reasoning_content = Some(String::new());
+            m.reasoning_signature = None;
             continue;
         }
         // Shrink the largest message's content proportionally.
@@ -1468,6 +1490,7 @@ mod tests {
                 },
                 brief: None,
                 reasoning_content: Some("long verbose reasoning trace ".repeat(20)),
+                reasoning_signature: Some("sig-pre-compaction".into()),
                 usage: None,
                 timestamp: Utc::now(),
             },
@@ -1573,10 +1596,11 @@ mod tests {
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             );
         }
-        // Carried hot-tail assistant messages strip verbose reasoning to save tokens.
+        // Carried hot-tail assistant messages strip verbose reasoning & signature to save tokens.
         for m in &msgs_step0 {
             if m.role == ModelRole::Assistant {
                 assert_eq!(m.reasoning_content.as_deref(), Some(""));
+                assert_eq!(m.reasoning_signature, None);
             }
         }
 
@@ -1720,12 +1744,12 @@ mod tests {
                 .contains("omitted written file body already on disk")
         );
         assert!(
-            estimate_message_tokens(asst) < 600,
+            estimate_message_tokens(asst) < 1_500,
             "folded hot-tail write_file must not bloat post-compaction baseline"
         );
 
-        // Low-yield guard: adding 4 tiny tool pairs after a large summary (total >= 82% soft
-        // cap, but new content < threshold/3 and total < 92% hard ceiling) must NOT trigger
+        // Low-yield guard: adding 4 tiny tool pairs after a large summary (total >= 80% trigger,
+        // but new content < threshold/3 and total < 90% hard ceiling) must NOT trigger
         // an immediate low-yield compaction.
         for i in 0..4 {
             history.extend(dummy_tool_pair(
@@ -1737,18 +1761,41 @@ mod tests {
                 "ok",
             ));
         }
-        let active_tokens = estimate_messages_tokens(&build_active_messages(&history, turn_id));
-        // Choose budget so active_tokens is ~85% of step_budget (>= 82% trigger, < 92% hard cap).
+        let active_tokens =
+            estimate_messages_tokens(&build_active_messages(&history, turn_id, 10_000));
+        // Choose budget so active_tokens is ~85% of step_budget (>= 80% trigger, < 90% hard cap).
         let step_budget = (active_tokens * 100) / 85;
         assert!(
-            should_persist_mid_turn_compaction(&history, turn_id, step_budget, None).is_none(),
+            should_persist_mid_turn_compaction(
+                &history,
+                turn_id,
+                step_budget,
+                None,
+                COMPACTION_TRIGGER_PCT,
+            )
+            .is_none(),
             "low-yield compaction right after prior checkpoint should be suppressed"
         );
-        // Once approaching the 92% hard ceiling, compaction MUST still proceed.
-        let tight_budget = (active_tokens * 100) / 94;
+        // Once approaching the 90% hard ceiling, compaction MUST still proceed.
+        let tight_budget = (active_tokens * 100) / 93;
         assert!(
-            should_persist_mid_turn_compaction(&history, turn_id, tight_budget, None).is_some(),
+            should_persist_mid_turn_compaction(
+                &history,
+                turn_id,
+                tight_budget,
+                None,
+                COMPACTION_TRIGGER_PCT,
+            )
+            .is_some(),
             "hard ceiling override must still allow compaction"
         );
+
+        // Hot-tail budget scales proportionally with budget_tokens (10%, clamped [2_000, 32_000]).
+        assert_eq!(hot_tail_token_budget(16_000), 2_000);
+        assert_eq!(hot_tail_token_budget(100_000), 10_000);
+        assert_eq!(hot_tail_token_budget(200_000), 20_000);
+        assert_eq!(hot_tail_token_budget(900_000), 32_000);
+        assert_eq!(hard_compaction_override_pct(80), 90);
+        assert_eq!(hard_compaction_override_pct(90), 95);
     }
 }

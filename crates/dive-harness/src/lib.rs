@@ -5,12 +5,12 @@ pub mod tools;
 use async_trait::async_trait;
 use chrono::Utc;
 use context::{
-    COMPACTION_SYSTEM_PROMPT, TokenCalibrator, active_event_window,
+    COMPACTION_SYSTEM_PROMPT, COMPACTION_TRIGGER_PCT, TokenCalibrator, active_event_window,
     build_deterministic_compaction_summary, effective_message_budget, estimate_messages_tokens,
     estimate_text_tokens, estimate_tool_schemas_tokens, events_to_messages,
     events_to_messages_with_refs, extract_session_refs, finalize_compaction_summary,
-    model_context_window, render_events_for_compaction, should_persist_compaction,
-    should_persist_mid_turn_compaction,
+    hard_compaction_override_pct, model_context_window, render_events_for_compaction,
+    should_persist_compaction, should_persist_mid_turn_compaction,
 };
 use dive_llm::{CompletionRequest, LlmError, ModelProvider, StreamDelta, ToolSchema};
 use dive_proto::{
@@ -245,6 +245,8 @@ pub struct HarnessEngine {
     reasoning_effort: ReasoningEffort,
     max_steps: Option<usize>,
     context_window_override: Option<usize>,
+    max_output_tokens: Option<u32>,
+    compaction_trigger_pct: usize,
     soft_compaction_tokens: Option<usize>,
     max_tool_concurrency: usize,
     job_registry: Option<Arc<JobRegistry>>,
@@ -272,6 +274,8 @@ impl HarnessEngine {
             reasoning_effort: ReasoningEffort::Medium,
             max_steps: None,
             context_window_override: None,
+            max_output_tokens: None,
+            compaction_trigger_pct: COMPACTION_TRIGGER_PCT,
             soft_compaction_tokens: None,
             max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
             job_registry: None,
@@ -307,8 +311,21 @@ impl HarnessEngine {
         self
     }
 
+    /// Optional explicit default `max_tokens` per completion step.
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+
+    /// Optional auto-compaction trigger percentage of effective message budget (clamped `50..=95`,
+    /// defaults to `80`).
+    pub fn with_compaction_trigger_pct(mut self, pct: usize) -> Self {
+        self.compaction_trigger_pct = pct.clamp(50, 95);
+        self
+    }
+
     /// Optional absolute soft token cap for proactive mid-turn compaction.
-    /// Defaults to `None` (compacts strictly at 82% of the model's effective context budget).
+    /// Defaults to `None` (compacts strictly at `compaction_trigger_pct` of effective context budget).
     pub fn with_soft_compaction_tokens(mut self, cap: Option<usize>) -> Self {
         self.soft_compaction_tokens = cap;
         self
@@ -421,9 +438,14 @@ impl HarnessEngine {
 
         // Persist a prefix-stable compaction checkpoint BEFORE appending the new user turn
         // whenever active history + incoming prompt approaches the context budget.
-        if let Some(compacted_events) =
-            should_persist_compaction(&history, &prompt_str, images.len(), files.len(), raw_budget)
-        {
+        if let Some(compacted_events) = should_persist_compaction(
+            &history,
+            &prompt_str,
+            images.len(),
+            files.len(),
+            raw_budget,
+            self.compaction_trigger_pct,
+        ) {
             let before_msgs = events_to_messages(&history, turn_id, usize::MAX / 2);
             let before_tokens = estimate_messages_tokens(&before_msgs) as u64;
             let summary = self
@@ -485,8 +507,8 @@ impl HarnessEngine {
             let adjusted_soft_cap = self
                 .soft_compaction_tokens
                 .map(|cap| calibrator.adjusted_budget(cap));
-            let hard_override_tokens =
-                (step_budget.saturating_mul(context::HARD_COMPACTION_OVERRIDE_PCT) / 100) as u64;
+            let hard_override_pct = hard_compaction_override_pct(self.compaction_trigger_pct);
+            let hard_override_tokens = (step_budget.saturating_mul(hard_override_pct) / 100) as u64;
             if step > 0
                 && last_mid_turn_compact_step.is_none_or(|prev| step >= prev + 4)
                 && let Some((compacted_events, before_tokens)) = should_persist_mid_turn_compaction(
@@ -494,6 +516,7 @@ impl HarnessEngine {
                     turn_id,
                     step_budget,
                     adjusted_soft_cap,
+                    self.compaction_trigger_pct,
                 )
                 && (last_mid_turn_compact_step.is_none_or(|prev| step >= prev + 10)
                     || before_tokens >= hard_override_tokens)
@@ -567,7 +590,7 @@ impl HarnessEngine {
                     tools: BTreeMap::new(),
                     enable_reasoning: self.reasoning_effort != ReasoningEffort::Off,
                     reasoning_effort: self.reasoning_effort,
-                    max_tokens: None,
+                    max_tokens: self.max_output_tokens,
                 };
                 if let Ok(resp) = self
                     .call_provider_cancellable(&synth_req, cancel, on_chunk)
@@ -624,7 +647,7 @@ impl HarnessEngine {
                 tools: self.tool_schemas.clone(),
                 enable_reasoning: self.reasoning_effort != ReasoningEffort::Off,
                 reasoning_effort: self.reasoning_effort,
-                max_tokens: None,
+                max_tokens: self.max_output_tokens,
             };
             let prefetched: PrefetchedMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
             let _prefetch_guard = PrefetchGuard(prefetched.clone());
@@ -676,6 +699,7 @@ impl HarnessEngine {
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             };
             let step_reasoning = resp.reasoning_content.clone();
+            let step_signature = resp.reasoning_signature.clone();
             let mut inv_events = Vec::with_capacity(resp.tool_calls.len());
             for (idx, call) in resp.tool_calls.iter().enumerate() {
                 on_chunk(TurnStreamChunk::ToolInvoked(call.clone()));
@@ -686,6 +710,11 @@ impl HarnessEngine {
                     brief: if idx == 0 { step_brief.clone() } else { None },
                     reasoning_content: if idx == 0 {
                         step_reasoning.clone()
+                    } else {
+                        None
+                    },
+                    reasoning_signature: if idx == 0 {
+                        step_signature.clone()
                     } else {
                         None
                     },
@@ -1456,6 +1485,7 @@ mod tests {
                     model: "deepseek-reasoner".into(),
                     content: String::new(),
                     reasoning_content: Some("Need to call echo tool first.".into()),
+                    reasoning_signature: None,
                     tool_calls: vec![ToolCall {
                         id: "tc_1".into(),
                         name: "echo".into(),
@@ -1470,6 +1500,7 @@ mod tests {
                     model: "deepseek-reasoner".into(),
                     content: "Done! Tool returned whale-splash.".into(),
                     reasoning_content: Some("Tool succeeded.".into()),
+                    reasoning_signature: None,
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: Some(640),
                     usage: None,
@@ -1605,6 +1636,7 @@ mod tests {
                     model: "vision-test".into(),
                     content: "I see your PNG screenshot.".into(),
                     reasoning_content: None,
+                    reasoning_signature: None,
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: None,
@@ -1690,6 +1722,7 @@ mod tests {
                 },
                 brief: None,
                 reasoning_content: None,
+                reasoning_signature: None,
                 usage: None,
                 timestamp: Utc::now(),
             },
@@ -1767,6 +1800,7 @@ mod tests {
             },
             brief: None,
             reasoning_content: None,
+            reasoning_signature: None,
             usage: None,
             timestamp: Utc::now(),
         });
@@ -1794,6 +1828,7 @@ mod tests {
             },
             brief: None,
             reasoning_content: None,
+            reasoning_signature: None,
             usage: None,
             timestamp: Utc::now(),
         });
@@ -1823,6 +1858,7 @@ mod tests {
                 },
                 brief: None,
                 reasoning_content: None,
+                reasoning_signature: None,
                 usage: None,
                 timestamp: Utc::now(),
             });
@@ -1893,6 +1929,7 @@ mod tests {
                         content: "**Goal**: Finish refactor.\n**Files Modified**: src/lib.rs"
                             .into(),
                         reasoning_content: None,
+                        reasoning_signature: None,
                         tool_calls: vec![],
                         prompt_cache_hit_tokens: None,
                         usage: None,
@@ -1909,6 +1946,7 @@ mod tests {
                     model: "test-small".into(),
                     content: "ok".into(),
                     reasoning_content: None,
+                    reasoning_signature: None,
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: None,
@@ -2212,6 +2250,7 @@ mod tests {
                     model: "test-model".into(),
                     content: "Reviewed referenced session.".into(),
                     reasoning_content: None,
+                    reasoning_signature: None,
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: None,
@@ -2313,6 +2352,7 @@ mod tests {
                 },
                 brief: None,
                 reasoning_content: None,
+                reasoning_signature: None,
                 usage: None,
                 timestamp: Utc::now(),
             });
@@ -2345,6 +2385,7 @@ mod tests {
             },
             brief: None,
             reasoning_content: None,
+            reasoning_signature: None,
             usage: None,
             timestamp: Utc::now(),
         });
@@ -2547,6 +2588,7 @@ mod tests {
                 },
                 brief: None,
                 reasoning_content: None,
+                reasoning_signature: None,
                 usage: None,
                 timestamp: Utc::now(),
             });
@@ -2564,9 +2606,21 @@ mod tests {
             });
         }
         // Without soft cap on a 900K budget, ~4K tokens does not trigger compaction.
-        assert!(should_persist_mid_turn_compaction(&events, t1, 900_000, None).is_none());
+        assert!(
+            should_persist_mid_turn_compaction(&events, t1, 900_000, None, COMPACTION_TRIGGER_PCT)
+                .is_none()
+        );
         // With a 3_000-token soft cap, mid-turn compaction triggers early.
-        assert!(should_persist_mid_turn_compaction(&events, t1, 900_000, Some(3_000)).is_some());
+        assert!(
+            should_persist_mid_turn_compaction(
+                &events,
+                t1,
+                900_000,
+                Some(3_000),
+                COMPACTION_TRIGGER_PCT
+            )
+            .is_some()
+        );
     }
 
     #[tokio::test]
@@ -2593,6 +2647,7 @@ mod tests {
                     model: req.model.clone(),
                     content: format!("summary for: {user_msg}"),
                     reasoning_content: None,
+                    reasoning_signature: None,
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: Some(dive_proto::TokenUsage {
@@ -2816,6 +2871,7 @@ mod tests {
                         model: "stream-test".into(),
                         content: String::new(),
                         reasoning_content: None,
+                        reasoning_signature: None,
                         tool_calls: vec![c1, c2],
                         prompt_cache_hit_tokens: None,
                         usage: None,
@@ -2826,6 +2882,7 @@ mod tests {
                         model: "stream-test".into(),
                         content: "all done".into(),
                         reasoning_content: None,
+                        reasoning_signature: None,
                         tool_calls: vec![],
                         prompt_cache_hit_tokens: None,
                         usage: None,
@@ -2917,6 +2974,7 @@ mod tests {
                     model: req.model.clone(),
                     content: "worker done".into(),
                     reasoning_content: None,
+                    reasoning_signature: None,
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: None,
@@ -3012,6 +3070,7 @@ mod tests {
                     model: req.model.clone(),
                     content: "done".into(),
                     reasoning_content: None,
+                    reasoning_signature: None,
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: None,

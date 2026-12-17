@@ -1369,7 +1369,11 @@ impl DiveApp {
 
         let active_stream = self.active_stream();
         let is_running = self.is_active_thread_running();
-        let telemetry = compute_session_telemetry(&self.events, active_stream, &active_model);
+        let active_ctx_window = self
+            .active_provider()
+            .map(|p| p.resolve_context_window(&active_model))
+            .unwrap_or_else(|| dive_proto::default_model_context_window(&active_model));
+        let telemetry = compute_session_telemetry(&self.events, active_stream, active_ctx_window);
         let turns_lbl = if telemetry.turns == 1 {
             "turn"
         } else {
@@ -5061,6 +5065,7 @@ mod tests {
                 },
                 brief: None,
                 reasoning_content: None,
+                reasoning_signature: None,
                 usage: None,
                 timestamp: t0 + Duration::seconds(10),
             },
@@ -5104,6 +5109,7 @@ mod tests {
                 },
                 brief: None,
                 reasoning_content: None,
+                reasoning_signature: None,
                 usage: None,
                 timestamp: t0 + Duration::seconds(65),
             },
@@ -5145,6 +5151,7 @@ mod tests {
                 },
                 brief: None,
                 reasoning_content: None,
+                reasoning_signature: None,
                 usage: None,
                 timestamp: now,
             },
@@ -5159,6 +5166,7 @@ mod tests {
                 },
                 brief: None,
                 reasoning_content: None,
+                reasoning_signature: None,
                 usage: None,
                 timestamp: now,
             },

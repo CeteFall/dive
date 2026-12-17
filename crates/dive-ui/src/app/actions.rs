@@ -543,6 +543,10 @@ impl DiveApp {
             }
         }
 
+        if self.sync_execution_dock_plan_completion() {
+            advanced = true;
+        }
+
         // Periodically refresh the subagent transcript when a subagent is open in the Execution Dock.
         if let Some(ExecutionDockTab::Subagent(cid)) = self.execution_dock_tab
             && let Some(updated) = self
@@ -587,6 +591,8 @@ impl DiveApp {
             &self.api_key_input,
             &self.base_url_input,
             &self.model_input,
+            &self.context_window_input,
+            &self.max_output_tokens_input,
             &self.worktree_branch_input,
             &self.ui_font_input,
             &self.code_font_input,
@@ -1201,6 +1207,7 @@ impl DiveApp {
                                 if !is_streaming_this || is_initial_load {
                                     app.events = ev;
                                     app.warm_image_cache_for_events();
+                                    app.sync_execution_dock_plan_completion();
                                 }
                                 if is_initial_load {
                                     app.loading_thread = None;
@@ -1850,6 +1857,7 @@ impl DiveApp {
         if self.pending_draft_stream_id == Some(tid) {
             self.pending_draft_stream_id = None;
         }
+        self.sync_execution_dock_plan_completion();
         if stopped {
             self.show_toast("Stopped current generation.", false, cx);
             self.refresh_from_daemon(cx);
@@ -2158,6 +2166,7 @@ impl DiveApp {
                                     app.pending_scroll_to_bottom = true;
                                 }
                             }
+                            app.sync_execution_dock_plan_completion();
                         } else if !cancelled {
                             app.unread_threads.insert(tid);
                         }
@@ -2170,8 +2179,17 @@ impl DiveApp {
                         app.refresh_workspace_info(cx);
                         app.refresh_from_daemon(cx);
                     }
-                    Err(err) if !cancelled => app.show_toast(err, true, cx),
-                    Err(_) => {}
+                    Err(err) if !cancelled => {
+                        if app.active_thread == Some(tid) {
+                            app.sync_execution_dock_plan_completion();
+                        }
+                        app.show_toast(err, true, cx);
+                    }
+                    Err(_) => {
+                        if app.active_thread == Some(tid) {
+                            app.sync_execution_dock_plan_completion();
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -2214,6 +2232,15 @@ impl DiveApp {
             .update(cx, |i, cx| i.set_text_silent(p.base_url.clone(), cx));
         self.model_input
             .update(cx, |i, cx| i.set_text_silent(p.models.join(", "), cx));
+        let cw_text = p.context_window.map(|w| w.to_string()).unwrap_or_default();
+        self.context_window_input
+            .update(cx, |i, cx| i.set_text_silent(cw_text, cx));
+        let mo_text = p
+            .max_output_tokens
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        self.max_output_tokens_input
+            .update(cx, |i, cx| i.set_text_silent(mo_text, cx));
         let ph = Self::key_placeholder_for(p);
         self.api_key_input.update(cx, |i, cx| {
             i.set_text_silent(String::new(), cx);
@@ -2237,6 +2264,15 @@ impl DiveApp {
             .update(cx, |i, cx| i.set_text(p.base_url.clone(), w, cx));
         self.model_input
             .update(cx, |i, cx| i.set_text(p.models.join(", "), w, cx));
+        let cw_text = p.context_window.map(|w| w.to_string()).unwrap_or_default();
+        self.context_window_input
+            .update(cx, |i, cx| i.set_text(cw_text, w, cx));
+        let mo_text = p
+            .max_output_tokens
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        self.max_output_tokens_input
+            .update(cx, |i, cx| i.set_text(mo_text, w, cx));
         let ph = Self::key_placeholder_for(p);
         self.api_key_input.update(cx, |i, cx| {
             i.clear(w, cx);
@@ -2277,6 +2313,9 @@ impl DiveApp {
             i.clear(w, cx);
             i.set_placeholder(preset.api_key_placeholder.clone(), cx);
         });
+        self.context_window_input.update(cx, |i, cx| i.clear(w, cx));
+        self.max_output_tokens_input
+            .update(cx, |i, cx| i.clear(w, cx));
         if preset.requires_api_key {
             w.focus(&self.api_key_input.focus_handle(cx), cx);
         } else {
@@ -2301,6 +2340,8 @@ impl DiveApp {
                 "model-1, model-2 (or click Fetch Models)",
             ),
             (&self.api_key_input, "sk-... (optional for local endpoints)"),
+            (&self.context_window_input, "Auto (e.g. 1M, 200k, 1048576)"),
+            (&self.max_output_tokens_input, "Auto (e.g. 65536, 16k)"),
         ] {
             input.update(cx, |i, cx| {
                 i.clear(w, cx);
@@ -2650,6 +2691,45 @@ impl DiveApp {
             );
             return;
         }
+        let cw_raw = self.context_window_input.read(cx).text().trim().to_string();
+        let context_window = if cw_raw.is_empty() {
+            None
+        } else {
+            let Some(val) = dive_proto::parse_token_count_shorthand(&cw_raw) else {
+                self.show_toast(
+                    format!("Invalid Context Window \"{cw_raw}\" (use e.g. 1M, 200k, or 1048576)."),
+                    true,
+                    cx,
+                );
+                return;
+            };
+            if val < 1024 {
+                self.show_toast("Context Window must be at least 1024 tokens.", true, cx);
+                return;
+            }
+            Some(val)
+        };
+        let mo_raw = self
+            .max_output_tokens_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let max_output_tokens = if mo_raw.is_empty() {
+            None
+        } else {
+            let Some(val) = dive_proto::parse_token_count_shorthand(&mo_raw)
+                .and_then(|n| u32::try_from(n).ok())
+            else {
+                self.show_toast(
+                    format!("Invalid Max Output Tokens \"{mo_raw}\" (use e.g. 65536 or 16k)."),
+                    true,
+                    cx,
+                );
+                return;
+            };
+            Some(val)
+        };
         self.api_key_input.update(cx, |i, cx| i.clear(w, cx));
         let toast_name = name.clone();
         let req = LocalIpcRequest::UpsertProvider {
@@ -2660,6 +2740,8 @@ impl DiveApp {
             api_key,
             models,
             preset_id: self.editing_provider_preset_id.clone(),
+            context_window,
+            max_output_tokens,
             make_active: true,
         };
         self.spawn_ipc(
@@ -3184,6 +3266,7 @@ impl DiveApp {
                     if app.active_thread == Some(thread_id) {
                         app.active_thread = app.threads.iter().find(|t| !t.archived).map(|t| t.id);
                         app.events.clear();
+                        app.reset_execution_dock();
                     }
                     if remove_worktree {
                         app.show_toast("Deleted session and removed its Git worktree.", false, cx);
@@ -3221,11 +3304,32 @@ impl DiveApp {
 
     pub(super) fn reset_execution_dock(&mut self) {
         self.execution_dock_tab = None;
+        self.execution_dock_plan_all_completed = false;
         self.subagent_events_thread = None;
         self.subagent_last_status = None;
         self.subagent_events.clear();
         self.loading_subagent_events = false;
         self.last_subagent_poll_at = None;
+    }
+
+    /// Auto-collapse the expanded Tasks/Plan drawer when all checklist items transition
+    /// to `completed` or when the active turn finishes/cancels.
+    pub(super) fn sync_execution_dock_plan_completion(&mut self) -> bool {
+        let tasks = self.active_session_tasks();
+        let now_all_completed = !tasks.is_empty() && tasks.iter().all(|t| t.status == "completed");
+        let thread_running = self.is_active_thread_running();
+        let collapse = should_auto_collapse_plan_tab(
+            self.execution_dock_tab,
+            self.execution_dock_plan_all_completed,
+            now_all_completed,
+            thread_running,
+        );
+        self.execution_dock_plan_all_completed = now_all_completed;
+        if collapse {
+            self.execution_dock_tab = None;
+            return true;
+        }
+        false
     }
 
     pub(super) fn toggle_execution_dock_plan(&mut self, cx: &mut Context<Self>) {
@@ -3341,6 +3445,16 @@ impl DiveApp {
     }
 }
 
+pub(super) fn should_auto_collapse_plan_tab(
+    current_tab: Option<ExecutionDockTab>,
+    prev_all_completed: bool,
+    now_all_completed: bool,
+    thread_running: bool,
+) -> bool {
+    current_tab == Some(ExecutionDockTab::Plan)
+        && (!thread_running || (!prev_all_completed && now_all_completed))
+}
+
 pub(super) fn toggle_disclosure_key<K: Eq + std::hash::Hash>(
     set: &mut std::collections::HashSet<K>,
     key: K,
@@ -3350,5 +3464,49 @@ pub(super) fn toggle_disclosure_key<K: Eq + std::hash::Hash>(
     } else {
         set.insert(key);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_tab_auto_collapses_when_tasks_complete_or_turn_ends() {
+        // Mid-turn transition from incomplete -> all completed collapses Plan.
+        assert!(should_auto_collapse_plan_tab(
+            Some(ExecutionDockTab::Plan),
+            false,
+            true,
+            true,
+        ));
+        // If already all completed and user manually re-opened while subagents still run, stay open.
+        assert!(!should_auto_collapse_plan_tab(
+            Some(ExecutionDockTab::Plan),
+            true,
+            true,
+            true,
+        ));
+        // While running with incomplete tasks, keep user-expanded Plan open.
+        assert!(!should_auto_collapse_plan_tab(
+            Some(ExecutionDockTab::Plan),
+            false,
+            false,
+            true,
+        ));
+        // Once the turn finishes or cancels, always collapse Plan even if tasks weren't all checked off.
+        assert!(should_auto_collapse_plan_tab(
+            Some(ExecutionDockTab::Plan),
+            false,
+            false,
+            false,
+        ));
+        // Never disturb an open subagent transcript tab.
+        assert!(!should_auto_collapse_plan_tab(
+            Some(ExecutionDockTab::Subagent(ThreadId::new())),
+            false,
+            true,
+            false,
+        ));
     }
 }

@@ -2007,6 +2007,32 @@ impl DiveApp {
                     .child(
                         div()
                             .flex()
+                            .flex_row()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Context Window"))
+                                    .child(self.context_window_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Max Output Tokens"))
+                                    .child(self.max_output_tokens_input.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
                             .flex_col()
                             .gap_1p5()
                             .child(

@@ -71,6 +71,7 @@ fn assemble_response(
     model: String,
     content: String,
     reasoning: String,
+    reasoning_signature: Option<String>,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     fallback_id_prefix: &str,
     prompt_cache_hit_tokens: Option<u32>,
@@ -95,6 +96,7 @@ fn assemble_response(
         model,
         content,
         reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+        reasoning_signature: reasoning_signature.filter(|s| !s.is_empty()),
         tool_calls,
         prompt_cache_hit_tokens,
         usage,
@@ -243,6 +245,7 @@ impl SseAccumulator {
             self.model,
             self.content,
             self.reasoning,
+            None,
             self.tool_calls,
             "call",
             self.prompt_cache_hit_tokens,
@@ -258,6 +261,7 @@ pub struct AnthropicSseAccumulator {
     model: String,
     content: String,
     reasoning: String,
+    reasoning_signature: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     emitted_ready: HashSet<usize>,
     prompt_cache_hit_tokens: Option<u32>,
@@ -271,6 +275,7 @@ impl AnthropicSseAccumulator {
             model: model.into(),
             content: String::new(),
             reasoning: String::new(),
+            reasoning_signature: String::new(),
             tool_calls: BTreeMap::new(),
             emitted_ready: HashSet::new(),
             prompt_cache_hit_tokens: None,
@@ -382,6 +387,11 @@ impl AnthropicSseAccumulator {
                             self.reasoning.push_str(t);
                             deltas.push(StreamDelta::Reasoning(t.to_string()));
                         }
+                        if let Some(sig) = block["signature"].as_str()
+                            && !sig.is_empty()
+                        {
+                            self.reasoning_signature.push_str(sig);
+                        }
                     }
                     _ => {}
                 }
@@ -404,6 +414,13 @@ impl AnthropicSseAccumulator {
                         {
                             self.reasoning.push_str(t);
                             deltas.push(StreamDelta::Reasoning(t.to_string()));
+                        }
+                    }
+                    Some("signature_delta") => {
+                        if let Some(sig) = delta["signature"].as_str()
+                            && !sig.is_empty()
+                        {
+                            self.reasoning_signature.push_str(sig);
                         }
                     }
                     Some("input_json_delta") => {
@@ -446,6 +463,7 @@ impl AnthropicSseAccumulator {
             self.model,
             self.content,
             self.reasoning,
+            (!self.reasoning_signature.is_empty()).then_some(self.reasoning_signature),
             self.tool_calls,
             "toolu",
             self.prompt_cache_hit_tokens,

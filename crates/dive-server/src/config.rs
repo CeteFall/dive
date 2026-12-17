@@ -4,6 +4,7 @@ use dive_proto::{
     SandboxMode, find_provider_preset,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Legacy single-provider configuration (`llm.json`), automatically migrated into `runtime.json`.
@@ -32,6 +33,12 @@ pub struct StoredProvider {
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_context_windows: BTreeMap<String, u64>,
 }
 
 impl StoredProvider {
@@ -44,7 +51,14 @@ impl StoredProvider {
             has_api_key: !self.api_key.trim().is_empty(),
             models: self.models.clone(),
             preset_id: self.preset_id.clone(),
+            context_window: self.context_window,
+            max_output_tokens: self.max_output_tokens,
+            model_context_windows: self.model_context_windows.clone(),
         }
+    }
+
+    pub(crate) fn resolve_context_window(&self, model: &str) -> usize {
+        self.to_public().resolve_context_window(model) as usize
     }
 }
 
@@ -140,6 +154,9 @@ impl PersistedRuntimeConfig {
                 api_key: effective.api_key.clone(),
                 models,
                 preset_id: None,
+                context_window: None,
+                max_output_tokens: effective.default_max_tokens,
+                model_context_windows: BTreeMap::new(),
             });
             id
         } else if is_default_ollama {
@@ -164,6 +181,9 @@ impl PersistedRuntimeConfig {
             },
             models: deepseek_models,
             preset_id: Some("deepseek".into()),
+            context_window: None,
+            max_output_tokens: None,
+            model_context_windows: BTreeMap::new(),
         });
 
         let mut ollama_models = vec!["deepseek-r1:14b".into(), "qwen2.5-coder:14b".into()];
@@ -182,6 +202,9 @@ impl PersistedRuntimeConfig {
             },
             models: ollama_models,
             preset_id: Some("ollama".into()),
+            context_window: None,
+            max_output_tokens: None,
+            model_context_windows: BTreeMap::new(),
         });
 
         Self {
@@ -222,6 +245,15 @@ impl PersistedRuntimeConfig {
             .unwrap_or(&self.providers[0])
     }
 
+    pub(crate) fn active_context_window(&self) -> usize {
+        self.active_provider()
+            .resolve_context_window(&self.active_model)
+    }
+
+    pub(crate) fn active_max_output_tokens(&self) -> Option<u32> {
+        self.active_provider().max_output_tokens
+    }
+
     pub(crate) fn active_deepseek_config(&self) -> DeepSeekConfig {
         let p = self.active_provider();
         DeepSeekConfig::with_protocol(
@@ -230,6 +262,7 @@ impl PersistedRuntimeConfig {
             p.api_key.clone(),
             self.active_model.clone(),
         )
+        .with_default_max_tokens(p.max_output_tokens)
     }
 
     pub(crate) fn snapshot(&self) -> RuntimeSettingsSnapshot {

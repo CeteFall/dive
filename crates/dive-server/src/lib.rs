@@ -148,6 +148,8 @@ impl WhaleDaemon {
     fn build_llm_and_harness(
         deepseek: &DeepSeekConfig,
         reasoning_effort: ReasoningEffort,
+        context_window: Option<usize>,
+        max_output_tokens: Option<u32>,
         store: Arc<dyn EventStore>,
         jobs: Arc<JobRegistry>,
         worktree_root: Option<&Path>,
@@ -166,6 +168,8 @@ impl WhaleDaemon {
             reasoning_effort,
         );
         subagents.set_host_env(cached_host_environment_summary());
+        subagents.set_context_window(context_window);
+        subagents.set_max_output_tokens(max_output_tokens);
 
         let harness = Arc::new(
             HarnessEngine::new(
@@ -177,6 +181,8 @@ impl WhaleDaemon {
                 deepseek.default_model.clone(),
             )
             .with_reasoning_effort(reasoning_effort)
+            .with_context_window(context_window)
+            .with_max_output_tokens(max_output_tokens)
             .with_job_registry(jobs)
             .with_subagent_registry(subagents),
         );
@@ -230,6 +236,8 @@ impl WhaleDaemon {
         let (llm, harness) = Self::build_llm_and_harness(
             &effective_deepseek,
             runtime_state.reasoning_effort,
+            Some(runtime_state.active_context_window()),
+            runtime_state.active_max_output_tokens(),
             store.clone(),
             jobs.clone(),
             Some(&config.worktree_root),
@@ -305,6 +313,8 @@ impl WhaleDaemon {
         let (llm, harness) = Self::build_llm_and_harness(
             &cfg,
             state.reasoning_effort,
+            Some(state.active_context_window()),
+            state.active_max_output_tokens(),
             self.store.clone(),
             self.jobs.clone(),
             Some(&self.worktree_root),
@@ -393,6 +403,8 @@ impl WhaleDaemon {
         api_key: Option<String>,
         models: Vec<String>,
         preset_id: Option<String>,
+        context_window: Option<u64>,
+        max_output_tokens: Option<u32>,
         make_active: bool,
     ) -> Result<RuntimeSettingsSnapshot, String> {
         let name = name.trim().to_string();
@@ -431,11 +443,16 @@ impl WhaleDaemon {
             id.trim().to_string()
         };
 
+        let context_window = context_window.filter(|&w| w >= 1024);
+        let max_output_tokens = max_output_tokens.filter(|&m| m > 0);
+
         let first_model =
             if let Some(existing) = state.providers.iter_mut().find(|p| p.id == target_id) {
                 existing.name = name;
                 existing.protocol = protocol;
                 existing.base_url = base_url;
+                existing.context_window = context_window;
+                existing.max_output_tokens = max_output_tokens;
                 if let Some(pid) = normalized_preset_id {
                     existing.preset_id = Some(pid);
                 }
@@ -481,6 +498,9 @@ impl WhaleDaemon {
                     api_key: resolved_key.unwrap_or_default(),
                     models: new_models,
                     preset_id: normalized_preset_id,
+                    context_window,
+                    max_output_tokens,
+                    model_context_windows: BTreeMap::new(),
                 });
                 m0
             };
@@ -539,7 +559,32 @@ impl WhaleDaemon {
             resolved_key,
             String::new(),
         ));
-        client.fetch_models().await.map_err(|e| e.to_string())
+        let discovered = client
+            .fetch_models_with_metadata()
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(pid) = provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut state = write_lock(&self.runtime_state);
+            let mut updated = false;
+            if let Some(provider) = state.providers.iter_mut().find(|p| p.id == pid) {
+                for m in &discovered {
+                    if let Some(cw) = m.context_window
+                        && provider.model_context_windows.get(&m.id).copied() != Some(cw)
+                    {
+                        provider.model_context_windows.insert(m.id.clone(), cw);
+                        updated = true;
+                    }
+                }
+            }
+            if updated && let Some(path) = &self.runtime_config_path {
+                let _ = state.save(path);
+            }
+        }
+        Ok(discovered.into_iter().map(|m| m.id).collect())
     }
 
     pub fn delete_provider(&self, id: &str) -> Result<RuntimeSettingsSnapshot, String> {
@@ -859,6 +904,7 @@ mod tests {
                         model: "mock".into(),
                         content: String::new(),
                         reasoning_content: None,
+                        reasoning_signature: None,
                         tool_calls: vec![ToolCall {
                             id: "call_1".into(),
                             name: "list_dir".into(),
@@ -878,6 +924,7 @@ mod tests {
                         model: "mock".into(),
                         content: format!("final:{tool_out}"),
                         reasoning_content: None,
+                        reasoning_signature: None,
                         tool_calls: vec![],
                         prompt_cache_hit_tokens: None,
                         usage: None,
@@ -1084,6 +1131,8 @@ mod tests {
                         "deepseek/deepseek-chat".into(),
                     ],
                     preset_id: Some("openrouter".into()),
+                    context_window: Some(200_000),
+                    max_output_tokens: Some(32_768),
                     make_active: true,
                 },
             )
@@ -1166,8 +1215,8 @@ mod tests {
             );
             let body = serde_json::json!({
                 "data": [
-                    {"id": "my-custom-coder-32b"},
-                    {"id": "my-custom-fast-7b"}
+                    {"id": "my-custom-coder-32b", "context_length": 1_048_576},
+                    {"id": "my-custom-fast-7b", "context_window": 262_144}
                 ]
             })
             .to_string();
@@ -1193,6 +1242,8 @@ mod tests {
                     api_key: Some("sk-ant-test".into()),
                     models: vec![],
                     preset_id: Some("anthropic".into()),
+                    context_window: None,
+                    max_output_tokens: None,
                     make_active: true,
                 },
             )
@@ -1221,6 +1272,8 @@ mod tests {
                     api_key: Some("sk-custom-secret".into()),
                     models: vec!["placeholder-model".into()],
                     preset_id: None,
+                    context_window: None,
+                    max_output_tokens: None,
                     make_active: false,
                 },
             )
@@ -1250,6 +1303,8 @@ mod tests {
                     api_key: None,
                     models: vec!["x".into()],
                     preset_id: None,
+                    context_window: None,
+                    max_output_tokens: None,
                     make_active: false,
                 },
             )
@@ -1260,7 +1315,7 @@ mod tests {
             .handle_local_ipc(
                 None,
                 LocalIpcRequest::FetchProviderModels {
-                    provider_id: Some(custom_id),
+                    provider_id: Some(custom_id.clone()),
                     protocol: ProviderProtocol::OpenAiCompatible,
                     base_url: custom_url,
                     api_key: None,
@@ -1277,6 +1332,12 @@ mod tests {
 
         let reloaded = make_daemon();
         let snap = reloaded.runtime_settings();
+        let custom = snap.providers.iter().find(|p| p.id == custom_id).unwrap();
+        assert_eq!(
+            custom.resolve_context_window("my-custom-coder-32b"),
+            1_048_576
+        );
+        assert_eq!(custom.resolve_context_window("my-custom-fast-7b"), 262_144);
         let anth = snap.providers.iter().find(|p| p.id == "anthropic").unwrap();
         assert_eq!(anth.protocol, ProviderProtocol::Anthropic);
         assert_eq!(anth.preset_id.as_deref(), Some("anthropic"));

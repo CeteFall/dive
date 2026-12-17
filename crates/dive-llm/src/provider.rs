@@ -29,6 +29,18 @@ pub struct DeepSeekConfig {
     pub base_url: String,
     pub api_key: String,
     pub default_model: String,
+    /// Optional provider-configured default `max_tokens` for completion requests when the
+    /// caller does not pass an explicit per-request `max_tokens`.
+    pub default_max_tokens: Option<u32>,
+}
+
+/// Model entry discovered from a provider's `/models` endpoint, including optional capability
+/// metadata when reported by the upstream gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u32>,
 }
 
 /// Semantic alias for multi-provider configuration.
@@ -41,6 +53,7 @@ impl DeepSeekConfig {
             base_url: "https://api.deepseek.com/v1".into(),
             api_key: api_key.into(),
             default_model: "deepseek-reasoner".into(),
+            default_max_tokens: None,
         }
     }
 
@@ -54,6 +67,7 @@ impl DeepSeekConfig {
             base_url: base_url.into(),
             api_key: api_key.into(),
             default_model: default_model.into(),
+            default_max_tokens: None,
         }
     }
 
@@ -68,7 +82,13 @@ impl DeepSeekConfig {
             base_url: base_url.into(),
             api_key: api_key.into(),
             default_model: default_model.into(),
+            default_max_tokens: None,
         }
+    }
+
+    pub fn with_default_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.default_max_tokens = max_tokens;
+        self
     }
 }
 
@@ -438,7 +458,7 @@ impl DeepSeekProvider {
         {
             payload["reasoning_effort"] = Value::String(effort_str.to_string());
         }
-        if let Some(max_tokens) = req.max_tokens {
+        if let Some(max_tokens) = req.max_tokens.or(self.config.default_max_tokens) {
             payload["max_tokens"] = Value::from(max_tokens);
         }
         payload
@@ -505,13 +525,19 @@ impl DeepSeekProvider {
                     }
                 }
                 ModelRole::Assistant => {
-                    // DeepSeek Messages endpoints preserve reasoning continuity & KV prefix cache
-                    // by receiving `[thinking?, text?, tool_use*]` blocks without a signature.
-                    // Official Anthropic Claude requires a cryptographic `signature` on thinking
-                    // blocks, so we only pass back unsigned thinking blocks for DeepSeek targets.
-                    let pass_thinking = is_deepseek
-                        .then(|| msg.reasoning_content.as_deref().filter(|s| !s.is_empty()))
-                        .flatten();
+                    // Pass back `thinking` blocks whenever we have the provider's cryptographic/session
+                    // `signature` (preserving multi-step reasoning & prompt-cache prefix hits on
+                    // official Anthropic Claude AND DeepSeek/ModelHub gateways), or for DeepSeek
+                    // targets even when unsigned.
+                    let rc_nonempty = msg.reasoning_content.as_deref().filter(|s| !s.is_empty());
+                    let sig_nonempty = msg.reasoning_signature.as_deref().filter(|s| !s.is_empty());
+                    let pass_thinking = if sig_nonempty.is_some() {
+                        rc_nonempty.map(|rc| (rc, sig_nonempty))
+                    } else if is_deepseek {
+                        rc_nonempty.map(|rc| (rc, None))
+                    } else {
+                        None
+                    };
 
                     if msg.tool_calls.is_empty() && pass_thinking.is_none() {
                         messages.push(
@@ -519,11 +545,15 @@ impl DeepSeekProvider {
                         );
                     } else {
                         let mut blocks = Vec::new();
-                        if let Some(rc) = pass_thinking {
-                            blocks.push(serde_json::json!({
+                        if let Some((rc, sig)) = pass_thinking {
+                            let mut tb = serde_json::json!({
                                 "type": "thinking",
                                 "thinking": rc,
-                            }));
+                            });
+                            if let Some(s) = sig {
+                                tb["signature"] = Value::String(s.to_string());
+                            }
+                            blocks.push(tb);
                         }
                         if !msg.content.is_empty() {
                             blocks.push(serde_json::json!({ "type": "text", "text": msg.content }));
@@ -604,11 +634,11 @@ impl DeepSeekProvider {
             }
         }
 
+        let effective_max_tokens = req.max_tokens.or(self.config.default_max_tokens);
         let (max_tokens, thinking_val, output_config_val) = if is_deepseek {
-            // DeepSeek Messages protocol (aligned with deepseek-harness):
-            // `thinking: { type: "enabled" }` + `output_config: { effort: "low"|"high"|"max" }`,
-            // with generous 64K default output budget and no artificial `budget_tokens` choke.
-            let max_tokens = req.max_tokens.unwrap_or(65_536);
+            // DeepSeek Messages protocol: `thinking: { type: "enabled" }` + `output_config.effort`,
+            // with generous 64K default output budget unless configured otherwise.
+            let max_tokens = effective_max_tokens.unwrap_or(65_536);
             if req.enable_reasoning && req.reasoning_effort != ReasoningEffort::Off {
                 let effort = match req.reasoning_effort {
                     ReasoningEffort::Off => "low",
@@ -641,9 +671,11 @@ impl DeepSeekProvider {
                 None
             };
             let max_tokens = if let Some(budget) = thinking_budget {
-                req.max_tokens.unwrap_or(budget + 16_384).max(budget + 1024)
+                effective_max_tokens
+                    .unwrap_or(budget + 16_384)
+                    .max(budget + 1024)
             } else {
-                req.max_tokens.unwrap_or(16_384)
+                effective_max_tokens.unwrap_or(16_384)
             };
             let thinking = thinking_budget.map(|budget| {
                 serde_json::json!({
@@ -705,8 +737,20 @@ impl DeepSeekProvider {
         self.complete(&completion).await
     }
 
-    /// Query the provider's `/models` endpoint to dynamically discover available models.
+    /// Query the provider's `/models` endpoint to dynamically discover available model IDs.
     pub async fn fetch_models(&self) -> Result<Vec<String>, LlmError> {
+        Ok(self
+            .fetch_models_with_metadata()
+            .await?
+            .into_iter()
+            .map(|m| m.id)
+            .collect())
+    }
+
+    /// Query the provider's `/models` endpoint and extract optional capability metadata
+    /// (`context_length`, `context_window`, `max_context_tokens`, `max_output_tokens`, etc.)
+    /// whenever reported by the upstream gateway.
+    pub async fn fetch_models_with_metadata(&self) -> Result<Vec<DiscoveredModel>, LlmError> {
         let url = self.models_endpoint_url();
         let resp = self
             .apply_auth_headers(self.http.get(&url))
@@ -725,31 +769,63 @@ impl DeepSeekProvider {
         let parsed: Value =
             serde_json::from_str(&body).map_err(|e| LlmError::Malformed(e.to_string()))?;
 
+        let extract_ctx = |item: &Value| -> Option<u64> {
+            [
+                item["context_window"].as_u64(),
+                item["context_length"].as_u64(),
+                item["max_context_tokens"].as_u64(),
+                item["max_input_tokens"].as_u64(),
+                item["input_token_limit"].as_u64(),
+                item["max_model_len"].as_u64(),
+                item["top_provider"]["context_length"].as_u64(),
+                item["limits"]["context"].as_u64(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|&v| v >= 1024)
+        };
+        let extract_max_out = |item: &Value| -> Option<u32> {
+            [
+                item["max_output_tokens"].as_u64(),
+                item["max_completion_tokens"].as_u64(),
+                item["output_token_limit"].as_u64(),
+                item["top_provider"]["max_completion_tokens"].as_u64(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|&v| v > 0 && v <= u32::MAX as u64)
+            .map(|v| v as u32)
+        };
+
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let mut push_id = |id: &str| {
+        let mut push_entry = |id: &str, item: &Value| {
             let trimmed = id.trim();
             if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-                out.push(trimmed.to_string());
+                out.push(DiscoveredModel {
+                    id: trimmed.to_string(),
+                    context_window: extract_ctx(item),
+                    max_output_tokens: extract_max_out(item),
+                });
             }
         };
 
         if let Some(arr) = parsed["data"].as_array() {
             for item in arr {
                 if let Some(id) = item["id"].as_str() {
-                    push_id(id);
+                    push_entry(id, item);
                 }
             }
         } else if let Some(arr) = parsed["models"].as_array() {
             for item in arr {
                 if let Some(id) = item["id"].as_str().or_else(|| item["name"].as_str()) {
-                    push_id(id);
+                    push_entry(id, item);
                 }
             }
         } else if let Some(arr) = parsed.as_array() {
             for item in arr {
                 if let Some(id) = item.as_str().or_else(|| item["id"].as_str()) {
-                    push_id(id);
+                    push_entry(id, item);
                 }
             }
         } else {
@@ -883,6 +959,7 @@ impl DeepSeekProvider {
                 .to_string(),
             content,
             reasoning_content,
+            reasoning_signature: None,
             tool_calls,
             prompt_cache_hit_tokens,
             usage,
@@ -901,6 +978,7 @@ impl DeepSeekProvider {
 
         let mut content = String::new();
         let mut reasoning = String::new();
+        let mut reasoning_signature = String::new();
         let mut tool_calls = Vec::new();
 
         if let Some(blocks) = parsed["content"].as_array() {
@@ -914,6 +992,11 @@ impl DeepSeekProvider {
                     Some("thinking") => {
                         if let Some(t) = block["thinking"].as_str() {
                             reasoning.push_str(t);
+                        }
+                        if let Some(sig) = block["signature"].as_str()
+                            && !sig.is_empty()
+                        {
+                            reasoning_signature.push_str(sig);
                         }
                     }
                     Some("tool_use") => {
@@ -955,6 +1038,7 @@ impl DeepSeekProvider {
                 .to_string(),
             content,
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+            reasoning_signature: (!reasoning_signature.is_empty()).then_some(reasoning_signature),
             tool_calls,
             prompt_cache_hit_tokens,
             usage,

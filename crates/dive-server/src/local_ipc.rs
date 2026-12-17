@@ -152,13 +152,22 @@ impl WhaleDaemon {
             None
         };
 
-        let (sandbox_mode, effort, active_model, active_provider_name) = {
+        let (
+            sandbox_mode,
+            effort,
+            active_model,
+            active_provider_name,
+            active_context_window,
+            active_max_output_tokens,
+        ) = {
             let st = read_lock(&self.runtime_state);
             (
                 st.sandbox_mode,
                 st.reasoning_effort,
                 st.active_model.clone(),
                 st.active_provider().name.clone(),
+                st.active_context_window(),
+                st.active_max_output_tokens(),
             )
         };
         self.set_local_activity(
@@ -192,6 +201,8 @@ impl WhaleDaemon {
             );
             subagents.set_parent_store(self.store.clone());
             subagents.set_host_env(crate::cached_host_environment_summary());
+            subagents.set_context_window(Some(active_context_window));
+            subagents.set_max_output_tokens(active_max_output_tokens);
             {
                 let tx_sub = tx.clone();
                 let store_sub = self.store.clone();
@@ -235,6 +246,8 @@ impl WhaleDaemon {
                     active_model,
                 )
                 .with_reasoning_effort(effort)
+                .with_context_window(Some(active_context_window))
+                .with_max_output_tokens(active_max_output_tokens)
                 .with_job_registry(self.jobs.clone())
                 .with_subagent_registry(subagents),
             );
@@ -252,7 +265,9 @@ impl WhaleDaemon {
                     "You are Dive, a DeepSeek-native coding assistant running in No Project mode (no local workspace directory is attached). Use `web_search` and `web_fetch` when the user asks about external projects, documentation, APIs, or current information.",
                     active_model,
                 )
-                .with_reasoning_effort(effort),
+                .with_reasoning_effort(effort)
+                .with_context_window(Some(active_context_window))
+                .with_max_output_tokens(active_max_output_tokens),
             );
             (
                 SandboxPolicy::read_only(self.worktree_root.clone()),
@@ -635,6 +650,8 @@ impl WhaleDaemon {
                 api_key,
                 models,
                 preset_id,
+                context_window,
+                max_output_tokens,
                 make_active,
             } => self
                 .upsert_provider(
@@ -645,6 +662,8 @@ impl WhaleDaemon {
                     api_key,
                     models,
                     preset_id,
+                    context_window,
+                    max_output_tokens,
                     make_active,
                 )
                 .map_or_else(

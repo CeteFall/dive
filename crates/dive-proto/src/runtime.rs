@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Reasoning depth / effort level requested from the model provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -396,6 +397,51 @@ pub fn find_provider_preset(id: &str) -> Option<ProviderPreset> {
         .find(|p| p.id == needle)
 }
 
+/// Fallback heuristic context window lookup by model name when neither the provider nor
+/// `/models` metadata specifies an explicit window.
+pub fn default_model_context_window(model: &str) -> u64 {
+    let m = model.to_ascii_lowercase();
+    if m.contains("gemini") || m.contains("gpt-4.1") {
+        1_000_000
+    } else if m.contains("gpt-5") {
+        400_000
+    } else if m.contains("claude") || m.contains("o3") || m.contains("o4") {
+        200_000
+    } else {
+        128_000
+    }
+}
+
+/// Parses human-friendly token count inputs such as `"1048576"`, `"200,000"`, `"200k"`, `"1M"`, or
+/// `"1.5m"`. Returns `None` for empty or invalid strings (or zero).
+pub fn parse_token_count_shorthand(raw: &str) -> Option<u64> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ',' | '_' | ' '))
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let (num_part, mult) = if let Some(prefix) = lower.strip_suffix('m') {
+        (prefix, 1_000_000.0f64)
+    } else if let Some(prefix) = lower.strip_suffix('k') {
+        (prefix, 1_000.0f64)
+    } else {
+        (lower.as_str(), 1.0f64)
+    };
+    let val: f64 = num_part.parse().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let rounded = (val * mult).round();
+    if rounded < 1.0 || rounded > (u64::MAX as f64) {
+        return None;
+    }
+    Some(rounded as u64)
+}
+
 /// Public (secret-free) view of a configured model provider exposed over local IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderProfile {
@@ -409,6 +455,29 @@ pub struct ProviderProfile {
     /// Canonical preset ID when created from a built-in preset; `None` for custom providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<String>,
+    /// Optional provider-level context window override (tokens). When `None`, falls back to
+    /// `model_context_windows[model]` and then `default_model_context_window(model)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Optional provider-level default `max_tokens` per completion step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Optional per-model context window overrides (populated from `/models` metadata or manual config).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_context_windows: BTreeMap<String, u64>,
+}
+
+impl ProviderProfile {
+    /// Resolves the effective context window for `model`:
+    /// per-model override > provider override > heuristic fallback.
+    pub fn resolve_context_window(&self, model: &str) -> u64 {
+        self.model_context_windows
+            .get(model)
+            .copied()
+            .filter(|&w| w > 0)
+            .or_else(|| self.context_window.filter(|&w| w > 0))
+            .unwrap_or_else(|| default_model_context_window(model))
+    }
 }
 
 /// A registered local workspace project directory.
@@ -477,5 +546,40 @@ mod tests {
         let profile: ProviderProfile = serde_json::from_str(raw).unwrap();
         assert_eq!(profile.protocol, ProviderProtocol::OpenAiCompatible);
         assert_eq!(profile.preset_id, None);
+        assert_eq!(profile.context_window, None);
+        assert_eq!(profile.max_output_tokens, None);
+        assert!(profile.model_context_windows.is_empty());
+    }
+
+    #[test]
+    fn context_window_resolution_and_shorthand_parsing() {
+        assert_eq!(parse_token_count_shorthand("1048576"), Some(1_048_576));
+        assert_eq!(parse_token_count_shorthand("200,000"), Some(200_000));
+        assert_eq!(parse_token_count_shorthand("1M"), Some(1_000_000));
+        assert_eq!(parse_token_count_shorthand("1.5m"), Some(1_500_000));
+        assert_eq!(parse_token_count_shorthand("200k"), Some(200_000));
+        assert_eq!(parse_token_count_shorthand("0"), None);
+        assert_eq!(parse_token_count_shorthand(""), None);
+        assert_eq!(parse_token_count_shorthand("abc"), None);
+
+        let mut p = ProviderProfile {
+            id: "gw".into(),
+            name: "Gateway".into(),
+            protocol: ProviderProtocol::Anthropic,
+            base_url: "https://gw.example/v1".into(),
+            has_api_key: true,
+            models: vec!["m-large".into(), "m-other".into()],
+            preset_id: None,
+            context_window: Some(512_000),
+            max_output_tokens: Some(65_536),
+            model_context_windows: BTreeMap::from([("m-large".into(), 1_048_576)]),
+        };
+        // Per-model override > provider override > heuristic fallback.
+        assert_eq!(p.resolve_context_window("m-large"), 1_048_576);
+        assert_eq!(p.resolve_context_window("m-other"), 512_000);
+        p.context_window = None;
+        assert_eq!(p.resolve_context_window("m-other"), 128_000);
+        assert_eq!(p.resolve_context_window("claude-opus-4-7"), 200_000);
+        assert_eq!(p.resolve_context_window("gemini-2.5-pro"), 1_000_000);
     }
 }

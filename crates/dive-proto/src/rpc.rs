@@ -25,6 +25,10 @@ pub struct InferenceMessage {
     pub files: Vec<FileAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// Optional cryptographic or session thinking signature returned by Anthropic / DeepSeek
+    /// Messages APIs so thinking blocks can be faithfully passed back across multi-step tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -41,6 +45,7 @@ impl InferenceMessage {
             images: vec![],
             files: vec![],
             reasoning_content: None,
+            reasoning_signature: None,
             tool_call_id: None,
             tool_calls: vec![],
             is_error: false,
@@ -58,6 +63,7 @@ impl InferenceMessage {
             images: vec![],
             files: vec![],
             reasoning_content: None,
+            reasoning_signature: None,
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: vec![],
             is_error,
@@ -78,6 +84,8 @@ pub struct InferenceResponse {
     pub model: String,
     pub content: String,
     pub reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_signature: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub prompt_cache_hit_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +263,10 @@ pub enum LocalIpcRequest {
         models: Vec<String>,
         #[serde(default)]
         preset_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_output_tokens: Option<u32>,
         make_active: bool,
     },
     DeleteProvider {

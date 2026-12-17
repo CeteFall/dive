@@ -221,6 +221,8 @@ pub struct DiveApp {
     api_key_input: Entity<TextInput>,
     base_url_input: Entity<TextInput>,
     model_input: Entity<TextInput>,
+    context_window_input: Entity<TextInput>,
+    max_output_tokens_input: Entity<TextInput>,
 
     // Images, files & hover/nav state
     pending_images: Vec<PendingImage>,
@@ -279,6 +281,7 @@ pub struct DiveApp {
 
     // Unified Execution Dock (Plan + Subagents, docked directly above composer)
     execution_dock_tab: Option<ExecutionDockTab>,
+    execution_dock_plan_all_completed: bool,
     execution_dock_scroll: ScrollHandle,
     subagent_events_thread: Option<ThreadId>,
     subagent_last_status: Option<SubagentRunStatus>,
@@ -364,6 +367,8 @@ impl DiveApp {
             i.set_text("deepseek-reasoner, deepseek-chat", window, cx);
             i
         });
+        let context_window_input = cx.new(|cx| TextInput::new("Auto (e.g. 1M, 200k, 1048576)", cx));
+        let max_output_tokens_input = cx.new(|cx| TextInput::new("Auto (e.g. 65536, 16k)", cx));
         let browser_url_input = cx.new(|cx| {
             TextInput::new("Enter URL or click a link...", cx)
                 .borderless()
@@ -661,6 +666,8 @@ impl DiveApp {
             api_key_input,
             base_url_input,
             model_input,
+            context_window_input,
+            max_output_tokens_input,
             pending_images: Vec::new(),
             pending_files: Vec::new(),
             image_preview_cache: HashMap::new(),
@@ -709,6 +716,7 @@ impl DiveApp {
             workspace_scripts_expanded: false,
             workspace_info: WorkspaceInfo::initial(),
             execution_dock_tab: None,
+            execution_dock_plan_all_completed: false,
             execution_dock_scroll: ScrollHandle::new(),
             subagent_events_thread: None,
             subagent_last_status: None,

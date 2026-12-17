@@ -516,19 +516,6 @@ pub fn format_compact_tokens(tokens: u64) -> String {
     }
 }
 
-pub fn model_context_window(model: &str) -> u64 {
-    let m = model.to_ascii_lowercase();
-    if m.contains("gemini") || m.contains("gpt-4.1") {
-        1_000_000
-    } else if m.contains("gpt-5") {
-        400_000
-    } else if m.contains("claude") || m.contains("o3") || m.contains("o4") {
-        200_000
-    } else {
-        128_000
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionTelemetry {
     pub turns: usize,
@@ -542,7 +529,7 @@ pub struct SessionTelemetry {
 pub fn compute_session_telemetry(
     events: &[ThreadEvent],
     active_stream: Option<&ActiveStreamState>,
-    model: &str,
+    context_window: u64,
 ) -> SessionTelemetry {
     let mut turns = 0usize;
     let mut steps = 0usize;
@@ -670,7 +657,7 @@ pub fn compute_session_telemetry(
         .checked_div(prompt_sum)
         .unwrap_or(0)
         .min(100) as u8;
-    let ctx_win = model_context_window(model).max(1);
+    let ctx_win = context_window.max(1);
     let context_pct = ((latest_context.saturating_mul(100)) / ctx_win).min(100) as u8;
 
     SessionTelemetry {
@@ -853,6 +840,9 @@ pub fn default_runtime_settings() -> RuntimeSettingsSnapshot {
             has_api_key: false,
             models: vec!["deepseek-reasoner".into(), "deepseek-chat".into()],
             preset_id: Some("deepseek".into()),
+            context_window: None,
+            max_output_tokens: None,
+            model_context_windows: std::collections::BTreeMap::new(),
         }],
         active_provider_id: "deepseek".into(),
         active_model: "deepseek-reasoner".into(),

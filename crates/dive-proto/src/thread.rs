@@ -201,6 +201,8 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_signature: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TokenUsage>,
         timestamp: DateTime<Utc>,
     },
