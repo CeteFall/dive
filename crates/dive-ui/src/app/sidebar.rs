@@ -14,17 +14,13 @@ const SECTION_HEADER_PITCH: f32 = 34.0;
 
 impl DiveApp {
     fn is_thread_working(&self, tid: ThreadId) -> bool {
-        self.streaming.as_ref().is_some_and(|s| s.thread_id == tid)
-            || (self.sending_prompt && self.active_thread == Some(tid))
+        self.active_streams.contains_key(&tid)
     }
 
     fn thread_working_elapsed(&self, tid: ThreadId) -> Option<Duration> {
-        if let Some(s) = &self.streaming
-            && s.thread_id == tid
-        {
-            return Some(s.started_at.elapsed());
-        }
-        (self.sending_prompt && self.active_thread == Some(tid)).then_some(Duration::ZERO)
+        self.active_streams
+            .get(&tid)
+            .map(|s| s.started_at.elapsed())
     }
 
     fn render_row_right_slot(
@@ -197,10 +193,10 @@ impl DiveApp {
         let menu_open = self.thread_menu.is_some_and(|(id, _, _)| id == tid);
         let is_working = self.is_thread_working(tid);
         let is_unread = !t.archived && self.unread_threads.contains(&tid);
-        let is_gen = self.generating_title == Some(tid);
+        let is_gen = self.generating_titles.contains(&tid);
         let (title_display, show_caret, is_typing) = self.rendered_title(tid, &t.title);
         let pulse = 0.45 + 0.55 * (self.anim_epoch.elapsed().as_secs_f32() * 5.0).sin().abs();
-        let proj_label = self.project_label_for_worktree(t.worktree.as_deref());
+        let proj_label = self.project_label_for_worktree(t.effective_project_root());
         let proj_text = proj_label.clone().unwrap_or_else(|| "No project".into());
         let brand_col = provider_brand_color(self.active_provider());
         let (offset_y, anim_opacity) = motion;
@@ -307,6 +303,13 @@ impl DiveApp {
                     .flex_row()
                     .items_center()
                     .gap_1()
+                    .when(t.is_isolated_worktree(), |el| {
+                        el.child(div().flex_shrink_0().child(icon(
+                            Icon::GitBranch,
+                            11.0,
+                            theme.accent,
+                        )))
+                    })
                     .when(is_gen, |el| {
                         el.child(div().flex_shrink_0().opacity(pulse).child(icon(
                             Icon::Sparkles,
@@ -344,8 +347,22 @@ impl DiveApp {
                         )
                     }),
             )
-            // Line 3: [Laptop] Hostname  ...  [Ocean/Brand mark]
-            .child(
+            // Line 3: [GitBranch] worktree-branch (for isolated worktrees) OR [Laptop] Hostname
+            .child({
+                let is_wt = t.is_isolated_worktree();
+                let wt_label = if is_wt {
+                    t.worktree_branch
+                        .clone()
+                        .or_else(|| {
+                            t.worktree
+                                .as_deref()
+                                .and_then(|p| std::path::Path::new(p).file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                        })
+                        .unwrap_or_else(|| "worktree".into())
+                } else {
+                    self.workspace_info.host_name.clone()
+                };
                 div()
                     .w_full()
                     .min_w_0()
@@ -362,14 +379,26 @@ impl DiveApp {
                             .flex_1()
                             .min_w_0()
                             .gap_1p5()
-                            .child(icon(Icon::Laptop, 11.5, theme.text_faint))
+                            .child(icon(
+                                if is_wt { Icon::GitBranch } else { Icon::Laptop },
+                                11.5,
+                                if is_wt {
+                                    theme.accent
+                                } else {
+                                    theme.text_faint
+                                },
+                            ))
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(theme.text_faint))
-                                    .child(self.workspace_info.host_name.clone()),
+                                    .text_color(if is_wt {
+                                        rgb(theme.text_muted)
+                                    } else {
+                                        rgb(theme.text_faint)
+                                    })
+                                    .child(wt_label),
                             ),
                     )
                     .child(
@@ -383,8 +412,8 @@ impl DiveApp {
                                 el.child(div().size(px(5.5)).rounded_full().bg(rgb(theme.accent)))
                             })
                             .child(icon(Icon::DiveMark, 13.0, brand_col)),
-                    ),
-            )
+                    )
+            })
     }
 
     /// Compact 1-line row for Settled sessions (muted monogram badge + title + relative time)
@@ -402,11 +431,11 @@ impl DiveApp {
         let is_hovered = self.hovered_thread == Some(tid);
         let menu_open = self.thread_menu.is_some_and(|(id, _, _)| id == tid);
         let is_unread = !t.archived && self.unread_threads.contains(&tid);
-        let is_gen = self.generating_title == Some(tid);
+        let is_gen = self.generating_titles.contains(&tid);
         let (title_display, show_caret, is_typing) = self.rendered_title(tid, &t.title);
         let pulse = 0.45 + 0.55 * (self.anim_epoch.elapsed().as_secs_f32() * 5.0).sin().abs();
         let proj_label = show_monogram
-            .then(|| self.project_label_for_worktree(t.worktree.as_deref()))
+            .then(|| self.project_label_for_worktree(t.effective_project_root()))
             .flatten();
         let (offset_y, anim_opacity) = motion;
 
@@ -473,6 +502,13 @@ impl DiveApp {
                             true,
                             theme,
                         ))
+                    })
+                    .when(t.is_isolated_worktree(), |el| {
+                        el.child(div().flex_shrink_0().child(icon(
+                            Icon::GitBranch,
+                            11.0,
+                            theme.accent,
+                        )))
                     })
                     .when(is_gen, |el| {
                         el.child(div().flex_shrink_0().opacity(pulse).child(icon(
@@ -1005,7 +1041,7 @@ impl DiveApp {
                 seen_paths.insert(proj.path.clone());
                 let group: Vec<&ThreadSummary> = unpinned
                     .iter()
-                    .filter(|t| t.worktree.as_deref() == Some(proj.path.as_str()))
+                    .filter(|t| t.effective_project_root() == Some(proj.path.as_str()))
                     .collect();
                 let name_hit = searching && proj.name.to_ascii_lowercase().contains(&search_q);
                 if searching && group.is_empty() && !name_hit {
@@ -1051,10 +1087,8 @@ impl DiveApp {
             let orphans: Vec<&ThreadSummary> = unpinned
                 .iter()
                 .filter(|t| {
-                    t.worktree
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|w| !w.is_empty() && !seen_paths.contains(w))
+                    t.effective_project_root()
+                        .is_some_and(|w| !seen_paths.contains(w))
                 })
                 .collect();
             if !orphans.is_empty() {
@@ -1081,13 +1115,7 @@ impl DiveApp {
 
             let no_proj: Vec<&ThreadSummary> = unpinned
                 .iter()
-                .filter(|t| {
-                    t.worktree
-                        .as_deref()
-                        .map(str::trim)
-                        .unwrap_or("")
-                        .is_empty()
-                })
+                .filter(|t| t.effective_project_root().is_none())
                 .collect();
             if !searching || !no_proj.is_empty() {
                 shown_any = true;

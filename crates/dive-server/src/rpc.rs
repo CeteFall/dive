@@ -171,6 +171,7 @@ impl WhaleDaemon {
                 thread_id,
                 prompt,
                 images,
+                files,
             } => {
                 let thread = self
                     .run_store(move |s| s.get_thread(thread_id))
@@ -221,6 +222,7 @@ impl WhaleDaemon {
                         peer,
                         prompt,
                         images,
+                        files,
                         &policy,
                         auth_ref,
                         &|_| {},

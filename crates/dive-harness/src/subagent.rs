@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-const DEFAULT_SUBAGENT_MAX_STEPS: usize = 36;
-const MAX_SUBAGENT_STEPS: usize = 80;
+const DEFAULT_SUBAGENT_MAX_STEPS: usize = 24;
+const MAX_SUBAGENT_STEPS: usize = 64;
 const MAX_SUBAGENT_RETURN_BYTES: usize = 48_000;
 const DEFAULT_WAIT_SECS: u64 = 60;
 const MAX_WAIT_SECS: u64 = 300;
@@ -236,8 +236,8 @@ fn preview_task(task: &str) -> String {
 }
 
 /// Isolated child agent tool that executes a scoped subtask in an ephemeral context window
-/// so verbose file reads, disassembly/log scans, or independent builds/research do not bloat
-/// the parent agent's KV context.
+/// so verbose file reads, log scans, or independent subtasks do not bloat the parent agent's
+/// context window.
 ///
 /// Supports both synchronous execution (`run_in_background: false`, default) and asynchronous
 /// background execution (`run_in_background: true`, collected via `subagent_output`) so the
@@ -327,6 +327,9 @@ impl SubagentTool {
                 id: thread_id,
                 title: "subagent".into(),
                 worktree: Some(policy.worktree_root.display().to_string()),
+                project_root: None,
+                worktree_branch: None,
+                managed_worktree: false,
                 shared_in_ocean: false,
                 pinned: false,
                 archived: false,
@@ -431,18 +434,18 @@ impl Tool for SubagentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "subagent".into(),
-            description: "Delegate a self-contained subsystem implementation, asset/build prep, or verbose research subtask to an isolated worker agent with its own fresh context window. Multiple `subagent` calls in the SAME step ALWAYS execute concurrently in parallel (both `read_only` and `workspace` modes) — fan out 2-4 workers with disjoint file ownership and explicit interface signatures to multiply speed on large multi-component tasks. Set `run_in_background: true` to keep coding on the main line while a worker runs (collect via `subagent_output`).".into(),
+            description: "Delegate a self-contained research or implementation subtask to a worker agent with a fresh, isolated LLM context window sharing the same local workspace directory on disk. Edits made in `mode: \"workspace\"` are immediately visible to the parent and sibling workers. Multiple `subagent` calls emitted in the same step execute concurrently (pass disjoint `files` ownership when delegating parallel `workspace` edits). Set `run_in_background: true` to continue working while a worker runs and collect results via `subagent_output`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "task": {
                         "type": "string",
-                        "description": "Clear, self-contained task description including exact paths/symbols to inspect and what structured summary or artifacts to produce"
+                        "description": "Clear, self-contained task description including exact paths/symbols to inspect and what structured summary or changes to produce"
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["read_only", "workspace"],
-                        "description": "`read_only` (default, parallelizable) for codebase/log/web research; `workspace` for scoped builds/downloads/edits on disjoint files"
+                        "description": "`read_only` (default) for codebase/log/web research; `workspace` to edit files or run commands directly in the shared workspace directory (pass disjoint `files` when running parallel workers)"
                     },
                     "files": {
                         "type": "array",
@@ -455,12 +458,12 @@ impl Tool for SubagentTool {
                     },
                     "max_steps": {
                         "type": "integer",
-                        "description": "Maximum tool-loop steps for the child agent (1..=80, default 36)"
+                        "description": "Maximum tool-loop steps for the child agent (1..=64, default 24)"
                     },
                     "reasoning_effort": {
                         "type": "string",
                         "enum": ["off", "low", "medium", "high", "max"],
-                        "description": "Reasoning effort for this subagent: choose based on subtask difficulty (e.g. `low`/`medium` for routine asset prep, file/log inspection, or mechanical builds; `high`/`max` for complex subsystem design or tricky debugging). Omit to inherit the parent session's reasoning effort."
+                        "description": "Optional reasoning effort override for this subagent (`low`/`medium` for routine inspection or simple tasks; `high`/`max` for complex design or debugging). Omit to inherit the parent session's reasoning effort."
                     }
                 },
                 "required": ["task"]
@@ -594,6 +597,7 @@ impl Tool for SubagentTool {
                         WhaleId("subagent".into()),
                         task,
                         vec![],
+                        vec![],
                         &child_policy,
                         None,
                         Some(&cancel),
@@ -702,6 +706,7 @@ impl Tool for SubagentTool {
                 thread_id,
                 WhaleId("subagent".into()),
                 task,
+                vec![],
                 vec![],
                 &child_policy,
                 None,

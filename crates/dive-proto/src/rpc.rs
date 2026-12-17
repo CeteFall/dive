@@ -3,8 +3,8 @@ use crate::identity::{IslandEndpoint, OceanId, WhaleId, WhaleProfile};
 use crate::presence::{PresenceEvent, WhaleActivity};
 use crate::runtime::{ProviderProtocol, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode};
 use crate::thread::{
-    ImageAttachment, ModelRole, SubagentActivity, ThreadEvent, ThreadId, ThreadSummary, TokenUsage,
-    ToolCall, ToolResult,
+    FileAttachment, GitWorktreeInfo, ImageAttachment, ModelRole, SubagentActivity, ThreadEvent,
+    ThreadId, ThreadSummary, TokenUsage, ToolCall, ToolResult, WorktreeListSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -21,6 +21,8 @@ pub struct InferenceMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,6 +39,7 @@ impl InferenceMessage {
             role,
             content: content.into(),
             images: vec![],
+            files: vec![],
             reasoning_content: None,
             tool_call_id: None,
             tool_calls: vec![],
@@ -53,6 +56,7 @@ impl InferenceMessage {
             role: ModelRole::Tool,
             content: content.into(),
             images: vec![],
+            files: vec![],
             reasoning_content: None,
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: vec![],
@@ -78,6 +82,8 @@ pub struct InferenceResponse {
     pub prompt_cache_hit_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +100,8 @@ pub enum RpcRequest {
         prompt: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageAttachment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileAttachment>,
     },
     RunInference {
         request: InferenceRequest,
@@ -138,6 +146,19 @@ pub enum LocalIpcRequest {
     CreateThread {
         title: String,
         worktree: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_branch: Option<String>,
+        #[serde(default)]
+        managed_worktree: bool,
+        /// When `true`, atomically provision a fresh Dive-managed Git worktree under
+        /// `project_root` (or `worktree`) before persisting the new thread.
+        #[serde(default)]
+        create_worktree: bool,
+        /// Optional base Git ref (e.g. `origin/main`, `main`, `HEAD`) used when `create_worktree` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
         shared_in_ocean: bool,
     },
     RenameThread {
@@ -164,18 +185,26 @@ pub enum LocalIpcRequest {
     },
     DeleteThread {
         thread_id: ThreadId,
+        /// When `true` and this thread owns a Dive-managed worktree unreferenced by other threads,
+        /// remove the worktree directory and branch before deleting the thread record.
+        #[serde(default)]
+        remove_worktree: bool,
     },
     SendPrompt {
         thread_id: ThreadId,
         prompt: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageAttachment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileAttachment>,
     },
     SendPromptStream {
         thread_id: ThreadId,
         prompt: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageAttachment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileAttachment>,
     },
     CancelSubagent {
         thread_id: ThreadId,
@@ -252,6 +281,27 @@ pub enum LocalIpcRequest {
     RemoveProject {
         id: String,
     },
+    ListWorktrees {
+        project_path: String,
+    },
+    CreateWorktree {
+        project_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+    },
+    RemoveWorktree {
+        project_path: String,
+        worktree_path: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        delete_branch: bool,
+    },
+    PruneWorktrees {
+        project_path: String,
+    },
     ListApprovals,
     DecideApproval {
         approval_id: Uuid,
@@ -311,6 +361,8 @@ pub enum LocalIpcResponse {
     },
     RuntimeSettings(RuntimeSettingsSnapshot),
     ProviderModels(Vec<String>),
+    Worktrees(WorktreeListSnapshot),
+    WorktreeCreated(GitWorktreeInfo),
     Approvals(Vec<(ApprovalRequest, ApprovalDecision)>),
     RemoteResponse(RpcResponse),
     Ok,

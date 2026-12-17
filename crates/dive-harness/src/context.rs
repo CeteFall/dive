@@ -1,6 +1,7 @@
 use dive_llm::ToolSchema;
 use dive_proto::{InferenceMessage, ModelRole, ThreadEvent, ToolCall, TurnId};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Number of most recent tool results preserved verbatim before Pass 2 head+tail pruning.
@@ -10,14 +11,9 @@ const RECENT_TOOL_RESULTS_VERBATIM: usize = 4;
 /// of the effective message budget.
 pub const COMPACTION_TRIGGER_PCT: usize = 82;
 
-/// Absolute soft ceiling (in estimated tokens) for proactive mid-turn compaction on large-window
-/// models (e.g. 400K / 1M context). Gives 1M-window runs headroom to finish ~340K–360K turns with
-/// zero mid-turn compactions and unbroken KV prefix cache, while preventing ballooning past 400K+.
-pub const SOFT_MID_TURN_COMPACTION_CAP_TOKENS: usize = 380_000;
-
 /// Maximum number of recent completed tool-step batches carried verbatim across a mid-turn
-/// `ThreadEvent::Compacted` boundary so the model never suffers post-compaction amnesia on files
-/// it just wrote or commands it just ran.
+/// `ThreadEvent::Compacted` boundary so the model keeps exact working context immediately
+/// after compaction.
 const MID_TURN_HOT_TAIL_MAX_BATCHES: usize = 6;
 
 /// Token ceiling for the carried mid-turn hot tail window.
@@ -35,11 +31,7 @@ Be terse, factual, and preserve exact file paths, symbol names, and error messag
 /// Context window lookup by model name (matches upstream DeepSeek / Anthropic / OpenAI / Gemini specs).
 pub fn model_context_window(model: &str) -> usize {
     let m = model.to_ascii_lowercase();
-    if m.contains("gemini")
-        || m.contains("deepseek-flash")
-        || m.contains("deepseek-v4")
-        || m.contains("gpt-4.1")
-    {
+    if m.contains("gemini") || m.contains("gpt-4.1") {
         1_000_000
     } else if m.contains("gpt-5") {
         400_000
@@ -142,6 +134,20 @@ pub fn estimate_message_tokens(msg: &InferenceMessage) -> usize {
         // High-res screenshots typically cost ~2k–3k vision tokens.
         tokens += 2048 + img.data_base64.len() / 1024;
     }
+    for file in &msg.files {
+        let approx_bytes = if file.size_bytes > 0 {
+            file.size_bytes as usize
+        } else {
+            file.data_base64.len() * 3 / 4
+        };
+        if file.is_text_like() {
+            // Text files inline at ~4 chars/token (capped at inline limit).
+            tokens += (approx_bytes.min(200_000) / 4).max(64) + 32;
+        } else {
+            // PDFs and binary documents via Files API or document blocks.
+            tokens += (approx_bytes / 128).clamp(2048, 32_768);
+        }
+    }
     tokens
 }
 
@@ -166,6 +172,7 @@ pub fn should_persist_compaction(
     history: &[ThreadEvent],
     next_user_content: &str,
     next_user_images: usize,
+    next_user_files: usize,
     budget_tokens: usize,
 ) -> Option<usize> {
     let window = active_event_window(history);
@@ -178,7 +185,10 @@ pub fn should_persist_compaction(
         return None;
     }
     let raw_msgs = map_events_to_raw_messages(window, TurnId::new());
-    let next_est = estimate_text_tokens(next_user_content) + next_user_images * 2048 + 16;
+    let next_est = estimate_text_tokens(next_user_content)
+        + next_user_images * 2048
+        + next_user_files * 4096
+        + 16;
     let total = estimate_messages_tokens(&raw_msgs) + next_est;
     let threshold = budget_tokens.saturating_mul(COMPACTION_TRIGGER_PCT) / 100;
     (total >= threshold).then_some(compactable_count)
@@ -220,11 +230,13 @@ pub fn render_events_for_compaction(events: &[ThreadEvent], max_chars: usize) ->
             ThreadEvent::Compacted { summary, .. } => {
                 lines.push(format!("PREVIOUS SUMMARY:\n{summary}"));
             }
-            ThreadEvent::UserMessage { content, .. } => {
-                lines.push(format!(
-                    "USER: {}",
-                    truncate_head_tail(content, 600, "trimmed")
-                ));
+            ThreadEvent::UserMessage { content, files, .. } => {
+                let mut line = format!("USER: {}", truncate_head_tail(content, 600, "trimmed"));
+                if !files.is_empty() {
+                    let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+                    line.push_str(&format!(" [attached files: {}]", names.join(", ")));
+                }
+                lines.push(line);
             }
             ThreadEvent::AssistantMessage { content, .. } => {
                 lines.push(format!(
@@ -355,26 +367,18 @@ pub fn build_deterministic_compaction_summary(events: &[ThreadEvent]) -> String 
     }
 }
 
-/// Detects whether an LLM-produced compaction summary appears truncated or too sparse (e.g. a
-/// reasoning model exhausted `max_tokens` inside its thinking trace and cut off mid-sentence).
-pub fn looks_like_truncated_summary(summary: &str, active_events_count: usize) -> bool {
+/// Detects whether an LLM-produced compaction summary was truncated (via provider `finish_reason`
+/// or structural incompleteness such as an empty summary or unbalanced fenced code block).
+pub fn is_truncated_summary(summary: &str, finish_reason: Option<&str>) -> bool {
     let trimmed = summary.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if active_events_count >= 12 && trimmed.chars().count() < 400 {
-        return true;
-    }
-    // Abrupt dangling syntax or mid-clause cutoffs (like `docker create --` or `kernel/src/`).
-    if trimmed.ends_with("--")
-        || trimmed.ends_with(':')
-        || trimmed.ends_with(',')
-        || trimmed.ends_with('(')
-        || trimmed.ends_with('[')
-        || trimmed.ends_with('/')
-        || trimmed.ends_with('`')
-        || trimmed.ends_with("**")
-        || trimmed.ends_with(" -")
+    if let Some(reason) = finish_reason
+        && matches!(
+            reason.to_ascii_lowercase().as_str(),
+            "length" | "max_tokens" | "max_output_tokens"
+        )
     {
         return true;
     }
@@ -386,18 +390,18 @@ pub fn looks_like_truncated_summary(summary: &str, active_events_count: usize) -
     fence_count % 2 == 1
 }
 
-/// Produces the final persisted compaction summary, automatically augmenting truncated/sparse
-/// LLM outputs with the deterministic working-set snapshot so post-compaction amnesia cannot occur.
-pub fn finalize_compaction_summary(llm_summary: Option<&str>, history: &[ThreadEvent]) -> String {
-    let active_count = active_event_window(history)
-        .iter()
-        .filter(|e| !matches!(e, ThreadEvent::Compacted { .. }))
-        .count();
+/// Produces the final persisted compaction summary, automatically augmenting truncated or empty
+/// LLM outputs with the deterministic working-set snapshot so context is preserved cleanly.
+pub fn finalize_compaction_summary(
+    llm_summary: Option<&str>,
+    finish_reason: Option<&str>,
+    history: &[ThreadEvent],
+) -> String {
     let trimmed = llm_summary.map(str::trim).unwrap_or("");
     if trimmed.is_empty() {
         return build_deterministic_compaction_summary(history);
     }
-    if looks_like_truncated_summary(trimmed, active_count) {
+    if is_truncated_summary(trimmed, finish_reason) {
         let snapshot = build_deterministic_compaction_summary(history);
         return format!("{trimmed}\n\n## Deterministic State Snapshot\n{snapshot}");
     }
@@ -599,6 +603,38 @@ fn extract_mid_turn_hot_tail(
     out
 }
 
+const SWARM_COORDINATOR_REMINDER: &str = "\
+<system-reminder>\n\
+Swarm mode is active for this request. Coordinate parallel `subagent` workers where the task decomposes cleanly:\n\
+- `subagent` workers share the same local workspace directory on disk with an isolated context window, so edits made in `mode: \"workspace\"` are immediately visible to you and sibling workers.\n\
+- Inspect the workspace and establish shared interfaces first, then emit independent `subagent` calls together in the same step so they run concurrently (pass disjoint `files` ownership for concurrent `workspace` edits, or `run_in_background: true` when continuing on the main thread).\n\
+- Give each worker a self-contained brief with clear scope, interface expectations, and verification criteria, then integrate and verify end-to-end before replying.\n\
+</system-reminder>";
+
+/// Expands a leading `/swarm` slash command in a user message into a swarm coordinator directive
+/// for inference while leaving the stored `ThreadEvent::UserMessage` clean for UI display.
+pub fn expand_swarm_command(content: &str) -> Cow<'_, str> {
+    let trimmed = content.trim_start();
+    let Some(rest) = trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("/swarm"))
+        .and_then(|_| trimmed.get(6..))
+    else {
+        return Cow::Borrowed(content);
+    };
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return Cow::Borrowed(content);
+    }
+    let task = rest.trim();
+    if task.is_empty() {
+        Cow::Owned(format!(
+            "Switch to Swarm Coordinator mode for this thread and parallelize the remaining work using `subagent` workers.\n\n{SWARM_COORDINATOR_REMINDER}"
+        ))
+    } else {
+        Cow::Owned(format!("{task}\n\n{SWARM_COORDINATOR_REMINDER}"))
+    }
+}
+
 fn map_events_to_raw_messages(
     window: &[ThreadEvent],
     current_turn_id: TurnId,
@@ -650,6 +686,7 @@ fn map_events_to_raw_messages(
                 role: ModelRole::Assistant,
                 content: brief.take().unwrap_or_default(),
                 images: vec![],
+                files: vec![],
                 reasoning_content: rc,
                 tool_call_id: None,
                 tool_calls: calls,
@@ -727,6 +764,7 @@ fn map_events_to_raw_messages(
                 author,
                 content,
                 images,
+                files,
                 ..
             } => {
                 flush_calls(
@@ -738,15 +776,17 @@ fn map_events_to_raw_messages(
                     &mut awaiting_tool_ids,
                 );
                 close_orphans(&mut out, &mut awaiting_tool_ids);
+                let expanded = expand_swarm_command(content);
                 let text = if multi_author {
-                    format!("[from {}]\n{}", author.0, content)
+                    format!("[from {}]\n{}", author.0, expanded)
                 } else {
-                    content.clone()
+                    expanded.into_owned()
                 };
                 out.push(InferenceMessage {
                     role: ModelRole::User,
                     content: text,
                     images: images.clone(),
+                    files: files.clone(),
                     reasoning_content: None,
                     tool_call_id: None,
                     tool_calls: vec![],
@@ -798,22 +838,39 @@ fn map_events_to_raw_messages(
         );
     }
 
-    // Strip raw base64 images from older turns (keep only the latest 2 user turns).
+    // Strip raw base64 images and files from older turns (keep only the latest 2 user turns).
     let mut seen_user_turns = 0usize;
     for msg in out.iter_mut().rev() {
         if msg.role == ModelRole::User {
             seen_user_turns += 1;
-            if seen_user_turns > 2 && !msg.images.is_empty() {
-                let n = msg.images.len();
-                msg.images.clear();
-                let note = format!(
-                    "[attached {n} earlier image{}]",
-                    if n == 1 { "" } else { "s" }
-                );
-                if msg.content.trim().is_empty() {
-                    msg.content = note;
-                } else {
-                    msg.content = format!("{}\n{note}", msg.content);
+            if seen_user_turns > 2 {
+                if !msg.images.is_empty() {
+                    let n = msg.images.len();
+                    msg.images.clear();
+                    let note = format!(
+                        "[attached {n} earlier image{}]",
+                        if n == 1 { "" } else { "s" }
+                    );
+                    if msg.content.trim().is_empty() {
+                        msg.content = note;
+                    } else {
+                        msg.content = format!("{}\n{note}", msg.content);
+                    }
+                }
+                if !msg.files.is_empty() {
+                    let names: Vec<String> = msg.files.iter().map(|f| f.filename.clone()).collect();
+                    let n = names.len();
+                    msg.files.clear();
+                    let note = format!(
+                        "[attached {n} earlier file{}: {}]",
+                        if n == 1 { "" } else { "s" },
+                        names.join(", ")
+                    );
+                    if msg.content.trim().is_empty() {
+                        msg.content = note;
+                    } else {
+                        msg.content = format!("{}\n{note}", msg.content);
+                    }
                 }
             }
         }
@@ -1119,12 +1176,22 @@ fn enforce_hard_budget(msgs: &mut Vec<InferenceMessage>, budget_tokens: usize) {
             return;
         }
         let excess = cur - budget_tokens;
-        // Drop raw images first if still over budget.
+        // Drop raw images/files first if still over budget.
         if let Some(m) = msgs.iter_mut().find(|m| !m.images.is_empty()) {
             let n = m.images.len();
             m.images.clear();
             m.content
                 .push_str(&format!("\n[omitted {n} image(s) to fit context window]"));
+            continue;
+        }
+        if let Some(m) = msgs.iter_mut().find(|m| !m.files.is_empty()) {
+            let names: Vec<String> = m.files.iter().map(|f| f.filename.clone()).collect();
+            let n = names.len();
+            m.files.clear();
+            m.content.push_str(&format!(
+                "\n[omitted {n} file(s) to fit context window: {}]",
+                names.join(", ")
+            ));
             continue;
         }
         // Strip reasoning_content on non-final messages if present.
@@ -1180,6 +1247,7 @@ mod tests {
             author: WhaleId("w1".into()),
             content: text.into(),
             images: vec![],
+            files: vec![],
             timestamp: Utc::now(),
         }
     }
@@ -1224,38 +1292,46 @@ mod tests {
     fn finalize_compaction_summary_augments_truncated_llm_output() {
         let tid = ThreadId::new();
         let turn_id = TurnId::new();
-        let mut history = vec![dummy_user(tid, turn_id, "Build a RISC-V kernel")];
+        let mut history = vec![dummy_user(tid, turn_id, "Refactor the HTTP router")];
         for i in 0..8 {
             history.extend(dummy_tool_pair(
                 tid,
                 turn_id,
                 &format!("c{i}"),
                 "multi_edit",
-                r#"{"edits":[{"path":"kernel/src/net.rs","old_string":"a","new_string":"b"}]}"#,
+                r#"{"edits":[{"path":"src/router.rs","old_string":"a","new_string":"b"}]}"#,
                 "ok",
             ));
         }
-        // Simulate a reasoning model running out of max_tokens mid-sentence.
-        let truncated = "# Summary\n- `work/nginx/` — extracted via `docker create --";
-        let out = finalize_compaction_summary(Some(truncated), &history);
+        // Provider signalled token-limit truncation (`finish_reason: "length"`).
+        let truncated = "# Summary\n- Updated `src/router.rs`";
+        let out = finalize_compaction_summary(Some(truncated), Some("length"), &history);
         assert!(out.contains("Deterministic State Snapshot"));
-        assert!(out.contains("kernel/src/net.rs"));
+        assert!(out.contains("src/router.rs"));
 
-        // Well-formed complete summaries should not be duplicated.
-        let complete = format!(
-            "# Summary\n{}\nAll tests pass.",
-            "Detailed factual findings about the kernel architecture. ".repeat(12)
-        );
-        let out_ok = finalize_compaction_summary(Some(&complete), &history);
+        // Unbalanced code fence also triggers deterministic fallback even without finish_reason.
+        let unclosed = "# Summary\n```rust\nfn route() {";
+        let out_fence = finalize_compaction_summary(Some(unclosed), Some("stop"), &history);
+        assert!(out_fence.contains("Deterministic State Snapshot"));
+
+        // Complete summaries (even ending with inline code or bold) must not be falsely flagged.
+        let complete_inline_code = "# Summary\nRefactored routes in `src/router.rs`";
+        let out_ok =
+            finalize_compaction_summary(Some(complete_inline_code), Some("stop"), &history);
         assert!(!out_ok.contains("Deterministic State Snapshot"));
-        assert_eq!(out_ok, complete);
+        assert_eq!(out_ok, complete_inline_code);
+
+        let complete_bold = "# Summary\nAll checks **passing**";
+        let out_bold = finalize_compaction_summary(Some(complete_bold), Some("end_turn"), &history);
+        assert!(!out_bold.contains("Deterministic State Snapshot"));
+        assert_eq!(out_bold, complete_bold);
     }
 
     #[test]
     fn mid_turn_compaction_preserves_recent_hot_tail_and_stable_prefix() {
         let tid = ThreadId::new();
         let turn_id = TurnId::new();
-        let mut history = vec![dummy_user(tid, turn_id, "Build kernel")];
+        let mut history = vec![dummy_user(tid, turn_id, "Implement caching layer")];
         for i in 0..10 {
             history.extend(dummy_tool_pair(
                 tid,
@@ -1350,5 +1426,33 @@ mod tests {
         assert_eq!(msgs[0].role, ModelRole::System);
         assert_eq!(msgs[1].role, ModelRole::User);
         assert_eq!(msgs[1].content, "Turn 2");
+    }
+
+    #[test]
+    fn expand_swarm_command_injects_coordinator_reminder_without_matching_paths() {
+        let with_task = expand_swarm_command("/swarm Implement auth and billing in parallel");
+        assert!(with_task.starts_with("Implement auth and billing in parallel"));
+        assert!(with_task.contains("<system-reminder>"));
+        assert!(with_task.contains("`subagent`"));
+
+        let bare = expand_swarm_command("  /SWARM  ");
+        assert!(bare.contains("Swarm Coordinator mode"));
+        assert!(bare.contains("<system-reminder>"));
+
+        // Non-command path or normal prompt is untouched.
+        assert_eq!(
+            expand_swarm_command("/swarm/config.toml"),
+            "/swarm/config.toml"
+        );
+        assert_eq!(expand_swarm_command("hello world"), "hello world");
+
+        // End-to-end event mapping expands `/swarm` for inference while stored event stays clean.
+        let tid = ThreadId::new();
+        let turn = TurnId::new();
+        let history = vec![dummy_user(tid, turn, "/swarm Build parser and lexer")];
+        let msgs = events_to_messages(&history, turn, 200_000);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].content.starts_with("Build parser and lexer"));
+        assert!(msgs[0].content.contains("<system-reminder>"));
     }
 }

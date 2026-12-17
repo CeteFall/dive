@@ -1,10 +1,10 @@
 use base64::Engine as _;
 use chrono::{DateTime, Local, Utc};
 use dive_proto::{
-    ImageAttachment, ProjectEntry, ProviderCategory, ProviderProfile, ProviderProtocol,
-    ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, SubagentActivity, SubagentRunStatus,
-    ThreadEvent, ThreadId, ThreadSummary, TokenUsage, ToolCall, ToolResult, TurnStreamChunk,
-    WhaleId, find_provider_preset,
+    FileAttachment, ImageAttachment, ProjectEntry, ProviderCategory, ProviderProfile,
+    ProviderProtocol, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, SubagentActivity,
+    SubagentRunStatus, ThreadEvent, ThreadId, ThreadSummary, TokenUsage, ToolCall, ToolResult,
+    TurnStreamChunk, WhaleId, find_provider_preset,
 };
 use gpui::{Image, ImageFormat};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 pub const SIDEBAR_FULL_WIDTH: f32 = 252.0;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_PENDING_IMAGES: usize = 8;
+pub const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_PENDING_FILES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -79,6 +81,22 @@ pub enum SidePanelTab {
 pub enum ComposerPopover {
     ProviderModel,
     Sandbox,
+    Worktree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DraftWorktreeTarget {
+    /// Run directly inside the active project's primary checkout.
+    #[default]
+    Local,
+    /// Atomically create a fresh Dive-managed isolated Git worktree when starting the session.
+    NewWorktree { base_ref: Option<String> },
+    /// Bind the new session directly to an existing linked Git worktree.
+    ExistingWorktree {
+        path: String,
+        branch: Option<String>,
+        managed: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -248,6 +266,11 @@ pub struct PendingImage {
     pub id: u64,
     pub attachment: ImageAttachment,
     pub preview: Arc<Image>,
+}
+
+pub struct PendingFile {
+    pub id: u64,
+    pub attachment: FileAttachment,
 }
 
 pub struct LiveToolEntry {
@@ -489,11 +512,7 @@ pub fn format_compact_tokens(tokens: u64) -> String {
 
 pub fn model_context_window(model: &str) -> u64 {
     let m = model.to_ascii_lowercase();
-    if m.contains("gemini")
-        || m.contains("deepseek-flash")
-        || m.contains("deepseek-v4")
-        || m.contains("gpt-4.1")
-    {
+    if m.contains("gemini") || m.contains("gpt-4.1") {
         1_000_000
     } else if m.contains("gpt-5") {
         400_000
@@ -778,12 +797,21 @@ pub fn thread_matches_search_query(
     {
         return true;
     }
-    thread.worktree.as_deref().is_some_and(|wt| {
-        wt.to_ascii_lowercase().contains(query_lower)
+    if thread
+        .worktree_branch
+        .as_deref()
+        .is_some_and(|b| b.to_ascii_lowercase().contains(query_lower))
+    {
+        return true;
+    }
+    let matches_path = |p_str: &str| {
+        p_str.to_ascii_lowercase().contains(query_lower)
             || projects
                 .iter()
-                .any(|p| p.path == wt && p.name.to_ascii_lowercase().contains(query_lower))
-    })
+                .any(|p| p.path == p_str && p.name.to_ascii_lowercase().contains(query_lower))
+    };
+    thread.worktree.as_deref().is_some_and(matches_path)
+        || thread.project_root.as_deref().is_some_and(matches_path)
 }
 
 pub fn provider_is_local_no_key(p: &ProviderProfile) -> bool {
@@ -913,6 +941,95 @@ pub fn load_image_from_path(path: &Path, id: u64) -> Result<PendingImage, String
     })
 }
 
+pub fn detect_file_mime(path: &Path, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        match ext.as_str() {
+            "pdf" => return "application/pdf",
+            "md" | "markdown" => return "text/markdown",
+            "json" | "jsonl" => return "application/json",
+            "yaml" | "yml" => return "application/x-yaml",
+            "toml" => return "application/toml",
+            "csv" => return "text/csv",
+            "tsv" => return "text/tab-separated-values",
+            "xml" => return "application/xml",
+            "html" | "htm" => return "text/html",
+            "css" => return "text/css",
+            "js" | "mjs" | "cjs" => return "text/javascript",
+            "ts" | "tsx" => return "text/typescript",
+            "rs" | "py" | "go" | "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "kt" | "swift"
+            | "rb" | "sh" | "bash" | "zsh" | "sql" | "txt" | "log" | "ini" | "cfg" | "conf"
+            | "env" | "diff" | "patch" => return "text/plain",
+            "docx" => {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            }
+            "xlsx" => return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "pptx" => {
+                return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+            }
+            "zip" => return "application/zip",
+            _ => {}
+        }
+    }
+    if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+pub fn load_file_from_path(path: &Path, id: u64) -> Result<PendingFile, String> {
+    if path.is_dir() {
+        return Err(format!("Cannot attach directory `{}`.", path.display()));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Failed to read `{}`: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("File `{}` is empty.", path.display()));
+    }
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "File `{}` exceeds the 20 MB limit ({:.1} MB).",
+            path.display(),
+            bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "attachment".into());
+    let media_type = detect_file_mime(path, &bytes).to_string();
+    let size_bytes = bytes.len() as u64;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(PendingFile {
+        id,
+        attachment: FileAttachment {
+            filename,
+            media_type,
+            data_base64,
+            size_bytes,
+            file_id: None,
+        },
+    })
+}
+
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 pub fn pending_from_gpui_image(
     image: Image,
     id: u64,
@@ -1014,9 +1131,9 @@ pub fn project_badge_palette(label: Option<&str>) -> (u32, u32) {
         return (0x20232d, 0x8b92a5);
     };
     const PALETTE: [(u32, u32); 6] = [
-        (0x3a3216, 0xfacc15), // warm gold (e.g. dive)
-        (0x2d1f42, 0xc084fc), // violet (e.g. search_gold)
-        (0x1a2a42, 0x60a5fa), // sky blue (e.g. homelab)
+        (0x3a3216, 0xfacc15), // warm gold
+        (0x2d1f42, 0xc084fc), // violet
+        (0x1a2a42, 0x60a5fa), // sky blue
         (0x15342b, 0x34d399), // emerald
         (0x3b1d2b, 0xf472b6), // rose
         (0x173238, 0x22d3ee), // cyan
@@ -1270,16 +1387,27 @@ pub fn describe_tool_call(call: &ToolCall) -> (String, String) {
             clip_one_line(v["job_id"].as_str().unwrap_or(""), 72),
         ),
         "todo_write" => {
-            let count = v["items"].as_array().map(Vec::len).unwrap_or(0);
-            let done = v["items"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter(|i| i["status"].as_str() == Some("completed"))
-                        .count()
-                })
-                .unwrap_or(0);
-            ("Updated checklist".into(), format!("{done}/{count} done"))
+            if let Some(items) = v["items"].as_array() {
+                let count = items.len();
+                let done = items
+                    .iter()
+                    .filter(|i| i["status"].as_str() == Some("completed"))
+                    .count();
+                ("Updated checklist".into(), format!("{done}/{count} done"))
+            } else if let Some(updates) = v["updates"].as_array() {
+                let done = updates
+                    .iter()
+                    .filter(|i| i["status"].as_str() == Some("completed"))
+                    .count();
+                let summary = if done > 0 {
+                    format!("{done} completed ({} updated)", updates.len())
+                } else {
+                    format!("{} updated", updates.len())
+                };
+                ("Updated checklist".into(), summary)
+            } else {
+                ("Updated checklist".into(), String::new())
+            }
         }
         other => (other.to_string(), clip_one_line(&call.arguments_json, 72)),
     }
@@ -1405,8 +1533,68 @@ pub fn parse_todo_write_args(args_json: &str) -> Vec<SessionTaskItem> {
         .collect()
 }
 
-/// Projects the latest structured checklist (`todo_write`, last-write-wins) from persisted
-/// thread events overlaid with any live in-flight streaming tool calls.
+pub fn apply_todo_write_args(items: &mut Vec<SessionTaskItem>, args_json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args_json) else {
+        return false;
+    };
+    if v.get("items").and_then(|a| a.as_array()).is_some() {
+        *items = parse_todo_write_args(args_json);
+        return true;
+    }
+    let Some(updates) = v.get("updates").and_then(|a| a.as_array()) else {
+        return false;
+    };
+    let mut changed = false;
+    for upd in updates {
+        let status = upd
+            .get("status")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| matches!(*s, "pending" | "in_progress" | "completed"));
+        let new_content = upd
+            .get("content")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target_id = upd
+            .get("id")
+            .and_then(|id| {
+                id.as_str()
+                    .map(str::trim)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| id.as_u64().map(|n| n.to_string()))
+            })
+            .filter(|s| !s.is_empty());
+        let pos = if let Some(ref tid) = target_id {
+            items.iter().position(|it| it.id == *tid).or_else(|| {
+                tid.parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .filter(|&i| i < items.len())
+            })
+        } else if let Some(c) = new_content {
+            items.iter().position(|it| it.content == c)
+        } else {
+            None
+        };
+        if let Some(pos) = pos {
+            if let Some(st) = status {
+                items[pos].status = st.to_string();
+                changed = true;
+            }
+            if let Some(c) = new_content
+                && target_id.is_some()
+            {
+                items[pos].content = c.to_string();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Projects the latest structured checklist (`todo_write`, replaying full `items` and incremental
+/// `updates`) from persisted thread events overlaid with any live in-flight streaming tool calls.
 pub fn extract_session_tasks(
     events: &[ThreadEvent],
     live_tools: Option<&[LiveToolEntry]>,
@@ -1425,20 +1613,14 @@ pub fn extract_session_tasks(
             && call.name == "todo_write"
             && !errored_ids.contains(call.id.as_str())
         {
-            let parsed = parse_todo_write_args(&call.arguments_json);
-            if !parsed.is_empty() || call.arguments_json.contains("\"items\"") {
-                latest = parsed;
-            }
+            apply_todo_write_args(&mut latest, &call.arguments_json);
         }
     }
     if let Some(tools) = live_tools {
         for entry in tools {
             if entry.call.name == "todo_write" && !entry.result.as_ref().is_some_and(|r| r.is_error)
             {
-                let parsed = parse_todo_write_args(&entry.call.arguments_json);
-                if !parsed.is_empty() || entry.call.arguments_json.contains("\"items\"") {
-                    latest = parsed;
-                }
+                apply_todo_write_args(&mut latest, &entry.call.arguments_json);
             }
         }
     }

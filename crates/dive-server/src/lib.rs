@@ -2,6 +2,7 @@ pub mod config;
 pub mod ipc;
 mod local_ipc;
 mod rpc;
+pub mod worktree;
 
 pub use config::{PersistedLlmConfig, PersistedRuntimeConfig, StoredProvider};
 pub use dive_llm::DeepSeekConfig;
@@ -96,86 +97,19 @@ impl std::fmt::Debug for WhaleDaemon {
     }
 }
 
-fn probe_command_in_path(name: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    #[cfg(windows)]
-    let candidates = [
-        format!("{name}.exe"),
-        format!("{name}.cmd"),
-        name.to_string(),
-    ];
-    #[cfg(not(windows))]
-    let candidates = [name.to_string()];
-
-    for dir in std::env::split_paths(&path_var) {
-        for cand in &candidates {
-            let p = dir.join(cand);
-            if p.is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Process-lifetime cached summary of host OS/arch and key CLI/debug tools on `PATH`.
-/// Computed once via pure filesystem checks (no subprocesses) so system prompts remain
-/// byte-identical across turns and steps for maximum KV-cache hit rates.
+/// Process-lifetime cached summary of host OS and architecture.
+/// Computed once so system prompts remain byte-identical across turns and steps.
 pub(crate) fn cached_host_environment_summary() -> &'static str {
     static SUMMARY: OnceLock<String> = OnceLock::new();
     SUMMARY.get_or_init(|| {
-        let os_note = match std::env::consts::OS {
-            "macos" => "macOS (BSD find/sed/grep; avoid GNU-only flags such as `find -printf`)",
+        let os_name = match std::env::consts::OS {
+            "macos" => "macOS",
             "linux" => "Linux",
             "windows" => "Windows",
             other => other,
         };
         let arch = std::env::consts::ARCH;
-
-        const PROBE_TOOLS: &[&str] = &[
-            "timeout",
-            "gtimeout",
-            "rg",
-            "git",
-            "python3",
-            "curl",
-            "cargo",
-            "rustc",
-            "gcc",
-            "clang",
-            "objdump",
-            "llvm-objdump",
-            "rust-objdump",
-            "readelf",
-            "llvm-readelf",
-            "gdb",
-            "lldb",
-            "qemu-system-riscv64",
-        ];
-        let mut available = Vec::new();
-        let mut has_timeout = false;
-        for &tool in PROBE_TOOLS {
-            if probe_command_in_path(tool) {
-                if tool == "timeout" {
-                    has_timeout = true;
-                }
-                available.push(tool);
-            }
-        }
-
-        let mut lines = vec![format!("- Host: {os_note}, arch={arch}")];
-        if !available.is_empty() {
-            lines.push(format!("- PATH tools available: {}", available.join(", ")));
-        }
-        if !has_timeout {
-            lines.push(
-                "- Note: GNU `timeout` is not on PATH; use `run_command`'s `timeout_secs` / `idle_timeout_secs` / `stop_on_pattern` / `kill_on_stop` instead of hand-rolled `sleep + kill` shell wrappers."
-                    .to_string(),
-            );
-        }
-        lines.join("\n")
+        format!("- Host: {os_name}, arch={arch}")
     })
 }
 
@@ -195,14 +129,13 @@ pub(crate) fn build_agent_system_prompt(
         "\n\n## Tool & Execution Guidelines\n\
          - Explore workspace files with `find_files`, `search_text` (supports `regex` and `context_lines`), `read_file`, and `list_dir` rather than shell `sed`/`head`/`grep` pipelines.\n\
          - Create new files with `write_file` (instead of shell heredocs) and edit existing files with `edit_file` or atomic `multi_edit` (multiple hunks/files in one call, validated in memory before writing). Prefer `edit_file` / `multi_edit` over ad-hoc `python3` or `sed` shell patching, and over rewriting whole files.\n\
-         - Run builds/tests/git via `run_command` (prefer the `command` parameter). For long-running servers, QEMU/emulators, watchers, or slow builds, use `run_in_background: true` with `job_output` (supports `wait_secs`, `idle_timeout_secs`, `until_pattern`), `job_list`, and `job_kill`, OR pass `idle_timeout_secs` / `stop_on_pattern` (with `kill_on_stop: true` for one-shot crash/test runs) so runs return immediately on output silence or error patterns instead of sleeping or waiting for fixed timeouts. When writing test kernels or harnesses, exit/shutdown immediately on fatal errors rather than spinning in an idle loop.\n\
-         - Use `todo_write` to track milestones on complex multi-stage tasks; keep it in sync by calling `todo_write` **in parallel** with your next tool call whenever a milestone completes (zero extra turns), and mark all items `completed` before your final response. Use `web_search` / `web_fetch` for external docs or facts not in the local repository.\n\
+         - Run builds/tests/git via `run_command` (prefer the `command` parameter). For long-running servers, watchers, or slow builds, use `run_in_background: true` with `job_output`, `job_list`, and `job_kill`. Foreground commands still running after `timeout_secs` (default 30s) auto-promote to a background job.\n\
+         - Use `todo_write` to track milestones on complex multi-stage tasks; keep it in sync by calling `todo_write` **in parallel** with your next tool call whenever a milestone completes (zero extra turns — use lightweight `updates: [{\"id\":\"1\",\"status\":\"completed\"},{\"id\":\"2\",\"status\":\"in_progress\"}]` instead of rewriting the full list), and mark all items `completed` before your final response. Use `web_search` / `web_fetch` for external docs or facts not in the local repository.\n\
          - Format web citations as `[Page Title](https://...)` and local file references as `[filename.ext](file:///abs/path#L10-L20)`.\n\n\
-         ## Fast Convergence & Parallelism\n\
-         - **Keep per-step reasoning concise and action-oriented**: never burn a single giant turn mentally designing every line of an entire multi-file codebase before writing anything. Lay down the minimal skeleton and shared interfaces early, then build/verify small slices and let compiler and runtime feedback drive details.\n\
-         - **Iterate MVP-first and converge once verified**: build and execute the smallest end-to-end working slice early. Avoid redundant `web_search` or repeated ephemeral container setup (`apt-get update` in throwaway `docker run`s) when local tools or a single reusable script/container suffices. Once the user's stated goal and basic verification pass, deliver the result promptly instead of expanding into unrequested lengthy stress harnesses.\n\
-         - **Coordinator + Parallel `subagent` Fan-Out**: When a task spans 2+ decoupled subsystems or independent workstreams (e.g., asset/environment prep alongside multiple independent source modules), act as coordinator instead of writing every module sequentially in one thread. After laying down the minimal skeleton and shared interfaces, **emit 2–4 `subagent` calls in the SAME step** (all sibling `subagent` calls execute concurrently, including `mode: \"workspace\"`), passing disjoint `files` ownership, exact public function/type signatures, and a clear done check to each worker. Use `run_in_background: true` when you want to keep coding on the main line while a slow fetch/build/worker runs (collect via `subagent_output`).\n\
-         - **Batch independent tool calls**: emit independent read-only calls—and independent `write_file`/`edit_file` calls targeting different files—together in the same step (they execute in parallel). Keep progress notes brief and skip filler text during rapid iterative tool calls, then deliver a clear, structured final answer.",
+         ## Parallelism & Workflow\n\
+         - **Batch independent tool calls**: emit independent read-only calls—and independent `write_file`/`edit_file` calls targeting different files—together in the same step so they execute in parallel.\n\
+         - **Subagents share the local workspace**: `subagent` workers share the exact same local workspace directory and files on disk (only their LLM context window is fresh and isolated), so files created or modified by `mode: \"workspace\"` workers are immediately visible to the parent and sibling workers. Multiple `subagent` calls in the same step execute concurrently; pass disjoint `files` ownership when delegating parallel `workspace` edits, or `run_in_background: true` to continue working while a worker runs.\n\
+         - **Stay concise and verification-driven**: prefer clean, modular changes verified against real build/test feedback; keep progress notes brief during iterative tool calls, then deliver a clear final answer once the user's goal is verified.",
     );
     if let Some(rules) = project_rules {
         prompt.push_str("\n\n## Project Instructions\n");
@@ -334,6 +267,15 @@ impl WhaleDaemon {
             active_subagents: std::sync::Mutex::new(std::collections::HashMap::new()),
             thread_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             worktree_root: config.worktree_root,
+        }
+    }
+
+    /// Directory where Dive stores daemon-managed isolated Git worktrees.
+    pub fn managed_worktrees_root(&self) -> PathBuf {
+        if let Some(parent) = self.runtime_config_path.as_deref().and_then(Path::parent) {
+            parent.join("worktrees")
+        } else {
+            self.worktree_root.join(".dive").join("worktrees")
         }
     }
 
@@ -812,6 +754,9 @@ impl WhaleDaemon {
             id: ThreadId::new(),
             title: title.into(),
             worktree,
+            project_root: None,
+            worktree_branch: None,
+            managed_worktree: false,
             shared_in_ocean,
             pinned: false,
             archived: false,
@@ -921,6 +866,7 @@ mod tests {
                         }],
                         prompt_cache_hit_tokens: None,
                         usage: None,
+                        finish_reason: None,
                     })
                 } else {
                     let tool_out = req
@@ -935,6 +881,7 @@ mod tests {
                         tool_calls: vec![],
                         prompt_cache_hit_tokens: None,
                         usage: None,
+                        finish_reason: None,
                     })
                 }
             }
@@ -1001,6 +948,7 @@ mod tests {
                     thread_id: tid,
                     prompt: "list files".into(),
                     images: vec![],
+                    files: vec![],
                 },
             )
             .await
@@ -1073,7 +1021,7 @@ mod tests {
 
         std::fs::write(
             &legacy_path,
-            r#"{"base_url":"http://lab.local:4000/v1","api_key":"sk-test-123","model":"deepseek-flash"}"#,
+            r#"{"base_url":"http://proxy.example.local:4000/v1","api_key":"sk-test-123","model":"deepseek-reasoner"}"#,
         )
         .unwrap();
 
@@ -1082,8 +1030,8 @@ mod tests {
         let daemon = make_daemon();
         assert!(runtime_path.exists());
         let snap = daemon.runtime_settings();
-        assert_eq!(snap.active_provider_id, "lab");
-        assert_eq!(snap.active_model, "deepseek-flash");
+        assert_eq!(snap.active_provider_id, "proxy");
+        assert_eq!(snap.active_model, "deepseek-reasoner");
         assert_eq!(snap.reasoning_effort, ReasoningEffort::Medium);
         assert_eq!(snap.sandbox_mode, SandboxMode::WorktreeOnly);
         assert!(snap.providers.iter().any(|p| p.id == "deepseek"));
@@ -1091,7 +1039,7 @@ mod tests {
         assert!(
             snap.providers
                 .iter()
-                .find(|p| p.id == "lab")
+                .find(|p| p.id == "proxy")
                 .unwrap()
                 .has_api_key
         );
@@ -1169,7 +1117,7 @@ mod tests {
         assert_eq!(persisted.sandbox_mode, SandboxMode::FullAccess);
 
         let after_del = reloaded.delete_provider("openrouter").unwrap();
-        assert_eq!(after_del.active_provider_id, "lab");
+        assert_eq!(after_del.active_provider_id, "proxy");
         assert_eq!(after_del.projects.len(), 1);
         assert!(after_del.active_project_id.is_some());
 
@@ -1345,7 +1293,7 @@ mod tests {
         assert!(prompt.contains("Host:"));
         assert!(prompt.contains("multi_edit"));
         assert!(prompt.contains("subagent"));
-        assert!(prompt.contains("idle_timeout_secs"));
+        assert!(prompt.contains("run_in_background"));
         assert!(prompt.contains("Always run cargo test."));
     }
 }

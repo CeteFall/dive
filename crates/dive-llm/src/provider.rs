@@ -5,15 +5,23 @@ use crate::sse::{
 };
 use crate::{CompletionRequest, LlmError, ModelProvider, StreamDelta};
 use async_trait::async_trait;
+use base64::Engine as _;
 use dive_proto::{
-    InferenceRequest, InferenceResponse, ModelRole, ProviderProtocol, ReasoningEffort, ToolCall,
+    FileAttachment, InferenceRequest, InferenceResponse, ModelRole, ProviderProtocol,
+    ReasoningEffort, ToolCall,
 };
 use futures_lite::StreamExt;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const ANTHROPIC_FILES_BETA: &str = "files-api-2025-04-14";
+const MAX_INLINE_TEXT_FILE_CHARS: usize = 200_000;
 
 #[derive(Debug, Clone)]
 pub struct DeepSeekConfig {
@@ -69,6 +77,12 @@ impl DeepSeekConfig {
 pub struct DeepSeekProvider {
     config: DeepSeekConfig,
     http: reqwest::Client,
+    /// Per-file cache of uploaded Files API IDs (`Some(file_id)` or `None` when rejected).
+    uploaded_files: Arc<Mutex<HashMap<u64, Option<String>>>>,
+    /// Set once a provider returns 404/405/501 for `/files` or rejects `file_id` references.
+    files_api_unsupported: Arc<AtomicBool>,
+    /// Set once a provider returns 400/404/405/501 for `/tools/search` so we fall back directly.
+    tools_search_unsupported: Arc<AtomicBool>,
 }
 
 impl DeepSeekProvider {
@@ -78,22 +92,29 @@ impl DeepSeekProvider {
             .read_timeout(Duration::from_secs(300))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { config, http }
+        Self {
+            config,
+            http,
+            uploaded_files: Arc::new(Mutex::new(HashMap::new())),
+            files_api_unsupported: Arc::new(AtomicBool::new(false)),
+            tools_search_unsupported: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     async fn send_post_with_retry(
         &self,
         url: &str,
         payload: &Value,
+        extra_beta: Option<&str>,
     ) -> Result<reqwest::Response, LlmError> {
         let backoffs = [Duration::from_millis(500), Duration::from_millis(1500)];
         let mut attempt = 0usize;
         loop {
-            let res = self
-                .apply_auth_headers(self.http.post(url))
-                .json(payload)
-                .send()
-                .await;
+            let mut builder = self.apply_auth_headers(self.http.post(url));
+            if let Some(beta) = extra_beta {
+                builder = builder.header("anthropic-beta", beta);
+            }
+            let res = builder.json(payload).send().await;
             match res {
                 Ok(resp) => {
                     let status = resp.status();
@@ -165,6 +186,121 @@ impl DeepSeekProvider {
         }
     }
 
+    pub(crate) fn files_endpoint_url(&self) -> String {
+        let base = self.config.base_url.trim().trim_end_matches('/');
+        if base.ends_with("/files") {
+            return base.to_string();
+        }
+        let stripped = base
+            .strip_suffix("/chat/completions")
+            .or_else(|| base.strip_suffix("/messages"))
+            .unwrap_or(base);
+        match self.config.protocol {
+            ProviderProtocol::Anthropic => {
+                if stripped.ends_with("/v1") {
+                    format!("{stripped}/files")
+                } else if stripped.ends_with("/anthropic") || !has_url_path(stripped) {
+                    format!("{stripped}/v1/files")
+                } else {
+                    format!("{stripped}/files")
+                }
+            }
+            ProviderProtocol::OpenAiCompatible => {
+                if !has_url_path(stripped) {
+                    format!("{stripped}/v1/files")
+                } else {
+                    format!("{stripped}/files")
+                }
+            }
+        }
+    }
+
+    async fn upload_file_to_provider(&self, file: &FileAttachment) -> Option<String> {
+        if self.files_api_unsupported.load(Ordering::Relaxed)
+            || self.config.api_key.trim().is_empty()
+        {
+            return None;
+        }
+        let key = file_cache_key(file);
+        if let Ok(guard) = self.uploaded_files.lock()
+            && let Some(cached) = guard.get(&key)
+        {
+            return cached.clone();
+        }
+
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(file.data_base64.trim())
+            .ok()?;
+        let boundary = format!("----dive-file-{key:016x}");
+        let extra_fields: &[(&str, &str)] = match self.config.protocol {
+            ProviderProtocol::OpenAiCompatible => &[("purpose", "user_data")],
+            ProviderProtocol::Anthropic => &[],
+        };
+        let body = build_multipart_upload(
+            &boundary,
+            extra_fields,
+            &file.filename,
+            &file.media_type,
+            &bytes,
+        );
+
+        let url = self.files_endpoint_url();
+        let mut req = self
+            .apply_auth_headers(self.http.post(&url))
+            .timeout(Duration::from_secs(30))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            );
+        if self.config.protocol == ProviderProtocol::Anthropic {
+            req = req.header("anthropic-beta", ANTHROPIC_FILES_BETA);
+        }
+
+        let uploaded = match req.body(body).send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if (200..300).contains(&status) {
+                    resp.text()
+                        .await
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                        .and_then(|v| v["id"].as_str().map(str::trim).map(ToOwned::to_owned))
+                        .filter(|id| !id.is_empty())
+                } else {
+                    if matches!(status, 404 | 405 | 501) {
+                        self.files_api_unsupported.store(true, Ordering::Relaxed);
+                    }
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+
+        if let Ok(mut guard) = self.uploaded_files.lock() {
+            guard.insert(key, uploaded.clone());
+        }
+        uploaded
+    }
+
+    async fn prepare_request_files<'a>(
+        &self,
+        req: &'a CompletionRequest,
+    ) -> Cow<'a, CompletionRequest> {
+        let has_files = req.messages.iter().any(|m| !m.files.is_empty());
+        if !has_files || self.files_api_unsupported.load(Ordering::Relaxed) {
+            return Cow::Borrowed(req);
+        }
+        let mut cloned = req.clone();
+        for msg in &mut cloned.messages {
+            for file in &mut msg.files {
+                if file.file_id.is_none() {
+                    file.file_id = self.upload_file_to_provider(file).await;
+                }
+            }
+        }
+        Cow::Owned(cloned)
+    }
+
     fn models_endpoint_url(&self) -> String {
         let base = self.config.base_url.trim().trim_end_matches('/');
         if base.ends_with("/models") {
@@ -218,7 +354,7 @@ impl DeepSeekProvider {
                 ModelRole::Assistant => "assistant",
                 ModelRole::Tool => "tool",
             };
-            let content_val = if msg.images.is_empty() {
+            let content_val = if msg.images.is_empty() && msg.files.is_empty() {
                 if msg.role == ModelRole::Tool
                     && msg.is_error
                     && !msg.content.starts_with("[tool_error]")
@@ -229,7 +365,7 @@ impl DeepSeekProvider {
                     Value::String(msg.content.clone())
                 }
             } else {
-                let mut parts = Vec::with_capacity(msg.images.len() + 1);
+                let mut parts = Vec::with_capacity(msg.images.len() + msg.files.len() + 1);
                 if !msg.content.is_empty() {
                     parts.push(serde_json::json!({ "type": "text", "text": msg.content }));
                 }
@@ -238,6 +374,9 @@ impl DeepSeekProvider {
                         "type": "image_url",
                         "image_url": { "url": img.as_data_url() }
                     }));
+                }
+                for file in &msg.files {
+                    parts.push(build_openai_file_part(file));
                 }
                 Value::Array(parts)
             };
@@ -325,7 +464,8 @@ impl DeepSeekProvider {
                     }
                 }
                 ModelRole::User => {
-                    let mut new_blocks: Vec<Value> = Vec::with_capacity(msg.images.len() + 1);
+                    let mut new_blocks: Vec<Value> =
+                        Vec::with_capacity(msg.images.len() + msg.files.len() + 1);
                     for img in &msg.images {
                         new_blocks.push(serde_json::json!({
                             "type": "image",
@@ -335,6 +475,9 @@ impl DeepSeekProvider {
                                 "data": img.data_base64,
                             }
                         }));
+                    }
+                    for file in &msg.files {
+                        new_blocks.push(build_anthropic_file_block(file));
                     }
                     if !msg.content.is_empty() {
                         new_blocks.push(serde_json::json!({ "type": "text", "text": msg.content }));
@@ -354,7 +497,7 @@ impl DeepSeekProvider {
                         } else if let Some(arr) = last["content"].as_array_mut() {
                             arr.extend(new_blocks);
                         }
-                    } else if msg.images.is_empty() {
+                    } else if msg.images.is_empty() && msg.files.is_empty() {
                         messages
                             .push(serde_json::json!({ "role": "user", "content": msg.content }));
                     } else {
@@ -618,6 +761,48 @@ impl DeepSeekProvider {
         Ok(out)
     }
 
+    async fn send_completion_post(
+        &self,
+        req: &CompletionRequest,
+        stream: bool,
+    ) -> Result<reqwest::Response, LlmError> {
+        let prepared = self.prepare_request_files(req).await;
+        let uses_file_ids = request_uses_file_ids(&prepared);
+        let build = |r: &CompletionRequest| match self.config.protocol {
+            ProviderProtocol::OpenAiCompatible => (
+                self.openai_chat_completions_url(),
+                self.build_payload(r, stream),
+            ),
+            ProviderProtocol::Anthropic => (
+                self.anthropic_messages_url(),
+                self.build_anthropic_payload(r, stream),
+            ),
+        };
+        let (url, payload) = build(&prepared);
+        let beta = (self.config.protocol == ProviderProtocol::Anthropic && uses_file_ids)
+            .then_some(ANTHROPIC_FILES_BETA);
+        match self.send_post_with_retry(&url, &payload, beta).await {
+            Ok(resp) => Ok(resp),
+            Err(LlmError::Api { status, .. })
+                if uses_file_ids && matches!(status, 400 | 404 | 422) =>
+            {
+                // Provider accepted `/files` upload (or had a stale file_id) but rejected
+                // `file_id` blocks in chat/messages — disable Files API and retry inline once.
+                self.files_api_unsupported.store(true, Ordering::Relaxed);
+                let mut inline_req = prepared.into_owned();
+                for msg in &mut inline_req.messages {
+                    for f in &mut msg.files {
+                        f.file_id = None;
+                    }
+                }
+                let (retry_url, retry_payload) = build(&inline_req);
+                self.send_post_with_retry(&retry_url, &retry_payload, None)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Execute a streaming request across either OpenAI-compatible or Anthropic Messages protocol.
     pub async fn complete_streaming<F>(
         &self,
@@ -627,18 +812,7 @@ impl DeepSeekProvider {
     where
         F: FnMut(StreamDelta) + Send,
     {
-        let (url, payload) = match self.config.protocol {
-            ProviderProtocol::OpenAiCompatible => (
-                self.openai_chat_completions_url(),
-                self.build_payload(req, true),
-            ),
-            ProviderProtocol::Anthropic => (
-                self.anthropic_messages_url(),
-                self.build_anthropic_payload(req, true),
-            ),
-        };
-
-        let resp = self.send_post_with_retry(&url, &payload).await?;
+        let resp = self.send_completion_post(req, true).await?;
 
         match self.config.protocol {
             ProviderProtocol::OpenAiCompatible => {
@@ -658,9 +832,10 @@ impl DeepSeekProvider {
         &self,
         req: &CompletionRequest,
     ) -> Result<InferenceResponse, LlmError> {
-        let url = self.openai_chat_completions_url();
-        let payload = self.build_payload(req, false);
-        let parsed = self.post_json(&url, &payload).await?;
+        let resp = self.send_completion_post(req, false).await?;
+        let body = resp.text().await?;
+        let parsed: Value =
+            serde_json::from_str(&body).map_err(|e| LlmError::Malformed(e.to_string()))?;
 
         let choice = parsed["choices"]
             .get(0)
@@ -696,6 +871,11 @@ impl DeepSeekProvider {
             extract_openai_cache_hit_tokens(&parsed["usage"]).map(|n| n as u32);
         let usage = parse_openai_usage(&parsed["usage"]);
 
+        let finish_reason = choice["finish_reason"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
         Ok(InferenceResponse {
             model: parsed["model"]
                 .as_str()
@@ -706,6 +886,7 @@ impl DeepSeekProvider {
             tool_calls,
             prompt_cache_hit_tokens,
             usage,
+            finish_reason,
         })
     }
 
@@ -713,9 +894,10 @@ impl DeepSeekProvider {
         &self,
         req: &CompletionRequest,
     ) -> Result<InferenceResponse, LlmError> {
-        let url = self.anthropic_messages_url();
-        let payload = self.build_anthropic_payload(req, false);
-        let parsed = self.post_json(&url, &payload).await?;
+        let resp = self.send_completion_post(req, false).await?;
+        let body = resp.text().await?;
+        let parsed: Value =
+            serde_json::from_str(&body).map_err(|e| LlmError::Malformed(e.to_string()))?;
 
         let mut content = String::new();
         let mut reasoning = String::new();
@@ -761,6 +943,11 @@ impl DeepSeekProvider {
             .map(|n| n as u32);
         let usage = parse_anthropic_usage(&parsed["usage"]);
 
+        let finish_reason = parsed["stop_reason"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
         Ok(InferenceResponse {
             model: parsed["model"]
                 .as_str()
@@ -771,14 +958,148 @@ impl DeepSeekProvider {
             tool_calls,
             prompt_cache_hit_tokens,
             usage,
+            finish_reason,
         })
     }
+}
 
-    async fn post_json(&self, url: &str, payload: &Value) -> Result<Value, LlmError> {
-        let resp = self.send_post_with_retry(url, payload).await?;
-        let body = resp.text().await?;
-        serde_json::from_str(&body).map_err(|e| LlmError::Malformed(e.to_string()))
+fn file_cache_key(file: &FileAttachment) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    file.filename.hash(&mut h);
+    file.media_type.hash(&mut h);
+    file.data_base64.len().hash(&mut h);
+    file.data_base64.hash(&mut h);
+    h.finish()
+}
+
+fn request_uses_file_ids(req: &CompletionRequest) -> bool {
+    req.messages
+        .iter()
+        .any(|m| m.files.iter().any(|f| f.file_id.is_some()))
+}
+
+fn decode_text_file(file: &FileAttachment) -> Option<String> {
+    if file.is_pdf() {
+        return None;
     }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(file.data_base64.trim())
+        .ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    if !file.is_text_like()
+        && text
+            .chars()
+            .take(512)
+            .filter(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            .count()
+            > 8
+    {
+        return None;
+    }
+    if text.chars().count() > MAX_INLINE_TEXT_FILE_CHARS {
+        let clipped: String = text.chars().take(MAX_INLINE_TEXT_FILE_CHARS).collect();
+        Some(format!(
+            "{clipped}\n... [truncated after {MAX_INLINE_TEXT_FILE_CHARS} chars]"
+        ))
+    } else {
+        Some(text)
+    }
+}
+
+fn format_inline_file_text(file: &FileAttachment, text: &str) -> String {
+    format!(
+        "[Attached file: {} ({}, {} bytes)]\n```\n{}\n```",
+        file.filename, file.media_type, file.size_bytes, text
+    )
+}
+
+fn build_openai_file_part(file: &FileAttachment) -> Value {
+    if let Some(ref fid) = file.file_id {
+        return serde_json::json!({
+            "type": "file",
+            "file": { "file_id": fid }
+        });
+    }
+    if let Some(text) = decode_text_file(file) {
+        return serde_json::json!({
+            "type": "text",
+            "text": format_inline_file_text(file, &text)
+        });
+    }
+    serde_json::json!({
+        "type": "file",
+        "file": {
+            "filename": file.filename,
+            "file_data": file.as_data_url(),
+        }
+    })
+}
+
+fn build_anthropic_file_block(file: &FileAttachment) -> Value {
+    if let Some(ref fid) = file.file_id {
+        return serde_json::json!({
+            "type": "document",
+            "source": {
+                "type": "file",
+                "file_id": fid,
+            },
+            "title": file.filename,
+        });
+    }
+    if file.is_pdf() {
+        return serde_json::json!({
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": file.data_base64,
+            },
+            "title": file.filename,
+        });
+    }
+    if let Some(text) = decode_text_file(file) {
+        return serde_json::json!({
+            "type": "text",
+            "text": format_inline_file_text(file, &text),
+        });
+    }
+    serde_json::json!({
+        "type": "text",
+        "text": format!(
+            "[Attached binary file: {} ({}, {} bytes) — provider does not support Files API upload]",
+            file.filename, file.media_type, file.size_bytes
+        ),
+    })
+}
+
+fn build_multipart_upload(
+    boundary: &str,
+    extra_fields: &[(&str, &str)],
+    filename: &str,
+    media_type: &str,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let safe_name = filename.replace(['"', '\r', '\n'], "_");
+    let safe_mime = media_type.replace(['\r', '\n'], "");
+    let mut body = Vec::with_capacity(bytes.len() + 512);
+    for (k, v) in extra_fields {
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: {safe_mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
 }
 
 fn has_url_path(url: &str) -> bool {
@@ -858,13 +1179,33 @@ impl DeepSeekProvider {
         if q.is_empty() {
             return Err(LlmError::Malformed("search query must not be empty".into()));
         }
+        let is_deepseek = self
+            .config
+            .base_url
+            .to_ascii_lowercase()
+            .contains("deepseek")
+            || self
+                .config
+                .default_model
+                .to_ascii_lowercase()
+                .contains("deepseek");
+        let can_fallback_deepseek =
+            self.config.protocol == ProviderProtocol::OpenAiCompatible || is_deepseek;
+        if can_fallback_deepseek && self.tools_search_unsupported.load(Ordering::Relaxed) {
+            return self.web_search_via_deepseek_server_tool(q).await;
+        }
+
         let base = self.config.base_url.trim_end_matches('/');
         let tools_url = format!("{base}/tools/search");
         let payload = serde_json::json!({
             "query": q.chars().take(512).collect::<String>(),
             "count": count.clamp(1, 20),
         });
-        let mut req = self.http.post(&tools_url).json(&payload);
+        let mut req = self
+            .http
+            .post(&tools_url)
+            .timeout(Duration::from_secs(15))
+            .json(&payload);
         if !self.config.api_key.trim().is_empty() {
             req = req.bearer_auth(&self.config.api_key);
         }
@@ -876,22 +1217,11 @@ impl DeepSeekProvider {
             return Ok(format_search_results_json(&body));
         }
 
-        // If upstream proxy doesn't expose `/tools/search` (404/405/501) on OpenAI-compatible
+        // If upstream proxy doesn't expose `/tools/search` (400/404/405/501) on OpenAI-compatible
         // or DeepSeek endpoints (including LiteLLM gateways configured with Anthropic protocol),
-        // fall back cleanly to DeepSeek's native server-side `deepseek_web_search`.
-        let is_deepseek = self
-            .config
-            .base_url
-            .to_ascii_lowercase()
-            .contains("deepseek")
-            || self
-                .config
-                .default_model
-                .to_ascii_lowercase()
-                .contains("deepseek");
-        if matches!(status, 400 | 404 | 405 | 501)
-            && (self.config.protocol == ProviderProtocol::OpenAiCompatible || is_deepseek)
-        {
+        // cache that result and fall back cleanly to DeepSeek's native `deepseek_web_search`.
+        if matches!(status, 400 | 404 | 405 | 501) && can_fallback_deepseek {
+            self.tools_search_unsupported.store(true, Ordering::Relaxed);
             return self.web_search_via_deepseek_server_tool(q).await;
         }
         Err(LlmError::Api { status, body })
@@ -905,8 +1235,6 @@ impl DeepSeekProvider {
         let payload = serde_json::json!({
             "model": self.config.default_model,
             "stream": false,
-            "reasoning_effort": "low",
-            "max_tokens": 2048,
             "tools": [
                 { "type": "deepseek_web_search", "name": "deepseek_web_search" }
             ],
@@ -924,12 +1252,18 @@ impl DeepSeekProvider {
         let mut req = self
             .http
             .post(&url)
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(45))
             .json(&payload);
         if !self.config.api_key.trim().is_empty() {
             req = req.bearer_auth(&self.config.api_key);
         }
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                LlmError::Malformed("web_search timed out after 45s".into())
+            } else {
+                LlmError::Http(e)
+            }
+        })?;
         let status = resp.status().as_u16();
         let body = resp.text().await?;
         if !(200..300).contains(&status) {

@@ -24,6 +24,8 @@ impl DiveApp {
         let pinned = summary.is_some_and(|t| t.pinned);
         let archived = summary.is_some_and(|t| t.archived);
         let shared = summary.is_some_and(|t| t.shared_in_ocean);
+        let managed_wt = summary.is_some_and(|t| t.managed_worktree);
+        let wt_path_copy = summary.and_then(|t| t.worktree.clone());
         let unread = !archived && self.unread_threads.contains(&thread_id);
         let title_preview = summary.map_or_else(|| "Session".into(), |t| t.title.clone());
 
@@ -138,6 +140,25 @@ impl DiveApp {
                     }),
                 ),
             )
+            .when_some(wt_path_copy, |el, wt_p| {
+                el.child(
+                    menu_row(
+                        "menu-copy-worktree",
+                        Icon::GitBranch,
+                        "Copy worktree path",
+                        false,
+                        theme,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.thread_menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(wt_p.clone()));
+                            this.show_toast("Copied worktree path to clipboard.", false, cx);
+                        }),
+                    ),
+                )
+            })
             .child(
                 menu_row(
                     "menu-archive",
@@ -158,8 +179,36 @@ impl DiveApp {
                 ),
             )
             .child(divider(theme))
+            .when(managed_wt, |el| {
+                el.child(
+                    menu_row(
+                        "menu-delete-wt",
+                        Icon::Trash,
+                        "Delete + remove worktree",
+                        true,
+                        theme,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.delete_thread_with_worktree(thread_id, true, cx)
+                        }),
+                    ),
+                )
+            })
             .child(
-                menu_row("menu-delete", Icon::Trash, "Delete", true, theme).on_mouse_down(
+                menu_row(
+                    "menu-delete",
+                    Icon::Trash,
+                    if managed_wt {
+                        "Delete (keep worktree)"
+                    } else {
+                        "Delete"
+                    },
+                    true,
+                    theme,
+                )
+                .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| this.delete_thread(thread_id, cx)),
                 ),
@@ -210,6 +259,7 @@ impl DiveApp {
                 self.render_provider_model_card(cx).into_any_element()
             }
             ComposerPopover::Sandbox => self.render_sandbox_card(cx).into_any_element(),
+            ComposerPopover::Worktree => self.render_worktree_card(cx).into_any_element(),
         };
 
         let align_right = popover == ComposerPopover::ProviderModel;
@@ -219,10 +269,12 @@ impl DiveApp {
         } else {
             0.0
         };
-        let img_offset = if self.pending_images.is_empty() {
-            0.0
-        } else {
+        let img_offset = if !self.pending_images.is_empty() {
             64.0
+        } else if !self.pending_files.is_empty() {
+            48.0
+        } else {
+            0.0
         };
         let pop_pb = 102.0 + term_offset + img_offset + pop_p * 8.0;
 
@@ -1093,6 +1145,382 @@ impl DiveApp {
             .child(rows)
     }
 
+    fn render_worktree_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let snap = self.worktrees_snapshot.as_ref();
+        let default_base = snap.and_then(|s| s.default_branch.clone());
+        let current_target = &self.draft_worktree_target;
+        let is_local = matches!(current_target, DraftWorktreeTarget::Local);
+        let is_new_wt = matches!(current_target, DraftWorktreeTarget::NewWorktree { .. });
+        let selected_base = match current_target {
+            DraftWorktreeTarget::NewWorktree { base_ref } => base_ref.clone(),
+            _ => None,
+        };
+
+        let mut card = popover_card("composer-worktree-card", 348.0, theme)
+            .child(section_heading("WORKSPACE ISOLATION", theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("pop-wt-local")
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(if is_local {
+                                rgb(theme.row_active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_draft_worktree_target(
+                                        DraftWorktreeTarget::Local,
+                                        true,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(icon(Icon::Laptop, 13.0, theme.text_muted))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(if is_local {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(rgb(theme.text))
+                                                    .child("Local checkout"),
+                                            ),
+                                    )
+                                    .when(is_local, |el| {
+                                        el.child(icon(Icon::Check, 12.0, theme.accent))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(
+                                        "Work directly in the project's primary working directory.",
+                                    ),
+                            ),
+                    )
+                    .child({
+                        let init_base = selected_base.clone().or_else(|| default_base.clone());
+                        div()
+                            .id("pop-wt-new")
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(if is_new_wt {
+                                rgb(theme.row_active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_draft_worktree_target(
+                                        DraftWorktreeTarget::NewWorktree {
+                                            base_ref: init_base.clone(),
+                                        },
+                                        false,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(icon(Icon::GitBranch, 13.0, theme.accent))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(if is_new_wt {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(rgb(theme.text))
+                                                    .child("New Git worktree"),
+                                            ),
+                                    )
+                                    .when(is_new_wt, |el| {
+                                        el.child(icon(Icon::Check, 12.0, theme.accent))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(
+                                        "Create an isolated branch & checkout on first message.",
+                                    ),
+                            )
+                    }),
+            );
+
+        if is_new_wt {
+            card = card
+                .child(divider(theme))
+                .child(section_heading("BRANCH & BASE REF", theme))
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(theme.input_bg))
+                        .border_1()
+                        .border_color(rgb(theme.border_subtle))
+                        .child(self.worktree_branch_input.clone()),
+                );
+
+            let branches: Vec<String> = snap
+                .map(|s| s.branches.iter().take(16).cloned().collect())
+                .unwrap_or_default();
+            if !branches.is_empty() {
+                let mut br_list = div()
+                    .id("pop-wt-base-scroll")
+                    .max_h(px(130.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5();
+                for (bidx, br) in branches.into_iter().enumerate() {
+                    let sel = selected_base.as_deref() == Some(br.as_str());
+                    let is_def = default_base.as_deref() == Some(br.as_str());
+                    let br_pick = br.clone();
+                    br_list = br_list.child(
+                        div()
+                            .id(SharedString::from(format!("pop-wt-base-{bidx}")))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if sel {
+                                rgb(theme.row_active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_draft_worktree_target(
+                                        DraftWorktreeTarget::NewWorktree {
+                                            base_ref: Some(br_pick.clone()),
+                                        },
+                                        false,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(if sel {
+                                        rgb(theme.text)
+                                    } else {
+                                        rgb(theme.text_secondary)
+                                    })
+                                    .child(br),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(is_def, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(theme.text_faint))
+                                                .child("default"),
+                                        )
+                                    })
+                                    .when(sel, |el| {
+                                        el.child(icon(Icon::Check, 11.0, theme.accent))
+                                    }),
+                            ),
+                    );
+                }
+                card = card.child(br_list);
+            } else if self.loading_worktrees {
+                card = card.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme.text_faint))
+                        .child("Loading Git branches…"),
+                );
+            } else {
+                card = card.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme.text_faint))
+                        .child("Not a Git repository (worktrees require Git)."),
+                );
+            }
+        }
+
+        if let Some(s) = snap {
+            let linked: Vec<_> = s.worktrees.iter().filter(|w| !w.is_main).collect();
+            if !linked.is_empty() {
+                card = card
+                    .child(divider(theme))
+                    .child(section_heading("EXISTING WORKTREES", theme));
+                let mut wt_list = div()
+                    .id("pop-wt-existing-scroll")
+                    .max_h(px(130.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5();
+                for (widx, wt) in linked.into_iter().enumerate() {
+                    let sel = matches!(
+                        current_target,
+                        DraftWorktreeTarget::ExistingWorktree { path, .. } if path == &wt.path
+                    );
+                    let wt_path = wt.path.clone();
+                    let wt_branch = wt.branch.clone();
+                    let wt_managed = wt.is_managed;
+                    let label = wt
+                        .branch
+                        .clone()
+                        .unwrap_or_else(|| format!("detached ({})", wt.head_sha));
+                    wt_list = wt_list.child(
+                        div()
+                            .id(SharedString::from(format!("pop-wt-existing-{widx}")))
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if sel {
+                                rgb(theme.row_active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_draft_worktree_target(
+                                        DraftWorktreeTarget::ExistingWorktree {
+                                            path: wt_path.clone(),
+                                            branch: wt_branch.clone(),
+                                            managed: wt_managed,
+                                        },
+                                        true,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(icon(Icon::GitBranch, 11.5, theme.accent))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(theme.text))
+                                            .child(label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(wt.is_dirty, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(theme.warning))
+                                                .child("dirty"),
+                                        )
+                                    })
+                                    .when(sel, |el| {
+                                        el.child(icon(Icon::Check, 11.0, theme.accent))
+                                    }),
+                            ),
+                    );
+                }
+                card = card.child(wt_list);
+            }
+        }
+
+        card
+    }
+
     pub(super) fn render_composer_autocomplete_overlay(
         &self,
         trigger: &ActiveTrigger,
@@ -1104,10 +1532,12 @@ impl DiveApp {
         } else {
             0.0
         };
-        let img_offset = if self.pending_images.is_empty() {
-            0.0
-        } else {
+        let img_offset = if !self.pending_images.is_empty() {
             64.0
+        } else if !self.pending_files.is_empty() {
+            48.0
+        } else {
+            0.0
         };
         let pb = 114.0 + term_offset + img_offset;
 

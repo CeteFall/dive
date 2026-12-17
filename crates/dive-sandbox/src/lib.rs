@@ -1,9 +1,6 @@
 pub mod jobs;
 
-pub use jobs::{
-    ForegroundOutcome, JobOutputSnapshot, JobRegistry, JobStatus, JobSummary, PromoteReason,
-    RunOptions,
-};
+pub use jobs::{ForegroundOutcome, JobOutputSnapshot, JobRegistry, JobStatus, JobSummary};
 
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -656,112 +653,6 @@ mod tests {
             "expected fast return despite orphaned sleep, took {:?}",
             started.elapsed()
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn early_stop_on_pattern_and_idle_timeout_avoid_dead_wait() {
-        let dir = std::env::temp_dir().join(format!("dive-early-stop-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let registry = JobRegistry::new();
-        let mut policy = SandboxPolicy::strict(dir.clone());
-        policy.timeout = Duration::from_secs(20);
-
-        // 1. Pattern match with kill_on_stop: true terminates immediately instead of waiting 20s.
-        let trap_spec = CommandSpec {
-            program: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                "echo booting; echo '[trap] page fault'; sleep 20".into(),
-            ],
-            cwd: PathBuf::from("."),
-            extra_env: BTreeMap::new(),
-        };
-        let started = std::time::Instant::now();
-        let outcome = registry
-            .run_or_promote_with_options(
-                &policy,
-                &trap_spec,
-                "qemu-trap".into(),
-                RunOptions {
-                    idle_timeout: None,
-                    stop_on_pattern: Some("[trap]".into()),
-                    kill_on_stop: true,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(3));
-        match outcome {
-            ForegroundOutcome::StoppedEarly { reason, stdout, .. } => {
-                assert_eq!(reason, PromoteReason::PatternMatched("[trap]".into()));
-                assert!(stdout.contains("[trap] page fault"));
-            }
-            other => panic!("expected StoppedEarly, got {other:?}"),
-        }
-        assert!(
-            registry.list().is_empty(),
-            "killed job should be cleaned up"
-        );
-
-        // 2. Idle timeout promotes early when process goes silent (like QEMU wfi).
-        let wfi_spec = CommandSpec {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(), "echo kernel-ready; sleep 20".into()],
-            cwd: PathBuf::from("."),
-            extra_env: BTreeMap::new(),
-        };
-        let started = std::time::Instant::now();
-        let outcome = registry
-            .run_or_promote_with_options(
-                &policy,
-                &wfi_spec,
-                "qemu-idle".into(),
-                RunOptions {
-                    idle_timeout: Some(Duration::from_millis(300)),
-                    stop_on_pattern: None,
-                    kill_on_stop: false,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(3));
-        let job_id = match outcome {
-            ForegroundOutcome::Promoted {
-                job_id,
-                reason,
-                partial_stdout,
-                ..
-            } => {
-                assert!(matches!(reason, PromoteReason::IdleTimeout(_)));
-                assert!(partial_stdout.contains("kernel-ready"));
-                job_id
-            }
-            other => panic!("expected Promoted on idle timeout, got {other:?}"),
-        };
-        let _ = registry.kill(&job_id).await.unwrap();
-
-        // 3. Background job_output with until_pattern waits until pattern arrives.
-        let bg_spec = CommandSpec {
-            program: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                "echo init; sleep 0.15; echo listening:8080; sleep 20".into(),
-            ],
-            cwd: PathBuf::from("."),
-            extra_env: BTreeMap::new(),
-        };
-        let bg = registry.spawn(&policy, &bg_spec, "server".into()).unwrap();
-        let snap = registry
-            .read_output_with_options(&bg.id, Duration::from_secs(5), None, Some("listening:8080"))
-            .await
-            .unwrap();
-        assert!(snap.stdout_delta.contains("listening:8080"));
-        let _ = registry.kill(&bg.id).await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

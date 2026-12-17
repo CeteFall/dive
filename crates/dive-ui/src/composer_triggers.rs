@@ -235,10 +235,11 @@ pub enum SlashCommand {
     Settings,
     Title,
     Compact,
+    Swarm,
 }
 
 impl SlashCommand {
-    pub const ALL: [SlashCommand; 10] = [
+    pub const ALL: [SlashCommand; 11] = [
         SlashCommand::New,
         SlashCommand::Clear,
         SlashCommand::Model,
@@ -249,6 +250,7 @@ impl SlashCommand {
         SlashCommand::Settings,
         SlashCommand::Title,
         SlashCommand::Compact,
+        SlashCommand::Swarm,
     ];
 
     pub fn name(self) -> &'static str {
@@ -263,6 +265,7 @@ impl SlashCommand {
             SlashCommand::Settings => "settings",
             SlashCommand::Title => "title",
             SlashCommand::Compact => "compact",
+            SlashCommand::Swarm => "swarm",
         }
     }
 
@@ -278,7 +281,13 @@ impl SlashCommand {
             SlashCommand::Settings => "Open Settings modal",
             SlashCommand::Title => "Auto-generate title for current session",
             SlashCommand::Compact => "Ask assistant to summarize current context",
+            SlashCommand::Swarm => "Coordinate parallel subagents for a task (/swarm <task>)",
         }
+    }
+
+    /// Commands that accept a task prompt after the command name stay in the composer on accept.
+    pub fn takes_arguments(self) -> bool {
+        matches!(self, SlashCommand::Swarm)
     }
 
     pub fn parse_exact(text: &str) -> Option<Self> {
@@ -528,12 +537,16 @@ pub fn build_candidates(
                     || c.name().contains(&q)
                     || c.description().to_ascii_lowercase().contains(&q)
             })
-            .take(10)
+            .take(16)
             .map(|c| CompletionCandidate {
                 kind: TriggerKind::Command,
                 label: format!("/{}", c.name()),
                 detail: c.description().into(),
-                insert_text: format!("/{}", c.name()),
+                insert_text: if c.takes_arguments() {
+                    format!("/{} ", c.name())
+                } else {
+                    format!("/{}", c.name())
+                },
                 slash_cmd: Some(c),
                 session_ref: None,
             })
@@ -559,6 +572,21 @@ mod tests {
         let c = parse_active_trigger("/term").unwrap();
         assert_eq!(c.kind, TriggerKind::Command);
         assert_eq!(c.query, "term");
+
+        // `/swarm` appears in slash autocomplete, takes arguments, and inserts trailing space.
+        let all_cmds = build_candidates(&parse_active_trigger("/").unwrap(), &[], &[], &[]);
+        let swarm = all_cmds
+            .iter()
+            .find(|cand| cand.slash_cmd == Some(SlashCommand::Swarm))
+            .expect("/swarm should appear in slash candidates");
+        assert_eq!(swarm.label, "/swarm");
+        assert_eq!(swarm.insert_text, "/swarm ");
+        assert!(SlashCommand::Swarm.takes_arguments());
+        assert_eq!(
+            SlashCommand::parse_exact("/swarm"),
+            Some(SlashCommand::Swarm)
+        );
+        assert_eq!(SlashCommand::parse_exact("/swarm build auth"), None);
 
         // Mid-sentence slash is not a slash command trigger.
         assert!(parse_active_trigger("path a/b").is_none());

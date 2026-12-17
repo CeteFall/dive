@@ -77,6 +77,9 @@ impl SqliteStore {
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 worktree TEXT,
+                project_root TEXT,
+                worktree_branch TEXT,
+                managed_worktree INTEGER NOT NULL DEFAULT 0,
                 shared_in_ocean INTEGER NOT NULL DEFAULT 0,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
@@ -100,13 +103,19 @@ impl SqliteStore {
             );",
         )?;
 
-        // Idempotent migration for existing SQLite databases created before pinned/archived existed.
+        // Idempotent migration for existing SQLite databases created before pinned/archived/worktree columns existed.
         let _ = conn.execute(
             "ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let _ = conn.execute(
             "ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE threads ADD COLUMN project_root TEXT", []);
+        let _ = conn.execute("ALTER TABLE threads ADD COLUMN worktree_branch TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE threads ADD COLUMN managed_worktree INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -125,15 +134,33 @@ impl SqliteStore {
             row.get(5)?,
             row.get(6)?,
             row.get(7)?,
+            row.get(8)?,
+            row.get(9)?,
+            row.get(10)?,
         ))
     }
 
     fn build_summary(raw: RawSummaryRow) -> Result<ThreadSummary, StoreError> {
-        let (id_s, title, worktree, shared, pinned, archived, created_s, updated_s) = raw;
+        let (
+            id_s,
+            title,
+            worktree,
+            project_root,
+            worktree_branch,
+            managed_worktree,
+            shared,
+            pinned,
+            archived,
+            created_s,
+            updated_s,
+        ) = raw;
         Ok(ThreadSummary {
             id: ThreadId(Uuid::parse_str(&id_s)?),
             title,
             worktree,
+            project_root,
+            worktree_branch,
+            managed_worktree: managed_worktree != 0,
             shared_in_ocean: shared != 0,
             pinned: pinned != 0,
             archived: archived != 0,
@@ -148,7 +175,7 @@ impl SqliteStore {
     ) -> Result<Option<ThreadSummary>, StoreError> {
         let raw = conn
             .query_row(
-                "SELECT id, title, worktree, shared_in_ocean, pinned, archived, created_at, updated_at
+                "SELECT id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, created_at, updated_at
                  FROM threads WHERE id = ?1",
                 params![thread_id.0.to_string()],
                 Self::parse_summary_row,
@@ -165,6 +192,9 @@ type RawSummaryRow = (
     String,
     String,
     Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
     i64,
     i64,
     i64,
@@ -176,11 +206,14 @@ impl EventStore for SqliteStore {
     fn upsert_thread(&self, summary: &ThreadSummary) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         conn.execute(
-            "INSERT INTO threads (id, title, worktree, shared_in_ocean, pinned, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO threads (id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 worktree = excluded.worktree,
+                project_root = excluded.project_root,
+                worktree_branch = excluded.worktree_branch,
+                managed_worktree = excluded.managed_worktree,
                 shared_in_ocean = excluded.shared_in_ocean,
                 pinned = excluded.pinned,
                 archived = excluded.archived,
@@ -189,6 +222,9 @@ impl EventStore for SqliteStore {
                 summary.id.0.to_string(),
                 summary.title,
                 summary.worktree,
+                summary.project_root,
+                summary.worktree_branch,
+                if summary.managed_worktree { 1i64 } else { 0i64 },
                 if summary.shared_in_ocean { 1i64 } else { 0i64 },
                 if summary.pinned { 1i64 } else { 0i64 },
                 if summary.archived { 1i64 } else { 0i64 },
@@ -207,7 +243,7 @@ impl EventStore for SqliteStore {
     fn list_threads(&self) -> Result<Vec<ThreadSummary>, StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, title, worktree, shared_in_ocean, pinned, archived, created_at, updated_at
+            "SELECT id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, created_at, updated_at
              FROM threads ORDER BY pinned DESC, updated_at DESC",
         )?;
         let rows = stmt.query_map([], Self::parse_summary_row)?;
@@ -302,6 +338,9 @@ impl EventStore for SqliteStore {
             id: new_id,
             title: format!("{} (Copy)", orig.title),
             worktree: orig.worktree.clone(),
+            project_root: orig.project_root.clone(),
+            worktree_branch: orig.worktree_branch.clone(),
+            managed_worktree: false,
             shared_in_ocean: false,
             pinned: false,
             archived: false,
@@ -310,12 +349,14 @@ impl EventStore for SqliteStore {
         };
 
         conn.execute(
-            "INSERT INTO threads (id, title, worktree, shared_in_ocean, pinned, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 0, 0, 0, ?4, ?5)",
+            "INSERT INTO threads (id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0, ?6, ?7)",
             params![
                 new_id.0.to_string(),
                 new_summary.title,
                 new_summary.worktree,
+                new_summary.project_root,
+                new_summary.worktree_branch,
                 now.to_rfc3339(),
                 now.to_rfc3339(),
             ],
@@ -477,7 +518,10 @@ mod tests {
             .upsert_thread(&ThreadSummary {
                 id: tid,
                 title: "Refactor Ocean mesh".into(),
-                worktree: Some("wt-ocean".into()),
+                worktree: Some("/tmp/wt-ocean".into()),
+                project_root: Some("/tmp/repo-ocean".into()),
+                worktree_branch: Some("dive/refactor-ocean".into()),
+                managed_worktree: true,
                 shared_in_ocean: true,
                 pinned: false,
                 archived: false,
@@ -494,6 +538,7 @@ mod tests {
             author: whale.clone(),
             content: "Run checks".into(),
             images: vec![],
+            files: vec![],
             timestamp: now,
         };
         let ev2 = ThreadEvent::AssistantMessage {
@@ -519,6 +564,9 @@ mod tests {
 
         let dup = store.duplicate_thread(tid).unwrap();
         assert_eq!(dup.title, "Ocean Mesh Checks (Copy)");
+        assert_eq!(dup.project_root.as_deref(), Some("/tmp/repo-ocean"));
+        assert_eq!(dup.worktree_branch.as_deref(), Some("dive/refactor-ocean"));
+        assert!(!dup.managed_worktree);
         assert_eq!(store.load_events(dup.id).unwrap().len(), 2);
 
         let archived = store.set_thread_archived(tid, true).unwrap();

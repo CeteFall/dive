@@ -73,6 +73,7 @@ async fn handle_ipc_conn(
                 thread_id,
                 prompt,
                 images,
+                files,
             }) => {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let cancel = dive_harness::CancelSignal::new();
@@ -84,6 +85,7 @@ async fn handle_ipc_conn(
                             thread_id,
                             prompt,
                             images,
+                            files,
                             tx.clone(),
                             Some(cancel_runner),
                         )

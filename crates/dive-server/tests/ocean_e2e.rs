@@ -164,6 +164,11 @@ async fn island_relayed_zero_trust_inference_acl_and_local_ipc() {
         &LocalIpcRequest::CreateThread {
             title: "Test Thread".into(),
             worktree: None,
+            project_root: None,
+            worktree_branch: None,
+            managed_worktree: false,
+            create_worktree: false,
+            base_ref: None,
             shared_in_ocean: true,
         },
     )
@@ -407,6 +412,11 @@ async fn live_deepseek_tool_loop_over_local_ipc() {
         &LocalIpcRequest::CreateThread {
             title: "Live DeepSeek Tool Test".into(),
             worktree: Some(cwd_project),
+            project_root: None,
+            worktree_branch: None,
+            managed_worktree: false,
+            create_worktree: false,
+            base_ref: None,
             shared_in_ocean: false,
         },
     )
@@ -428,6 +438,7 @@ async fn live_deepseek_tool_loop_over_local_ipc() {
             prompt: "Use the list_dir tool on '.' and tell me in one short sentence whether Cargo.toml exists."
                 .into(),
             images: vec![],
+            files: vec![],
         },
         |frame| {
             if let LocalIpcResponse::StreamChunk { chunk, .. } = frame {
@@ -526,7 +537,10 @@ async fn live_deepseek_tool_loop_over_local_ipc() {
     };
     let deleted = call_local_ipc(
         &sock_path,
-        &LocalIpcRequest::DeleteThread { thread_id: dup_id },
+        &LocalIpcRequest::DeleteThread {
+            thread_id: dup_id,
+            remove_worktree: false,
+        },
     )
     .await
     .unwrap();
@@ -534,4 +548,116 @@ async fn live_deepseek_tool_loop_over_local_ipc() {
 
     ipc_task.abort();
     let _ = std::fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
+async fn local_ipc_worktree_thread_create_list_and_delete_roundtrip() {
+    let base = std::env::temp_dir().join(format!("dive-ipc-wt-{}", uuid::Uuid::new_v4()));
+    let repo = base.join("repo");
+    let data_dir = base.join("data");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "dive@example.com"]);
+    run_git(&["config", "user.name", "Dive E2E"]);
+    std::fs::write(repo.join("hello.txt"), "hello\n").unwrap();
+    run_git(&["add", "hello.txt"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let daemon = Arc::new(WhaleDaemon::new(
+        WhaleKeypair::generate(),
+        WhaleServerConfig {
+            display_name: "wt-whale".into(),
+            accent_color: "#38bdf8".into(),
+            worktree_root: repo.clone(),
+            islands: vec![],
+            allow_default_relays: false,
+            force_relay_only: false,
+            offers_inference: false,
+            deepseek: DeepSeekConfig::deepseek_api(""),
+            runtime_config_path: Some(data_dir.join("runtime.json")),
+        },
+        Arc::new(dive_store::SqliteStore::open_in_memory().unwrap()),
+    ));
+
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let sock_path = std::path::PathBuf::from(format!("/tmp/dive-wt-{short_id}.sock"));
+    let ipc_task = spawn_ipc_server(sock_path.clone(), daemon.clone(), None).unwrap();
+
+    // 1. Create a thread with atomic Git worktree provisioning.
+    let created = match call_local_ipc(
+        &sock_path,
+        &LocalIpcRequest::CreateThread {
+            title: "Build isolated worktree feature".into(),
+            worktree: Some(repo.display().to_string()),
+            project_root: Some(repo.display().to_string()),
+            worktree_branch: Some("dive/ipc-wt-e2e".into()),
+            managed_worktree: true,
+            create_worktree: true,
+            base_ref: Some("main".into()),
+            shared_in_ocean: false,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        LocalIpcResponse::ThreadCreated(s) => s,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+    assert!(created.managed_worktree);
+    assert!(created.is_isolated_worktree());
+    assert_eq!(created.worktree_branch.as_deref(), Some("dive/ipc-wt-e2e"));
+    let wt_dir = std::path::PathBuf::from(created.worktree.as_ref().unwrap());
+    assert!(wt_dir.join("hello.txt").is_file());
+
+    // 2. List worktrees via IPC and verify the managed worktree appears.
+    let snap = match call_local_ipc(
+        &sock_path,
+        &LocalIpcRequest::ListWorktrees {
+            project_path: repo.display().to_string(),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        LocalIpcResponse::Worktrees(s) => s,
+        other => panic!("expected Worktrees, got {other:?}"),
+    };
+    assert_eq!(snap.worktrees.len(), 2);
+    assert!(
+        snap.worktrees
+            .iter()
+            .any(|w| w.is_managed && w.branch.as_deref() == Some("dive/ipc-wt-e2e"))
+    );
+
+    // 3. Delete the thread with remove_worktree=true and verify cleanup.
+    let deleted = call_local_ipc(
+        &sock_path,
+        &LocalIpcRequest::DeleteThread {
+            thread_id: created.id,
+            remove_worktree: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted, LocalIpcResponse::Ok);
+    assert!(!wt_dir.exists());
+
+    ipc_task.abort();
+    let _ = std::fs::remove_file(&sock_path);
+    let _ = std::fs::remove_dir_all(&base);
 }

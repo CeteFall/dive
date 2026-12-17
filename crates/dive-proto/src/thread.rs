@@ -76,6 +76,53 @@ impl ImageAttachment {
     }
 }
 
+/// A non-image file attached to a user message (PDF, Markdown, code, JSON, CSV, logs, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileAttachment {
+    /// Display filename (e.g. `spec.pdf`, `trace.log`, `main.rs`).
+    pub filename: String,
+    /// MIME media type (e.g. `application/pdf`, `text/plain`, `application/json`).
+    pub media_type: String,
+    /// Standard base64-encoded file bytes (without a `data:...;base64,` prefix).
+    pub data_base64: String,
+    /// Raw byte length of the attached file.
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// Optional provider Files API identifier (e.g. OpenAI `file-...` or Anthropic `file_...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+}
+
+impl FileAttachment {
+    pub fn as_data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data_base64)
+    }
+
+    pub fn is_pdf(&self) -> bool {
+        self.media_type.eq_ignore_ascii_case("application/pdf")
+            || self.filename.to_ascii_lowercase().ends_with(".pdf")
+    }
+
+    pub fn is_text_like(&self) -> bool {
+        let mt = self.media_type.to_ascii_lowercase();
+        mt.starts_with("text/")
+            || matches!(
+                mt.as_str(),
+                "application/json"
+                    | "application/xml"
+                    | "application/javascript"
+                    | "application/typescript"
+                    | "application/x-yaml"
+                    | "application/yaml"
+                    | "application/toml"
+                    | "application/x-sh"
+                    | "application/sql"
+                    | "application/graphql"
+                    | "application/ld+json"
+            )
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
@@ -128,6 +175,8 @@ pub enum ThreadEvent {
         content: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageAttachment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileAttachment>,
         timestamp: DateTime<Utc>,
     },
     AssistantMessage {
@@ -179,11 +228,62 @@ pub enum ThreadEvent {
     },
 }
 
+/// Metadata describing a Git worktree discovered under a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitWorktreeInfo {
+    /// Canonical path to the worktree directory on disk.
+    pub path: String,
+    /// Checked-out branch name (`None` when in detached HEAD state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Short or full commit SHA at `HEAD`.
+    pub head_sha: String,
+    /// `true` for the repository's primary checkout (never removable).
+    #[serde(default)]
+    pub is_main: bool,
+    /// `true` when the worktree has uncommitted tracked or untracked changes.
+    #[serde(default)]
+    pub is_dirty: bool,
+    /// `true` when the worktree lives inside Dive's managed worktrees directory.
+    #[serde(default)]
+    pub is_managed: bool,
+}
+
+/// Snapshot of a repository's Git branches and worktrees returned over local IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeListSnapshot {
+    /// Canonical path to the primary repository root (main worktree).
+    pub repo_root: String,
+    /// Currently checked-out branch in the queried path, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    /// Default branch detected for the repository (e.g. `origin/main` or `main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// Candidate local and remote base refs for creating a new worktree.
+    #[serde(default)]
+    pub branches: Vec<String>,
+    /// All registered Git worktrees (primary checkout first, followed by linked worktrees).
+    #[serde(default)]
+    pub worktrees: Vec<GitWorktreeInfo>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub id: ThreadId,
     pub title: String,
+    /// Effective working directory executed by tools and terminals (either the project root
+    /// for local sessions or the isolated Git worktree path for worktree sessions).
     pub worktree: Option<String>,
+    /// Owning project / main repository root when `worktree` points to an isolated Git worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    /// Git branch checked out for a worktree-backed session, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    /// `true` when this thread owns a Dive-managed isolated Git worktree.
+    #[serde(default)]
+    pub managed_worktree: bool,
     pub shared_in_ocean: bool,
     #[serde(default)]
     pub pinned: bool,
@@ -191,4 +291,29 @@ pub struct ThreadSummary {
     pub archived: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl ThreadSummary {
+    /// Owning project root path for sidebar grouping, project badges, and thread counts.
+    pub fn effective_project_root(&self) -> Option<&str> {
+        self.project_root
+            .as_deref()
+            .or(self.worktree.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` when this thread executes in an isolated Git worktree distinct from its
+    /// owning project root (or is explicitly marked as a Dive-managed worktree).
+    pub fn is_isolated_worktree(&self) -> bool {
+        self.managed_worktree
+            || match (self.project_root.as_deref(), self.worktree.as_deref()) {
+                (Some(root), Some(wt)) => {
+                    let r = root.trim();
+                    let w = wt.trim();
+                    !r.is_empty() && !w.is_empty() && r != w
+                }
+                _ => false,
+            }
+    }
 }

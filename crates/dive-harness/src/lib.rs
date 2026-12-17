@@ -5,17 +5,17 @@ pub mod tools;
 use async_trait::async_trait;
 use chrono::Utc;
 use context::{
-    COMPACTION_SYSTEM_PROMPT, SOFT_MID_TURN_COMPACTION_CAP_TOKENS, TokenCalibrator,
-    active_event_window, build_deterministic_compaction_summary, effective_message_budget,
-    estimate_messages_tokens, estimate_text_tokens, estimate_tool_schemas_tokens,
-    events_to_messages, events_to_messages_with_refs, extract_session_refs,
-    finalize_compaction_summary, model_context_window, render_events_for_compaction,
-    should_persist_compaction, should_persist_mid_turn_compaction,
+    COMPACTION_SYSTEM_PROMPT, TokenCalibrator, active_event_window,
+    build_deterministic_compaction_summary, effective_message_budget, estimate_messages_tokens,
+    estimate_text_tokens, estimate_tool_schemas_tokens, events_to_messages,
+    events_to_messages_with_refs, extract_session_refs, finalize_compaction_summary,
+    model_context_window, render_events_for_compaction, should_persist_compaction,
+    should_persist_mid_turn_compaction,
 };
 use dive_llm::{CompletionRequest, LlmError, ModelProvider, StreamDelta, ToolSchema};
 use dive_proto::{
-    ImageAttachment, InferenceMessage, ModelRole, ReasoningEffort, ThreadEvent, ThreadId, ToolCall,
-    ToolResult, TurnId, TurnStreamChunk, WhaleId,
+    FileAttachment, ImageAttachment, InferenceMessage, ModelRole, ReasoningEffort, ThreadEvent,
+    ThreadId, ToolCall, ToolResult, TurnId, TurnStreamChunk, WhaleId,
 };
 use dive_sandbox::{JobRegistry, SandboxPolicy, SandboxRunner};
 use dive_store::{EventStore, StoreError};
@@ -86,6 +86,7 @@ impl CancelSignal {
 pub struct ToolContext<'a> {
     pub sandbox: &'a dyn SandboxRunner,
     pub policy: &'a SandboxPolicy,
+    pub thread_id: Option<ThreadId>,
 }
 
 const DEFAULT_MAX_TOOL_CONCURRENCY: usize = 16;
@@ -106,6 +107,9 @@ pub trait Tool: Send + Sync {
     fn supports_parallel_batch(&self, args: &Value) -> bool {
         self.is_read_only_call(args)
     }
+    /// Optional hook invoked at the start of a turn so stateful session tools (like `todo_write`)
+    /// can hydrate from persisted thread events across turns and daemon restarts.
+    fn sync_thread_history(&self, _thread_id: ThreadId, _events: &[ThreadEvent]) {}
     async fn execute(&self, ctx: &ToolContext<'_>, args: Value) -> Result<String, String>;
 }
 
@@ -139,6 +143,12 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
+    }
+
+    pub fn sync_thread_history(&self, thread_id: ThreadId, events: &[ThreadEvent]) {
+        for tool in self.tools.values() {
+            tool.sync_thread_history(thread_id, events);
+        }
     }
 }
 
@@ -222,78 +232,6 @@ impl DoomLoopTracker {
     }
 }
 
-const TODO_STALE_STEP_INTERVAL: usize = 10;
-
-fn parse_todo_counts(args_json: &str) -> Option<(usize, usize)> {
-    let v: Value = serde_json::from_str(args_json).ok()?;
-    let items = v["items"].as_array()?;
-    let total = items.len();
-    let done = items
-        .iter()
-        .filter(|i| i["status"].as_str() == Some("completed"))
-        .count();
-    Some((done, total))
-}
-
-#[derive(Default)]
-struct TodoStalenessTracker {
-    active_counts: Option<(usize, usize)>,
-    steps_since_update: usize,
-}
-
-impl TodoStalenessTracker {
-    fn from_history(events: &[ThreadEvent]) -> Self {
-        let mut tracker = Self::default();
-        let mut errored_ids = std::collections::HashSet::new();
-        for ev in events {
-            if let ThreadEvent::ToolCompleted { result, .. } = ev
-                && result.is_error
-            {
-                errored_ids.insert(result.tool_call_id.as_str());
-            }
-        }
-        for ev in events {
-            if let ThreadEvent::ToolInvoked { call, .. } = ev
-                && call.name == "todo_write"
-                && !errored_ids.contains(call.id.as_str())
-                && let Some(counts) = parse_todo_counts(&call.arguments_json)
-            {
-                tracker.active_counts = Some(counts);
-            }
-        }
-        tracker
-    }
-
-    fn observe(&mut self, calls: &[ToolCall], results: &[PrefetchedResult]) -> Option<String> {
-        let mut updated = false;
-        for (call, (res, _)) in calls.iter().zip(results.iter()) {
-            if call.name == "todo_write"
-                && !res.is_error
-                && let Some(counts) = parse_todo_counts(&call.arguments_json)
-            {
-                self.active_counts = Some(counts);
-                self.steps_since_update = 0;
-                updated = true;
-            }
-        }
-        if updated {
-            return None;
-        }
-        let (done, total) = self.active_counts?;
-        if total == 0 || done >= total {
-            return None;
-        }
-        self.steps_since_update += 1;
-        if self.steps_since_update >= TODO_STALE_STEP_INTERVAL {
-            self.steps_since_update = 0;
-            return Some(format!(
-                "[todo notice] Active checklist ({done}/{total} completed) has not been updated for {TODO_STALE_STEP_INTERVAL} steps. If any milestone finished or shifted, call `todo_write` in parallel with your next tool call to sync progress."
-            ));
-        }
-        None
-    }
-}
-
 /// Pure, trait-injected Agent orchestration engine (Layer 2).
 /// Never directly spawns OS processes or opens network sockets.
 pub struct HarnessEngine {
@@ -334,7 +272,7 @@ impl HarnessEngine {
             reasoning_effort: ReasoningEffort::Medium,
             max_steps: None,
             context_window_override: None,
-            soft_compaction_tokens: Some(SOFT_MID_TURN_COMPACTION_CAP_TOKENS),
+            soft_compaction_tokens: None,
             max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
             job_registry: None,
             subagent_registry: None,
@@ -369,8 +307,8 @@ impl HarnessEngine {
         self
     }
 
-    /// Optional absolute soft token cap for proactive mid-turn compaction on large-window models.
-    /// Defaults to `Some(260_000)`; pass `None` to compact strictly at 82% of the model budget.
+    /// Optional absolute soft token cap for proactive mid-turn compaction.
+    /// Defaults to `None` (compacts strictly at 82% of the model's effective context budget).
     pub fn with_soft_compaction_tokens(mut self, cap: Option<usize>) -> Self {
         self.soft_compaction_tokens = cap;
         self
@@ -420,8 +358,17 @@ impl HarnessEngine {
         policy: &SandboxPolicy,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
     ) -> Result<String, HarnessError> {
-        self.run_turn_authorized(thread_id, author, prompt, images, policy, None, on_chunk)
-            .await
+        self.run_turn_authorized(
+            thread_id,
+            author,
+            prompt,
+            images,
+            Vec::new(),
+            policy,
+            None,
+            on_chunk,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -431,12 +378,13 @@ impl HarnessEngine {
         author: WhaleId,
         prompt: impl Into<String>,
         images: Vec<ImageAttachment>,
+        files: Vec<FileAttachment>,
         policy: &SandboxPolicy,
         authorizer: Option<&dyn ToolAuthorizer>,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
     ) -> Result<String, HarnessError> {
         self.run_turn_cancellable(
-            thread_id, author, prompt, images, policy, authorizer, None, on_chunk,
+            thread_id, author, prompt, images, files, policy, authorizer, None, on_chunk,
         )
         .await
     }
@@ -448,6 +396,7 @@ impl HarnessEngine {
         author: WhaleId,
         prompt: impl Into<String>,
         images: Vec<ImageAttachment>,
+        files: Vec<FileAttachment>,
         policy: &SandboxPolicy,
         authorizer: Option<&dyn ToolAuthorizer>,
         cancel: Option<&CancelSignal>,
@@ -473,7 +422,7 @@ impl HarnessEngine {
         // Persist a prefix-stable compaction checkpoint BEFORE appending the new user turn
         // whenever active history + incoming prompt approaches the context budget.
         if let Some(compacted_events) =
-            should_persist_compaction(&history, &prompt_str, images.len(), raw_budget)
+            should_persist_compaction(&history, &prompt_str, images.len(), files.len(), raw_budget)
         {
             let before_msgs = events_to_messages(&history, turn_id, usize::MAX / 2);
             let before_tokens = estimate_messages_tokens(&before_msgs) as u64;
@@ -509,6 +458,7 @@ impl HarnessEngine {
             author,
             content: prompt_str,
             images,
+            files,
             timestamp: Utc::now(),
         };
         self.append_event_async(thread_id, user_ev.clone()).await?;
@@ -521,7 +471,7 @@ impl HarnessEngine {
         let mut step = 0usize;
         let mut last_mid_turn_compact_step: Option<usize> = None;
         let mut loop_guard = DoomLoopTracker::default();
-        let mut todo_tracker = TodoStalenessTracker::from_history(&history);
+        self.registry.sync_thread_history(thread_id, &history);
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
                 return Err(HarnessError::Cancelled);
@@ -726,6 +676,7 @@ impl HarnessEngine {
 
             let (mut results, batch_cancelled) = self
                 .execute_tool_batch_with_prefetch(
+                    Some(thread_id),
                     &resp.tool_calls,
                     policy,
                     authorizer,
@@ -754,11 +705,6 @@ impl HarnessEngine {
                     && let Some((tail_res, _)) = results.last_mut()
                 {
                     tail_res.output.push_str(&format!("\n\n{nudge}"));
-                }
-                if let Some(todo_nudge) = todo_tracker.observe(&resp.tool_calls, &results)
-                    && let Some((tail_res, _)) = results.last_mut()
-                {
-                    tail_res.output.push_str(&format!("\n\n{todo_nudge}"));
                 }
             }
 
@@ -814,8 +760,12 @@ impl HarnessEngine {
             self.provider.complete(&req).await
         };
         match res {
-            Ok(resp) => Ok(finalize_compaction_summary(Some(&resp.content), history)),
-            Err(_) => Ok(finalize_compaction_summary(None, history)),
+            Ok(resp) => Ok(finalize_compaction_summary(
+                Some(&resp.content),
+                resp.finish_reason.as_deref(),
+                history,
+            )),
+            Err(_) => Ok(finalize_compaction_summary(None, None, history)),
         }
     }
 
@@ -856,6 +806,7 @@ impl HarnessEngine {
                             let ctx = ToolContext {
                                 sandbox: sandbox.as_ref(),
                                 policy: &pol,
+                                thread_id: None,
                             };
                             let res = match tool.execute(&ctx, args).await {
                                 Ok(output) => ToolResult {
@@ -1011,12 +962,16 @@ impl HarnessEngine {
         cancel: Option<&CancelSignal>,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
     ) -> (Vec<PrefetchedResult>, bool) {
-        self.execute_tool_batch_with_prefetch(calls, policy, authorizer, cancel, None, on_chunk)
-            .await
+        self.execute_tool_batch_with_prefetch(
+            None, calls, policy, authorizer, cancel, None, on_chunk,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tool_batch_with_prefetch(
         &self,
+        thread_id: Option<ThreadId>,
         calls: &[ToolCall],
         policy: &SandboxPolicy,
         authorizer: Option<&dyn ToolAuthorizer>,
@@ -1073,6 +1028,7 @@ impl HarnessEngine {
                     let all_read_only = parsed[run_start..cursor].iter().all(|p| p.is_read_only);
                     let (run_results, cancelled) = self
                         .execute_parallel_run(
+                            thread_id,
                             &calls[run_start..cursor],
                             &parsed[run_start..cursor],
                             policy,
@@ -1109,6 +1065,7 @@ impl HarnessEngine {
                 if run_len >= 2 {
                     let (run_results, cancelled) = self
                         .execute_parallel_run(
+                            thread_id,
                             &calls[run_start..cursor],
                             &parsed[run_start..cursor],
                             policy,
@@ -1161,10 +1118,11 @@ impl HarnessEngine {
                     tokio::select! {
                         biased;
                         _ = sig.cancelled() => return (results, true),
-                        r = self.execute_parsed_call(call, entry.tool.as_ref(), &entry.args, policy, authorizer) => r,
+                        r = self.execute_parsed_call(thread_id, call, entry.tool.as_ref(), &entry.args, policy, authorizer) => r,
                     }
                 } else {
                     self.execute_parsed_call(
+                        thread_id,
                         call,
                         entry.tool.as_ref(),
                         &entry.args,
@@ -1185,6 +1143,7 @@ impl HarnessEngine {
     #[allow(clippy::too_many_arguments)]
     async fn execute_parallel_run(
         &self,
+        thread_id: Option<ThreadId>,
         calls: &[ToolCall],
         parsed: &[ParsedCall],
         policy: &SandboxPolicy,
@@ -1299,6 +1258,7 @@ impl HarnessEngine {
                 let ctx = ToolContext {
                     sandbox: sandbox.as_ref(),
                     policy: &pol,
+                    thread_id,
                 };
                 let outcome = tool.execute(&ctx, args).await;
                 (member_indices, outcome)
@@ -1374,6 +1334,7 @@ impl HarnessEngine {
 
     async fn execute_parsed_call(
         &self,
+        thread_id: Option<ThreadId>,
         call: &ToolCall,
         tool: Option<&Arc<dyn Tool>>,
         args: &Value,
@@ -1403,6 +1364,7 @@ impl HarnessEngine {
         let ctx = ToolContext {
             sandbox: self.sandbox.as_ref(),
             policy,
+            thread_id,
         };
         match tool.execute(&ctx, args.clone()).await {
             Ok(output) => ToolResult {
@@ -1458,6 +1420,7 @@ mod tests {
                     }],
                     prompt_cache_hit_tokens: Some(512),
                     usage: None,
+                    finish_reason: None,
                 })
             } else {
                 Ok(InferenceResponse {
@@ -1467,6 +1430,7 @@ mod tests {
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: Some(640),
                     usage: None,
+                    finish_reason: None,
                 })
             }
         }
@@ -1530,6 +1494,7 @@ mod tests {
         let ctx = ToolContext {
             sandbox: &sandbox,
             policy: &policy,
+            thread_id: None,
         };
 
         let mut registry = ToolRegistry::new();
@@ -1600,6 +1565,7 @@ mod tests {
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: None,
+                    finish_reason: None,
                 })
             }
         }
@@ -1667,6 +1633,7 @@ mod tests {
                 author: whale.clone(),
                 content: "turn 1".into(),
                 images: vec![img],
+                files: vec![],
                 timestamp: Utc::now(),
             },
             // Orphaned ToolInvoked with NO ToolCompleted before turn 2!
@@ -1689,6 +1656,7 @@ mod tests {
                 author: whale.clone(),
                 content: "turn 2".into(),
                 images: vec![],
+                files: vec![],
                 timestamp: Utc::now(),
             },
             ThreadEvent::AssistantMessage {
@@ -1705,6 +1673,7 @@ mod tests {
                 author: whale,
                 content: "turn 3".into(),
                 images: vec![],
+                files: vec![],
                 timestamp: Utc::now(),
             },
         ];
@@ -1740,6 +1709,7 @@ mod tests {
             author: whale,
             content: "Refactor lib.rs and run tests".into(),
             images: vec![],
+            files: vec![],
             timestamp: Utc::now(),
         }];
 
@@ -1880,6 +1850,7 @@ mod tests {
                         tool_calls: vec![],
                         prompt_cache_hit_tokens: None,
                         usage: None,
+                        finish_reason: None,
                     });
                 }
                 // Verify the post-compaction request starts from the System checkpoint summary
@@ -1895,6 +1866,7 @@ mod tests {
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: None,
+                    finish_reason: None,
                 })
             }
         }
@@ -1913,6 +1885,7 @@ mod tests {
                     author: whale.clone(),
                     content: "Large prior context ".repeat(400),
                     images: vec![],
+                    files: vec![],
                     timestamp: Utc::now(),
                 },
             )
@@ -1976,6 +1949,7 @@ mod tests {
         let ctx = ToolContext {
             sandbox: &sandbox,
             policy: &policy,
+            thread_id: None,
         };
         let tool = EditFileTool;
 
@@ -2195,6 +2169,7 @@ mod tests {
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: None,
+                    finish_reason: None,
                 })
             }
         }
@@ -2207,6 +2182,9 @@ mod tests {
                 id: ref_tid,
                 title: "Deadlock Investigation".into(),
                 worktree: None,
+                project_root: None,
+                worktree_branch: None,
+                managed_worktree: false,
                 shared_in_ocean: false,
                 pinned: false,
                 archived: false,
@@ -2257,8 +2235,8 @@ mod tests {
 
     #[test]
     fn hard_budget_drops_oldest_steps_first_and_preserves_newest_tool_output() {
-        assert_eq!(model_context_window("deepseek-flash"), 1_000_000);
-        assert_eq!(model_context_window("deepseek-v4-pro"), 1_000_000);
+        assert_eq!(model_context_window("gpt-4.1"), 1_000_000);
+        assert_eq!(model_context_window("gemini-2.5-pro"), 1_000_000);
 
         let tid = ThreadId::new();
         let t1 = TurnId::new();
@@ -2267,8 +2245,9 @@ mod tests {
             thread_id: tid,
             turn_id: t1,
             author: whale,
-            content: "Build kernel".into(),
+            content: "Refactor HTTP router".into(),
             images: vec![],
+            files: vec![],
             timestamp: Utc::now(),
         }];
 
@@ -2315,7 +2294,7 @@ mod tests {
             call: ToolCall {
                 id: "fresh_read".into(),
                 name: "read_file".into(),
-                arguments_json: r#"{"path":"ngx_process.c"}"#.into(),
+                arguments_json: r#"{"path":"src/handler.rs"}"#.into(),
             },
             brief: None,
             reasoning_content: None,
@@ -2351,7 +2330,7 @@ mod tests {
         let events = vec![ThreadEvent::Compacted {
             thread_id: tid,
             turn_id: t1,
-            summary: "Kernel compiles; next step is virtio-net.".into(),
+            summary: "Router compiles; next step is auth middleware.".into(),
             compacted_events: 42,
             estimated_tokens_before: 800_000,
             estimated_tokens_after: 200,
@@ -2381,7 +2360,7 @@ mod tests {
             store,
             registry,
             "You are Dive.",
-            "deepseek-flash",
+            "deepseek-reasoner",
         );
         let policy = SandboxPolicy::strict(dir.clone());
 
@@ -2443,6 +2422,7 @@ mod tests {
         let ctx = ToolContext {
             sandbox: &sandbox,
             policy: &policy,
+            thread_id: None,
         };
         let tool = MultiEditTool;
 
@@ -2501,8 +2481,9 @@ mod tests {
             thread_id: tid,
             turn_id: t1,
             author: WhaleId("u".into()),
-            content: "Build kernel".into(),
+            content: "Refactor router".into(),
             images: vec![],
+            files: vec![],
             timestamp: Utc::now(),
         }];
         // Push 10 steps (~400 tokens each -> ~4k tokens total)
@@ -2571,6 +2552,7 @@ mod tests {
                         cache_hit_tokens: 0,
                         duration_ms: 10,
                     }),
+                    finish_reason: None,
                 })
             }
         }
@@ -2587,7 +2569,7 @@ mod tests {
             &mut registry,
             provider.clone(),
             sandbox.clone(),
-            "deepseek-flash",
+            "deepseek-reasoner",
             ReasoningEffort::Medium,
         );
         sub_reg.set_parent_store(store.clone());
@@ -2605,7 +2587,7 @@ mod tests {
             store.clone(),
             registry,
             "You are Dive.",
-            "deepseek-flash",
+            "deepseek-reasoner",
         );
         let policy = SandboxPolicy::strict(dir.clone());
 
@@ -2613,12 +2595,12 @@ mod tests {
             ToolCall {
                 id: "s1".into(),
                 name: "subagent".into(),
-                arguments_json: r#"{"task":"inspect epoll ABI","mode":"read_only"}"#.into(),
+                arguments_json: r#"{"task":"inspect router handlers","mode":"read_only"}"#.into(),
             },
             ToolCall {
                 id: "s2".into(),
                 name: "subagent".into(),
-                arguments_json: r#"{"task":"inspect mmap flags","mode":"read_only"}"#.into(),
+                arguments_json: r#"{"task":"inspect auth middleware","mode":"read_only"}"#.into(),
             },
         ];
 
@@ -2629,18 +2611,22 @@ mod tests {
         assert!(!cancelled);
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| !r.is_error), "results={results:?}");
-        assert!(results[0].output.contains("summary for: inspect epoll ABI"));
+        assert!(
+            results[0]
+                .output
+                .contains("summary for: inspect router handlers")
+        );
         assert!(
             results[1]
                 .output
-                .contains("summary for: inspect mmap flags")
+                .contains("summary for: inspect auth middleware")
         );
         // Background subagent launch returns immediately and can be collected via `subagent_output`.
         let bg_launch = vec![ToolCall {
             id: "s-bg".into(),
             name: "subagent".into(),
             arguments_json:
-                r#"{"task":"inspect virtio spec","mode":"read_only","run_in_background":true}"#
+                r#"{"task":"inspect schema spec","mode":"read_only","run_in_background":true}"#
                     .into(),
         }];
         let (bg_res, bg_cancelled) = engine
@@ -2671,7 +2657,7 @@ mod tests {
             wait_res[0]
                 .0
                 .output
-                .contains("summary for: inspect virtio spec")
+                .contains("summary for: inspect schema spec")
         );
         assert!(wait_res[1].0.output.contains("sub-3"));
 
@@ -2782,6 +2768,7 @@ mod tests {
                         tool_calls: vec![c1, c2],
                         prompt_cache_hit_tokens: None,
                         usage: None,
+                        finish_reason: None,
                     })
                 } else {
                     Ok(InferenceResponse {
@@ -2791,6 +2778,7 @@ mod tests {
                         tool_calls: vec![],
                         prompt_cache_hit_tokens: None,
                         usage: None,
+                        finish_reason: None,
                     })
                 }
             }
@@ -2881,6 +2869,7 @@ mod tests {
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: None,
+                    finish_reason: None,
                 })
             }
         }
@@ -2906,7 +2895,7 @@ mod tests {
             &mut registry,
             provider.clone(),
             sandbox.clone(),
-            "deepseek-flash",
+            "deepseek-reasoner",
             ReasoningEffort::High,
         );
         sub_reg.set_host_env("- OS: test-os");
@@ -2917,20 +2906,20 @@ mod tests {
             store,
             registry,
             "You are Dive.",
-            "deepseek-flash",
+            "deepseek-reasoner",
         );
         let policy = SandboxPolicy::strict(dir.clone());
         let calls = vec![
             ToolCall {
                 id: "w1".into(),
                 name: "subagent".into(),
-                arguments_json: r#"{"task":"implement net.rs","mode":"workspace"}"#.into(),
+                arguments_json: r#"{"task":"implement api.rs","mode":"workspace"}"#.into(),
             },
             ToolCall {
                 id: "w2".into(),
                 name: "subagent".into(),
                 arguments_json:
-                    r#"{"task":"pack initramfs","mode":"workspace","reasoning_effort":"low"}"#
+                    r#"{"task":"update config docs","mode":"workspace","reasoning_effort":"low"}"#
                         .into(),
             },
         ];
@@ -2951,75 +2940,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_staleness_tracker_nudges_resets_and_stops_when_complete() {
-        let mut tracker = TodoStalenessTracker::default();
-        let todo_call = |done_all: bool| {
-            let s2 = if done_all { "completed" } else { "pending" };
-            let call = ToolCall {
-                id: "t1".into(),
-                name: "todo_write".into(),
-                arguments_json: format!(
-                    r#"{{"items":[{{"content":"A","status":"completed"}},{{"content":"B","status":"{s2}"}}]}}"#
-                ),
-            };
-            let res = (
-                ToolResult {
-                    tool_call_id: "t1".into(),
-                    name: "todo_write".into(),
-                    output: "ok".into(),
-                    is_error: false,
-                },
-                Utc::now(),
-            );
-            (vec![call], vec![res])
-        };
-        let other_step = || {
-            let call = ToolCall {
-                id: "c1".into(),
-                name: "run_command".into(),
-                arguments_json: r#"{"command":"echo ok"}"#.into(),
-            };
-            let res = (
-                ToolResult {
-                    tool_call_id: "c1".into(),
-                    name: "run_command".into(),
-                    output: "exit_code: 0".into(),
-                    is_error: false,
-                },
-                Utc::now(),
-            );
-            (vec![call], vec![res])
-        };
-
-        // No checklist yet -> never nudges.
-        for _ in 0..12 {
-            let (c, r) = other_step();
-            assert!(tracker.observe(&c, &r).is_none());
-        }
-
-        // Create 1/2 incomplete checklist.
-        let (c, r) = todo_call(false);
-        assert!(tracker.observe(&c, &r).is_none());
-
-        // 9 steps without update -> silent; 10th step -> emits [todo notice].
-        for _ in 0..9 {
-            let (c, r) = other_step();
-            assert!(tracker.observe(&c, &r).is_none());
-        }
-        let (c, r) = other_step();
-        let nudge = tracker.observe(&c, &r).expect("should emit todo notice");
-        assert!(nudge.contains("[todo notice]"));
-        assert!(nudge.contains("1/2 completed"));
-
-        // Mark all completed -> never nudges again.
-        let (c, r) = todo_call(true);
-        assert!(tracker.observe(&c, &r).is_none());
-        for _ in 0..15 {
-            let (c, r) = other_step();
-            assert!(tracker.observe(&c, &r).is_none());
-        }
-
-        // TodoWriteTool supports parallel batch execution.
+    fn todo_write_supports_parallel_batch_execution() {
         let tool = TodoWriteTool::default();
         assert!(tool.supports_parallel_batch(&serde_json::json!({})));
     }
@@ -3043,6 +2964,7 @@ mod tests {
                     tool_calls: vec![],
                     prompt_cache_hit_tokens: None,
                     usage: None,
+                    finish_reason: None,
                 })
             }
         }
@@ -3054,28 +2976,34 @@ mod tests {
             captured_sys: captured.clone(),
         });
         let sandbox: Arc<dyn SandboxRunner> = Arc::new(LocalProcessSandbox);
-        let sub = SubagentTool::new(provider, sandbox, "deepseek-flash", ReasoningEffort::High);
+        let sub = SubagentTool::new(
+            provider,
+            sandbox,
+            "deepseek-reasoner",
+            ReasoningEffort::High,
+        );
         let schema = sub.schema();
         assert!(schema.parameters["properties"]["files"].is_object());
         assert!(
             schema.parameters["properties"]["max_steps"]["description"]
                 .as_str()
                 .unwrap()
-                .contains("1..=80, default 36")
+                .contains("1..=64, default 24")
         );
 
         let policy = SandboxPolicy::strict(dir.clone());
         let ctx = ToolContext {
             sandbox: &LocalProcessSandbox,
             policy: &policy,
+            thread_id: None,
         };
         let out = sub
             .execute(
                 &ctx,
                 serde_json::json!({
-                    "task": "Write net stack",
+                    "task": "Write API handlers",
                     "mode": "workspace",
-                    "files": ["src/net/mod.rs", "src/net/tcp.rs"]
+                    "files": ["src/api/mod.rs", "src/api/routes.rs"]
                 }),
             )
             .await
@@ -3083,8 +3011,8 @@ mod tests {
         assert!(out.contains("done"));
         let sys = captured.lock().unwrap().clone().unwrap();
         assert!(sys.contains("Assigned File Ownership"));
-        assert!(sys.contains("- `src/net/mod.rs`"));
-        assert!(sys.contains("- `src/net/tcp.rs`"));
+        assert!(sys.contains("- `src/api/mod.rs`"));
+        assert!(sys.contains("- `src/api/routes.rs`"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

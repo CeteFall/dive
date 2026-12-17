@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 dive-proto.workspace = true
 futures-lite.workspace = true
 reqwest.workspace = true

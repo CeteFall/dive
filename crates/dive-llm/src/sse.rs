@@ -66,6 +66,7 @@ pub(crate) fn parse_anthropic_usage(val: &Value) -> Option<TokenUsage> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_response(
     model: String,
     content: String,
@@ -74,6 +75,7 @@ fn assemble_response(
     fallback_id_prefix: &str,
     prompt_cache_hit_tokens: Option<u32>,
     usage: Option<TokenUsage>,
+    finish_reason: Option<String>,
 ) -> InferenceResponse {
     let tool_calls = tool_calls
         .into_values()
@@ -96,6 +98,7 @@ fn assemble_response(
         tool_calls,
         prompt_cache_hit_tokens,
         usage,
+        finish_reason,
     }
 }
 
@@ -124,6 +127,7 @@ pub struct SseAccumulator {
     emitted_ready: HashSet<usize>,
     prompt_cache_hit_tokens: Option<u32>,
     usage: Option<TokenUsage>,
+    finish_reason: Option<String>,
 }
 
 impl SseAccumulator {
@@ -136,6 +140,7 @@ impl SseAccumulator {
             emitted_ready: HashSet::new(),
             prompt_cache_hit_tokens: None,
             usage: None,
+            finish_reason: None,
         }
     }
 
@@ -178,48 +183,53 @@ impl SseAccumulator {
             deltas.push(StreamDelta::Usage(u));
         }
 
-        if let Some(delta) = chunk["choices"].get(0).and_then(|c| c.get("delta")) {
-            let reasoning_piece = delta["reasoning_content"]
-                .as_str()
-                .or_else(|| delta["reasoning"].as_str());
-            if let Some(r) = reasoning_piece
-                && !r.is_empty()
-            {
-                self.reasoning.push_str(r);
-                deltas.push(StreamDelta::Reasoning(r.to_string()));
+        if let Some(choice) = chunk["choices"].get(0) {
+            if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty()) {
+                self.finish_reason = Some(reason.to_string());
             }
-            if let Some(c) = delta["content"].as_str()
-                && !c.is_empty()
-            {
-                self.content.push_str(c);
-                deltas.push(StreamDelta::Content(c.to_string()));
-            }
-            if let Some(tcs) = delta["tool_calls"].as_array() {
-                for tc in tcs {
-                    let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                    let ready_indices: Vec<usize> = self
-                        .tool_calls
-                        .keys()
-                        .copied()
-                        .filter(|&prev| prev < idx && !self.emitted_ready.contains(&prev))
-                        .collect();
-                    for prev_idx in ready_indices {
-                        if let Some(prev) = self.tool_calls.get(&prev_idx)
-                            && let Some(call) = build_ready_tool_call(prev, "call")
-                        {
-                            self.emitted_ready.insert(prev_idx);
-                            deltas.push(StreamDelta::ToolCallReady(call));
+            if let Some(delta) = choice.get("delta") {
+                let reasoning_piece = delta["reasoning_content"]
+                    .as_str()
+                    .or_else(|| delta["reasoning"].as_str());
+                if let Some(r) = reasoning_piece
+                    && !r.is_empty()
+                {
+                    self.reasoning.push_str(r);
+                    deltas.push(StreamDelta::Reasoning(r.to_string()));
+                }
+                if let Some(c) = delta["content"].as_str()
+                    && !c.is_empty()
+                {
+                    self.content.push_str(c);
+                    deltas.push(StreamDelta::Content(c.to_string()));
+                }
+                if let Some(tcs) = delta["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                        let ready_indices: Vec<usize> = self
+                            .tool_calls
+                            .keys()
+                            .copied()
+                            .filter(|&prev| prev < idx && !self.emitted_ready.contains(&prev))
+                            .collect();
+                        for prev_idx in ready_indices {
+                            if let Some(prev) = self.tool_calls.get(&prev_idx)
+                                && let Some(call) = build_ready_tool_call(prev, "call")
+                            {
+                                self.emitted_ready.insert(prev_idx);
+                                deltas.push(StreamDelta::ToolCallReady(call));
+                            }
                         }
-                    }
-                    let entry = self.tool_calls.entry(idx).or_default();
-                    if let Some(id) = tc["id"].as_str() {
-                        entry.id.push_str(id);
-                    }
-                    if let Some(name) = tc["function"]["name"].as_str() {
-                        entry.name.push_str(name);
-                    }
-                    if let Some(args) = tc["function"]["arguments"].as_str() {
-                        entry.arguments.push_str(args);
+                        let entry = self.tool_calls.entry(idx).or_default();
+                        if let Some(id) = tc["id"].as_str() {
+                            entry.id.push_str(id);
+                        }
+                        if let Some(name) = tc["function"]["name"].as_str() {
+                            entry.name.push_str(name);
+                        }
+                        if let Some(args) = tc["function"]["arguments"].as_str() {
+                            entry.arguments.push_str(args);
+                        }
                     }
                 }
             }
@@ -237,6 +247,7 @@ impl SseAccumulator {
             "call",
             self.prompt_cache_hit_tokens,
             self.usage,
+            self.finish_reason,
         )
     }
 }
@@ -251,6 +262,7 @@ pub struct AnthropicSseAccumulator {
     emitted_ready: HashSet<usize>,
     prompt_cache_hit_tokens: Option<u32>,
     usage: Option<TokenUsage>,
+    finish_reason: Option<String>,
 }
 
 impl AnthropicSseAccumulator {
@@ -263,6 +275,7 @@ impl AnthropicSseAccumulator {
             emitted_ready: HashSet::new(),
             prompt_cache_hit_tokens: None,
             usage: None,
+            finish_reason: None,
         }
     }
 
@@ -295,6 +308,12 @@ impl AnthropicSseAccumulator {
                 }
             }
             Some("message_delta") => {
+                if let Some(reason) = event["delta"]["stop_reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    self.finish_reason = Some(reason.to_string());
+                }
                 let usage_val = &event["usage"];
                 if usage_val.is_object() {
                     if let Some(hit) = usage_val["cache_read_input_tokens"].as_u64() {
@@ -431,6 +450,7 @@ impl AnthropicSseAccumulator {
             "toolu",
             self.prompt_cache_hit_tokens,
             self.usage,
+            self.finish_reason,
         )
     }
 }

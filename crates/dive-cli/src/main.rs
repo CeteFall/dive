@@ -1,5 +1,3 @@
-mod trace;
-
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use dive_auth::{WhaleKeypair, verify_invite};
@@ -99,6 +97,11 @@ enum Commands {
         #[command(subcommand)]
         action: ThreadCommands,
     },
+    /// Manage Git worktrees for isolated coding sessions.
+    Worktrees {
+        #[command(subcommand)]
+        action: WorktreeCommands,
+    },
     /// Manage model providers (built-in common presets and custom endpoints).
     Providers {
         #[command(subcommand)]
@@ -112,17 +115,6 @@ enum Commands {
     },
     /// Query running local daemon status (or display protocol info if offline).
     Status,
-    /// Analyze an exported Dive trace (.tar.gz, directory, or events.jsonl) for latency & cache bottlenecks.
-    Trace {
-        /// Path to a trace `.tar.gz` archive, extracted trace directory, or `events.jsonl` file.
-        path: PathBuf,
-        /// Number of slowest tool calls and LLM steps to display.
-        #[arg(long, default_value_t = 8)]
-        top: usize,
-        /// Emit machine-readable JSON instead of human-readable text.
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -160,6 +152,63 @@ enum ThreadCommands {
         title: String,
         #[arg(long)]
         shared: bool,
+        /// Provision a fresh Dive-managed isolated Git worktree for this thread.
+        #[arg(long, default_value_t = false)]
+        worktree: bool,
+        /// Optional branch name for the new Git worktree (implies --worktree).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Optional base Git ref (e.g. origin/main, main, HEAD) when creating a worktree.
+        #[arg(long)]
+        base: Option<String>,
+        /// Repository / project directory (defaults to current working directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorktreeCommands {
+    /// List all Git worktrees and candidate base branches for a repository.
+    List {
+        /// Repository path (defaults to current working directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Emit machine-readable JSON instead of a table.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Create a new Dive-managed isolated Git worktree.
+    Create {
+        /// Repository path (defaults to current working directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Branch name to create (or checkout if an unattached local branch exists).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Base Git ref to branch from (defaults to HEAD).
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Safely remove a linked Git worktree (never removes the primary checkout).
+    Remove {
+        /// Path to the linked Git worktree directory.
+        worktree_path: PathBuf,
+        /// Repository path (defaults to current working directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Remove even if the worktree contains uncommitted changes.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Also delete the worktree's branch after removing the directory.
+        #[arg(long, default_value_t = false)]
+        delete_branch: bool,
+    },
+    /// Prune stale Git worktree administrative metadata.
+    Prune {
+        /// Repository path (defaults to current working directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
     },
 }
 
@@ -387,12 +436,30 @@ async fn main() -> Result<()> {
                 let resp = call_local_ipc(&sock, &LocalIpcRequest::ListThreads).await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
-            ThreadCommands::Create { title, shared } => {
+            ThreadCommands::Create {
+                title,
+                shared,
+                worktree,
+                branch,
+                base,
+                repo,
+            } => {
+                let create_wt = worktree || branch.is_some() || base.is_some();
+                let repo_path = match repo {
+                    Some(p) => Some(p.display().to_string()),
+                    None if create_wt => Some(std::env::current_dir()?.display().to_string()),
+                    None => None,
+                };
                 let resp = call_local_ipc(
                     &sock,
                     &LocalIpcRequest::CreateThread {
                         title,
-                        worktree: None,
+                        worktree: repo_path.clone(),
+                        project_root: if create_wt { repo_path } else { None },
+                        worktree_branch: branch,
+                        managed_worktree: false,
+                        create_worktree: create_wt,
+                        base_ref: base,
                         shared_in_ocean: shared,
                     },
                 )
@@ -400,6 +467,135 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         },
+        Commands::Worktrees { action } => {
+            let resolve_repo = |repo: Option<PathBuf>| -> Result<PathBuf> {
+                match repo {
+                    Some(p) => Ok(p),
+                    None => std::env::current_dir().context("failed to read current directory"),
+                }
+            };
+            let managed_root = cli.data_dir.join("worktrees");
+            match action {
+                WorktreeCommands::List { repo, json } => {
+                    let repo_path = resolve_repo(repo)?;
+                    let snap = match call_local_ipc(
+                        &sock,
+                        &LocalIpcRequest::ListWorktrees {
+                            project_path: repo_path.display().to_string(),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(LocalIpcResponse::Worktrees(s)) => s,
+                        Ok(LocalIpcResponse::Error(e)) => bail!("{}: {}", e.code, e.message),
+                        _ => dive_server::worktree::list_worktrees(&repo_path, &managed_root)
+                            .map_err(|e| anyhow::anyhow!(e))?,
+                    };
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&snap)?);
+                    } else {
+                        println!("Repository: {}", snap.repo_root);
+                        if let Some(ref def) = snap.default_branch {
+                            println!("Default:    {def}");
+                        }
+                        for wt in &snap.worktrees {
+                            let role = if wt.is_main {
+                                "main"
+                            } else if wt.is_managed {
+                                "managed"
+                            } else {
+                                "linked"
+                            };
+                            let dirty = if wt.is_dirty { " [dirty]" } else { "" };
+                            let br = wt.branch.as_deref().unwrap_or("(detached)");
+                            println!(
+                                "  {:<8} {:<24} {}  {}{}",
+                                role, br, wt.head_sha, wt.path, dirty
+                            );
+                        }
+                    }
+                }
+                WorktreeCommands::Create { repo, branch, base } => {
+                    let repo_path = resolve_repo(repo)?;
+                    let info = match call_local_ipc(
+                        &sock,
+                        &LocalIpcRequest::CreateWorktree {
+                            project_path: repo_path.display().to_string(),
+                            branch: branch.clone(),
+                            base_ref: base.clone(),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(LocalIpcResponse::WorktreeCreated(info)) => info,
+                        Ok(LocalIpcResponse::Error(e)) => bail!("{}: {}", e.code, e.message),
+                        _ => dive_server::worktree::create_worktree(
+                            &repo_path,
+                            &managed_root,
+                            branch.as_deref(),
+                            base.as_deref(),
+                            None,
+                        )
+                        .map_err(|e| anyhow::anyhow!(e))?,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&info)?);
+                }
+                WorktreeCommands::Remove {
+                    worktree_path,
+                    repo,
+                    force,
+                    delete_branch,
+                } => {
+                    let repo_path = resolve_repo(repo)?;
+                    let res = match call_local_ipc(
+                        &sock,
+                        &LocalIpcRequest::RemoveWorktree {
+                            project_path: repo_path.display().to_string(),
+                            worktree_path: worktree_path.display().to_string(),
+                            force,
+                            delete_branch,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(LocalIpcResponse::Ok) => Ok(()),
+                        Ok(LocalIpcResponse::Error(e)) => {
+                            Err(anyhow::anyhow!("{}: {}", e.code, e.message))
+                        }
+                        _ => dive_server::worktree::remove_worktree(
+                            &repo_path,
+                            &managed_root,
+                            &worktree_path,
+                            force,
+                            delete_branch,
+                        )
+                        .map_err(|e| anyhow::anyhow!(e)),
+                    };
+                    res?;
+                    println!("Removed worktree: {}", worktree_path.display());
+                }
+                WorktreeCommands::Prune { repo } => {
+                    let repo_path = resolve_repo(repo)?;
+                    let res = match call_local_ipc(
+                        &sock,
+                        &LocalIpcRequest::PruneWorktrees {
+                            project_path: repo_path.display().to_string(),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(LocalIpcResponse::Ok) => Ok(()),
+                        Ok(LocalIpcResponse::Error(e)) => {
+                            Err(anyhow::anyhow!("{}: {}", e.code, e.message))
+                        }
+                        _ => dive_server::worktree::prune_worktrees(&repo_path)
+                            .map_err(|e| anyhow::anyhow!(e)),
+                    };
+                    res?;
+                    println!("Pruned stale worktree metadata in {}", repo_path.display());
+                }
+            }
+        }
         Commands::Providers { action } => match action {
             ProviderCommands::Presets => {
                 for preset in builtin_provider_presets() {
@@ -606,9 +802,6 @@ async fn main() -> Result<()> {
                 "  Inference ALPN: {}",
                 String::from_utf8_lossy(dive_proto::ALPN_INFERENCE)
             );
-        }
-        Commands::Trace { path, top, json } => {
-            trace::run_trace_command(&path, top, json)?;
         }
     }
 

@@ -1479,6 +1479,7 @@ name = "dive-llm"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "dive-proto",
  "futures-lite",
  "reqwest 0.12.28",

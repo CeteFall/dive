@@ -212,6 +212,7 @@ mod tests {
                         role: ModelRole::Assistant,
                         content: String::new(),
                         images: vec![],
+                        files: vec![],
                         reasoning_content: None,
                         tool_call_id: None,
                         tool_calls: vec![
@@ -394,6 +395,7 @@ mod tests {
                 role: ModelRole::User,
                 content: "Describe this screenshot".into(),
                 images: vec![img],
+                files: vec![],
                 reasoning_content: None,
                 tool_call_id: None,
                 tool_calls: vec![],
@@ -478,7 +480,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 16384];
                 let n = sock.read(&mut buf).await.unwrap();
@@ -515,7 +517,7 @@ mod tests {
                     (
                         "200 OK",
                         serde_json::json!({
-                            "model": "deepseek-flash",
+                            "model": "deepseek-reasoner",
                             "choices": [{
                                 "message": {
                                     "content": "Found via server-side search: 7 tools."
@@ -539,7 +541,7 @@ mod tests {
             ProviderProtocol::OpenAiCompatible,
             format!("http://{addr}/v1"),
             "sk-test",
-            "deepseek-flash",
+            "deepseek-reasoner",
         ));
 
         let search_out = provider.web_search("deepseek-harness", 5).await.unwrap();
@@ -555,15 +557,19 @@ mod tests {
 
         let fallback_out = provider.web_search("fallback-trigger", 5).await.unwrap();
         assert!(fallback_out.contains("Found via server-side search: 7 tools."));
+
+        // Subsequent search skips `/tools/search` (cached unsupported) and hits `/chat/completions` directly.
+        let cached_fallback_out = provider.web_search("cached-fallback", 5).await.unwrap();
+        assert!(cached_fallback_out.contains("Found via server-side search: 7 tools."));
     }
 
     #[test]
     fn deepseek_messages_payload_passes_back_thinking_and_uses_effort_without_budget_choke() {
         let provider = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
             ProviderProtocol::Anthropic,
-            "http://homelab.local:4000/v1",
+            "http://gateway.example.local:4000/v1",
             "sk-test",
-            "deepseek-flash",
+            "deepseek-reasoner",
         ));
         let mut tools = BTreeMap::new();
         tools.insert(
@@ -576,7 +582,7 @@ mod tests {
         );
         let payload = provider.build_anthropic_payload(
             &CompletionRequest {
-                model: "deepseek-flash".into(),
+                model: "deepseek-reasoner".into(),
                 system_prompt: "You are Dive.".into(),
                 messages: vec![
                     InferenceMessage::text(ModelRole::User, "Check Cargo.toml"),
@@ -584,6 +590,7 @@ mod tests {
                         role: ModelRole::Assistant,
                         content: "Reading Cargo.toml.".into(),
                         images: vec![],
+                        files: vec![],
                         reasoning_content: Some("Need to inspect workspace dependencies.".into()),
                         tool_call_id: None,
                         tool_calls: vec![ToolCall {
@@ -642,8 +649,14 @@ mod tests {
                 "https://api.deepseek.com/anthropic",
                 "https://api.deepseek.com/anthropic/v1/messages",
             ),
-            ("http://homelab:4000/v1", "http://homelab:4000/v1/messages"),
-            ("http://homelab:4000", "http://homelab:4000/v1/messages"),
+            (
+                "http://gateway.local:4000/v1",
+                "http://gateway.local:4000/v1/messages",
+            ),
+            (
+                "http://gateway.local:4000",
+                "http://gateway.local:4000/v1/messages",
+            ),
             (
                 "https://proxy.example.com/v1/messages",
                 "https://proxy.example.com/v1/messages",
@@ -654,7 +667,7 @@ mod tests {
                 ProviderProtocol::Anthropic,
                 base,
                 "k",
-                "deepseek-flash",
+                "deepseek-reasoner",
             ));
             assert_eq!(p.anthropic_messages_url(), expected, "base={base}");
         }
@@ -662,9 +675,9 @@ mod tests {
 
     #[test]
     fn anthropic_sse_captures_cache_and_usage_from_message_delta_and_openai_reasoning_tokens() {
-        let mut acc = AnthropicSseAccumulator::new("deepseek-flash");
+        let mut acc = AnthropicSseAccumulator::new("deepseek-reasoner");
         let lines = [
-            r#"data: {"type":"message_start","message":{"model":"deepseek-flash","usage":{"input_tokens":200,"output_tokens":0}}}"#,
+            r#"data: {"type":"message_start","message":{"model":"deepseek-reasoner","usage":{"input_tokens":200,"output_tokens":0}}}"#,
             r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"OK"}}"#,
             r#"data: {"type":"message_delta","usage":{"input_tokens":200,"cache_read_input_tokens":1792,"output_tokens":14}}"#,
             r#"data: {"type":"message_stop"}"#,
@@ -679,7 +692,7 @@ mod tests {
         assert_eq!(usage.prompt_tokens, 1992);
         assert_eq!(usage.completion_tokens, 14);
 
-        let mut oa = SseAccumulator::new("deepseek-flash");
+        let mut oa = SseAccumulator::new("deepseek-reasoner");
         oa.feed_sse_line(
             r#"data: {"choices":[{"delta":{"content":"OK"}}],"usage":{"prompt_tokens":2017,"completion_tokens":1,"completion_tokens_details":{"reasoning_tokens":9}}}"#,
         )
@@ -712,7 +725,7 @@ mod tests {
     #[test]
     fn sse_accumulators_emit_tool_call_ready_before_stream_ends() {
         // 1. OpenAI SSE: emits index 0 ready as soon as index 1 starts streaming.
-        let mut oa = SseAccumulator::new("deepseek-flash");
+        let mut oa = SseAccumulator::new("deepseek-reasoner");
         let d1 = oa
             .feed_sse_line(
                 r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#,
@@ -756,5 +769,305 @@ mod tests {
             }
             other => panic!("expected ToolCallReady, got {other:?}"),
         }
+    }
+
+    async fn spawn_mock_http_server<F>(handler: F) -> String
+    where
+        F: Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = std::sync::Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = sock.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && buf.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let end = header_end.unwrap_or(buf.len());
+                    let header_str = String::from_utf8_lossy(&buf[..end]).into_owned();
+                    let path = header_str
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body_str =
+                        String::from_utf8_lossy(&buf[end..buf.len().min(end + content_len)])
+                            .into_owned();
+                    let (status, resp_body) = h(path, &header_str, &body_str);
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn sample_file(filename: &str, media_type: &str, raw: &[u8]) -> dive_proto::FileAttachment {
+        use base64::Engine as _;
+        dive_proto::FileAttachment {
+            filename: filename.into(),
+            media_type: media_type.into(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(raw),
+            size_bytes: raw.len() as u64,
+            file_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_files_api_uploads_caches_and_sends_file_id() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let uploads = Arc::new(AtomicUsize::new(0));
+        let seen_payload = Arc::new(Mutex::new(None::<Value>));
+        let uploads_c = uploads.clone();
+        let seen_c = seen_payload.clone();
+
+        let base = spawn_mock_http_server(move |path, _headers, body| match path {
+            "/v1/files" => {
+                uploads_c.fetch_add(1, Ordering::SeqCst);
+                assert!(body.contains("name=\"purpose\"\r\n\r\nuser_data"));
+                assert!(body.contains("filename=\"spec.pdf\""));
+                (200, r#"{"id":"file_oa_123"}"#.into())
+            }
+            "/v1/chat/completions" => {
+                *seen_c.lock().unwrap() = serde_json::from_str(body).ok();
+                (
+                    200,
+                    r#"{"choices":[{"message":{"content":"Read spec.pdf"}}]}"#.into(),
+                )
+            }
+            _ => (404, "{}".into()),
+        })
+        .await;
+
+        let provider = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
+            ProviderProtocol::OpenAiCompatible,
+            base,
+            "sk-test",
+            "gpt-4.1",
+        ));
+        let req = CompletionRequest {
+            model: "gpt-4.1".into(),
+            system_prompt: String::new(),
+            messages: vec![InferenceMessage {
+                role: ModelRole::User,
+                content: "Summarize".into(),
+                images: vec![],
+                files: vec![sample_file(
+                    "spec.pdf",
+                    "application/pdf",
+                    b"%PDF-1.4\nhello",
+                )],
+                reasoning_content: None,
+                tool_call_id: None,
+                tool_calls: vec![],
+                is_error: false,
+            }],
+            tools: BTreeMap::new(),
+            enable_reasoning: false,
+            reasoning_effort: ReasoningEffort::Off,
+            max_tokens: None,
+        };
+
+        let r1 = provider.complete(&req).await.unwrap();
+        assert_eq!(r1.content, "Read spec.pdf");
+        let r2 = provider.complete(&req).await.unwrap();
+        assert_eq!(r2.content, "Read spec.pdf");
+        // Second turn reuses cached file_id without re-uploading.
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        let payload = seen_payload.lock().unwrap().clone().unwrap();
+        let parts = payload["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[1]["type"], "file");
+        assert_eq!(parts[1]["file"]["file_id"], "file_oa_123");
+    }
+
+    #[tokio::test]
+    async fn anthropic_files_api_sends_beta_header_and_document_file_id() {
+        use std::sync::{Arc, Mutex};
+        let seen_beta = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_payload = Arc::new(Mutex::new(None::<Value>));
+        let beta_c = seen_beta.clone();
+        let payload_c = seen_payload.clone();
+
+        let base = spawn_mock_http_server(move |path, headers, body| {
+            for line in headers.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("anthropic-beta")
+                {
+                    beta_c.lock().unwrap().push(format!("{path}:{}", v.trim()));
+                }
+            }
+            match path {
+                "/v1/files" => (200, r#"{"id":"file_ant_456"}"#.into()),
+                "/v1/messages" => {
+                    *payload_c.lock().unwrap() = serde_json::from_str(body).ok();
+                    (
+                        200,
+                        r#"{"content":[{"type":"text","text":"Analyzed doc"}]}"#.into(),
+                    )
+                }
+                _ => (404, "{}".into()),
+            }
+        })
+        .await;
+
+        let provider = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
+            ProviderProtocol::Anthropic,
+            base,
+            "sk-ant-test",
+            "claude-sonnet-4-5",
+        ));
+        let req = CompletionRequest {
+            model: "claude-sonnet-4-5".into(),
+            system_prompt: String::new(),
+            messages: vec![InferenceMessage {
+                role: ModelRole::User,
+                content: "Review".into(),
+                images: vec![],
+                files: vec![sample_file("design.pdf", "application/pdf", b"%PDF-1.7")],
+                reasoning_content: None,
+                tool_call_id: None,
+                tool_calls: vec![],
+                is_error: false,
+            }],
+            tools: BTreeMap::new(),
+            enable_reasoning: false,
+            reasoning_effort: ReasoningEffort::Off,
+            max_tokens: None,
+        };
+
+        let resp = provider.complete(&req).await.unwrap();
+        assert_eq!(resp.content, "Analyzed doc");
+        let betas = seen_beta.lock().unwrap().clone();
+        assert!(betas.contains(&"/v1/files:files-api-2025-04-14".into()));
+        assert!(betas.contains(&"/v1/messages:files-api-2025-04-14".into()));
+        let payload = seen_payload.lock().unwrap().clone().unwrap();
+        let blocks = payload["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "document");
+        assert_eq!(blocks[0]["source"]["type"], "file");
+        assert_eq!(blocks[0]["source"]["file_id"], "file_ant_456");
+    }
+
+    #[tokio::test]
+    async fn files_api_falls_back_inline_on_404_and_chat_400() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        // Case A: provider returns 404 on /v1/files -> inlines UTF-8 text and skips upload on 2nd call.
+        let file_hits = Arc::new(AtomicUsize::new(0));
+        let seen_oa = Arc::new(Mutex::new(None::<Value>));
+        let hits_c = file_hits.clone();
+        let oa_c = seen_oa.clone();
+        let base_404 = spawn_mock_http_server(move |path, _h, body| match path {
+            "/v1/files" => {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                (404, r#"{"error":"not found"}"#.into())
+            }
+            "/v1/chat/completions" => {
+                *oa_c.lock().unwrap() = serde_json::from_str(body).ok();
+                (200, r#"{"choices":[{"message":{"content":"ok"}}]}"#.into())
+            }
+            _ => (404, "{}".into()),
+        })
+        .await;
+
+        let p_404 = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
+            ProviderProtocol::OpenAiCompatible,
+            base_404,
+            "sk-test",
+            "deepseek-chat",
+        ));
+        let req_txt = CompletionRequest {
+            model: "deepseek-chat".into(),
+            system_prompt: String::new(),
+            messages: vec![InferenceMessage {
+                role: ModelRole::User,
+                content: "Check code".into(),
+                images: vec![],
+                files: vec![sample_file("main.rs", "text/plain", b"fn main() {}")],
+                reasoning_content: None,
+                tool_call_id: None,
+                tool_calls: vec![],
+                is_error: false,
+            }],
+            tools: BTreeMap::new(),
+            enable_reasoning: false,
+            reasoning_effort: ReasoningEffort::Off,
+            max_tokens: None,
+        };
+        p_404.complete(&req_txt).await.unwrap();
+        p_404.complete(&req_txt).await.unwrap();
+        assert_eq!(file_hits.load(Ordering::SeqCst), 1);
+        let payload = seen_oa.lock().unwrap().clone().unwrap();
+        let parts = payload["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[1]["type"], "text");
+        assert!(parts[1]["text"].as_str().unwrap().contains("fn main() {}"));
+
+        // Case B: provider accepts /v1/files but rejects file_id in /v1/chat/completions with 400 -> retries inline once.
+        let chat_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_c = chat_attempts.clone();
+        let base_400 = spawn_mock_http_server(move |path, _h, body| match path {
+            "/v1/files" => (200, r#"{"id":"file_bad_ref"}"#.into()),
+            "/v1/chat/completions" => {
+                let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    assert!(body.contains("file_bad_ref"));
+                    (400, r#"{"error":"unsupported file_id"}"#.into())
+                } else {
+                    assert!(body.contains("fn main() {}"));
+                    (
+                        200,
+                        r#"{"choices":[{"message":{"content":"recovered"}}]}"#.into(),
+                    )
+                }
+            }
+            _ => (404, "{}".into()),
+        })
+        .await;
+
+        let p_400 = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
+            ProviderProtocol::OpenAiCompatible,
+            base_400,
+            "sk-test",
+            "gpt-4.1",
+        ));
+        let resp = p_400.complete(&req_txt).await.unwrap();
+        assert_eq!(resp.content, "recovered");
+        assert_eq!(chat_attempts.load(Ordering::SeqCst), 2);
     }
 }

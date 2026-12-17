@@ -2138,7 +2138,10 @@ impl DiveApp {
                         .gap_2()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.refresh_workspace_info(cx)),
+                            cx.listener(|this, _, _, cx| {
+                                this.refresh_workspace_info(cx);
+                                this.refresh_worktrees(cx);
+                            }),
                         )
                         .child(
                             div()
@@ -2159,6 +2162,292 @@ impl DiveApp {
                         )
                         .child(icon(Icon::RefreshCw, 11.0, theme.text_faint)),
                 );
+
+            // Row 4b: Isolated worktree badge (when active thread runs in a linked Git worktree)
+            if let Some(active_t) = self.active_thread_summary()
+                && active_t.is_isolated_worktree()
+                && let Some(wt_path) = active_t.worktree.clone()
+            {
+                let short_wt = std::path::Path::new(&wt_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| wt_path.clone());
+                card = card.child(
+                    div()
+                        .id("ws-card-active-worktree")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(theme.accent_surface))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(wt_path.clone()));
+                                this.show_toast("Copied worktree path to clipboard.", false, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.accent))
+                                .child(format!("Worktree · {short_wt}")),
+                        )
+                        .child(icon(Icon::Copy, 10.5, theme.accent)),
+                );
+            }
+
+            // Row 4c: Worktrees section (list / switch / create / remove Git worktrees)
+            let wt_count = self
+                .worktrees_snapshot
+                .as_ref()
+                .map(|s| s.worktrees.len())
+                .unwrap_or(0);
+            let wt_expanded = self.workspace_worktrees_expanded;
+            card = card.child(
+                div()
+                    .id("ws-card-worktrees-toggle")
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.workspace_worktrees_expanded = !this.workspace_worktrees_expanded;
+                            if this.workspace_worktrees_expanded {
+                                this.refresh_worktrees(cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(Icon::GitBranch, 13.0, theme.accent))
+                            .child(div().text_xs().text_color(rgb(theme.text_secondary)).child(
+                                if wt_count > 0 {
+                                    format!("Worktrees ({wt_count})")
+                                } else {
+                                    "Worktrees".into()
+                                },
+                            )),
+                    )
+                    .child(icon(
+                        if wt_expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        },
+                        11.5,
+                        theme.text_faint,
+                    )),
+            );
+
+            if wt_expanded {
+                let default_base = self
+                    .worktrees_snapshot
+                    .as_ref()
+                    .and_then(|s| s.default_branch.clone());
+                let cur_dir = self
+                    .effective_project_dir()
+                    .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+                let mut wt_col = div().pl_3().pr_1().py_0p5().flex().flex_col().gap_0p5();
+                wt_col = wt_col.child(
+                    div()
+                        .id("ws-card-new-worktree-session")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.start_new_worktree_session(
+                                    DraftWorktreeTarget::NewWorktree {
+                                        base_ref: default_base.clone(),
+                                    },
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(icon(Icon::Plus, 11.5, theme.accent))
+                        .child("New worktree session"),
+                );
+
+                if let Some(snap) = &self.worktrees_snapshot {
+                    let repo_root = snap.repo_root.clone();
+                    for (widx, wt) in snap.worktrees.iter().enumerate() {
+                        let wt_canon = std::fs::canonicalize(&wt.path)
+                            .unwrap_or_else(|_| PathBuf::from(&wt.path));
+                        let is_current = cur_dir.as_ref().is_some_and(|c| c == &wt_canon);
+                        let label = wt
+                            .branch
+                            .clone()
+                            .unwrap_or_else(|| format!("detached ({})", wt.head_sha));
+                        let target = if wt.is_main {
+                            DraftWorktreeTarget::Local
+                        } else {
+                            DraftWorktreeTarget::ExistingWorktree {
+                                path: wt.path.clone(),
+                                branch: wt.branch.clone(),
+                                managed: wt.is_managed,
+                            }
+                        };
+                        let can_remove = !wt.is_main && !is_current;
+                        let rm_repo = repo_root.clone();
+                        let rm_path = wt.path.clone();
+                        let rm_delete_branch = wt.is_managed;
+                        wt_col = wt_col.child(
+                            div()
+                                .id(SharedString::from(format!("ws-card-wt-{widx}")))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(if is_current {
+                                    rgb(theme.row_active)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.start_new_worktree_session(target.clone(), cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(icon(
+                                            if wt.is_main {
+                                                Icon::Laptop
+                                            } else {
+                                                Icon::GitBranch
+                                            },
+                                            11.0,
+                                            if is_current {
+                                                theme.accent
+                                            } else {
+                                                theme.text_faint
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .text_color(if is_current {
+                                                    rgb(theme.text)
+                                                } else {
+                                                    rgb(theme.text_secondary)
+                                                })
+                                                .child(label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .when(wt.is_dirty, |el| {
+                                            el.child(
+                                                div()
+                                                    .size(px(5.5))
+                                                    .rounded_full()
+                                                    .bg(rgb(theme.warning)),
+                                            )
+                                        })
+                                        .when(is_current, |el| {
+                                            el.child(icon(Icon::Check, 10.5, theme.accent))
+                                        })
+                                        .when(can_remove, |el| {
+                                            el.child(
+                                                icon_btn_hover(
+                                                    format!("ws-card-wt-rm-{widx}"),
+                                                    18.0,
+                                                    theme.error_surface,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.remove_worktree_action(
+                                                            rm_repo.clone(),
+                                                            rm_path.clone(),
+                                                            false,
+                                                            rm_delete_branch,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(icon(Icon::Trash, 10.5, theme.text_faint)),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+                } else if self.loading_worktrees {
+                    wt_col = wt_col.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.text_faint))
+                            .child("Loading worktrees…"),
+                    );
+                } else {
+                    wt_col = wt_col.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.text_faint))
+                            .child("Not a Git repository"),
+                    );
+                }
+                card = card.child(wt_col);
+            }
 
             // Row 5: Pull Request (when open PR exists for current branch)
             if let Some(pr) = &info.pr {

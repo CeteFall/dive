@@ -31,9 +31,12 @@ impl WhaleDaemon {
         for ev in &events {
             match ev {
                 ThreadEvent::UserMessage {
-                    content, images, ..
+                    content,
+                    images,
+                    files,
+                    ..
                 } => {
-                    let effective = format_user_snippet(content, images);
+                    let effective = format_user_snippet(content, images, files);
                     if first_user_prompt.is_none() {
                         first_user_prompt = Some(effective.clone());
                     }
@@ -78,9 +81,10 @@ impl WhaleDaemon {
         thread_id: ThreadId,
         prompt: String,
         images: Vec<ImageAttachment>,
+        files: Vec<dive_proto::FileAttachment>,
     ) -> Result<String, String> {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        self.run_local_prompt_streaming(thread_id, prompt, images, tx, None)
+        self.run_local_prompt_streaming(thread_id, prompt, images, files, tx, None)
             .await
     }
 
@@ -89,6 +93,7 @@ impl WhaleDaemon {
         thread_id: ThreadId,
         prompt: String,
         images: Vec<ImageAttachment>,
+        files: Vec<dive_proto::FileAttachment>,
         tx: tokio::sync::mpsc::UnboundedSender<LocalIpcResponse>,
         cancel: Option<CancelSignal>,
     ) -> Result<String, String> {
@@ -116,7 +121,7 @@ impl WhaleDaemon {
 
         // Start title generation immediately on the first user message in parallel with the turn.
         let title_task = if prior_user_msgs == 0 {
-            let effective = format_user_snippet(&prompt, &images);
+            let effective = format_user_snippet(&prompt, &images, &files);
             let clipped: String = effective.chars().take(320).collect();
             let llm = read_lock(&self.llm).clone();
             let model = read_lock(&self.llm_config).default_model.clone();
@@ -272,6 +277,7 @@ impl WhaleDaemon {
                 self.whale_id(),
                 prompt,
                 images,
+                files,
                 &policy,
                 None,
                 cancel.as_ref(),
@@ -342,15 +348,80 @@ impl WhaleDaemon {
             LocalIpcRequest::CreateThread {
                 title,
                 worktree,
+                project_root,
+                worktree_branch,
+                managed_worktree,
+                create_worktree,
+                base_ref,
                 shared_in_ocean,
             } => {
+                let managed_root = self.managed_worktrees_root();
+                let (final_wt, final_proj_root, final_branch, final_managed) = if create_worktree {
+                    let Some(repo_src) = project_root.clone().or_else(|| worktree.clone()) else {
+                        return err_resp(
+                            "WORKTREE_ERROR",
+                            "cannot create a Git worktree without a project directory".into(),
+                        );
+                    };
+                    let title_hint = title.clone();
+                    let branch_opt = worktree_branch.clone();
+                    let base_opt = base_ref.clone();
+                    let repo_path = PathBuf::from(&repo_src);
+                    let mroot = managed_root.clone();
+                    match run_worktree_op(move || {
+                        let main_root = crate::worktree::resolve_main_worktree_root(&repo_path)?;
+                        let info = crate::worktree::create_worktree(
+                            &main_root,
+                            &mroot,
+                            branch_opt.as_deref(),
+                            base_opt.as_deref(),
+                            Some(&title_hint),
+                        )?;
+                        Ok((main_root.display().to_string(), info))
+                    })
+                    .await
+                    {
+                        Ok((main_root, info)) => (
+                            Some(info.path),
+                            Some(project_root.unwrap_or(main_root)),
+                            info.branch,
+                            true,
+                        ),
+                        Err(m) => return err_resp("WORKTREE_ERROR", m),
+                    }
+                } else if let Some(ref wt_str) = worktree
+                    && project_root.is_none()
+                {
+                    let wt_path = PathBuf::from(wt_str);
+                    let mroot = managed_root.clone();
+                    if let Ok(Some((main_root, br, is_m))) = run_worktree_op(move || {
+                        Ok(crate::worktree::inspect_linked_worktree(&wt_path, &mroot))
+                    })
+                    .await
+                    {
+                        (
+                            worktree,
+                            Some(main_root),
+                            worktree_branch.or(br),
+                            managed_worktree || is_m,
+                        )
+                    } else {
+                        (worktree, project_root, worktree_branch, managed_worktree)
+                    }
+                } else {
+                    (worktree, project_root, worktree_branch, managed_worktree)
+                };
+
                 let res = self
                     .run_store(move |s| {
                         let now = chrono::Utc::now();
                         let summary = ThreadSummary {
                             id: ThreadId::new(),
                             title,
-                            worktree,
+                            worktree: final_wt,
+                            project_root: final_proj_root,
+                            worktree_branch: final_branch,
+                            managed_worktree: final_managed,
                             shared_in_ocean,
                             pinned: false,
                             archived: false,
@@ -400,20 +471,66 @@ impl WhaleDaemon {
                 .run_store(move |s| s.duplicate_thread(thread_id))
                 .await
                 .map_or_else(store_err, LocalIpcResponse::ThreadCreated),
-            LocalIpcRequest::DeleteThread { thread_id } => self
-                .run_store(move |s| s.delete_thread(thread_id))
-                .await
-                .map_or_else(store_err, |()| LocalIpcResponse::Ok),
+            LocalIpcRequest::DeleteThread {
+                thread_id,
+                remove_worktree,
+            } => {
+                if remove_worktree {
+                    let managed_root = self.managed_worktrees_root();
+                    let cleanup_target = self
+                        .run_store(move |s| {
+                            let target = s.get_thread(thread_id)?;
+                            let all = s.list_threads()?;
+                            Ok((target, all))
+                        })
+                        .await;
+                    if let Ok((Some(thread), all_threads)) = cleanup_target
+                        && thread.managed_worktree
+                        && let Some(wt_path) = thread.worktree.as_deref()
+                    {
+                        let shared_by_other = all_threads
+                            .iter()
+                            .any(|t| t.id != thread_id && t.worktree.as_deref() == Some(wt_path));
+                        if !shared_by_other {
+                            let repo =
+                                PathBuf::from(thread.project_root.as_deref().unwrap_or(wt_path));
+                            let wt = PathBuf::from(wt_path);
+                            if wt.exists()
+                                && let Err(m) = run_worktree_op(move || {
+                                    crate::worktree::remove_worktree(
+                                        &repo,
+                                        &managed_root,
+                                        &wt,
+                                        false,
+                                        true,
+                                    )
+                                })
+                                .await
+                            {
+                                return err_resp("WORKTREE_ERROR", m);
+                            }
+                        }
+                    }
+                }
+                self.run_store(move |s| s.delete_thread(thread_id))
+                    .await
+                    .map_or_else(store_err, |()| LocalIpcResponse::Ok)
+            }
             LocalIpcRequest::SendPrompt {
                 thread_id,
                 prompt,
                 images,
+                files,
             }
             | LocalIpcRequest::SendPromptStream {
                 thread_id,
                 prompt,
                 images,
-            } => match self.run_local_prompt(thread_id, prompt, images).await {
+                files,
+            } => match self
+                .run_local_prompt(thread_id, prompt, images, files)
+                .await
+            {
                 Ok(answer) => LocalIpcResponse::TurnCompleted { thread_id, answer },
                 Err(message) => err_resp("HARNESS_ERROR", message),
             },
@@ -566,6 +683,65 @@ impl WhaleDaemon {
                 |m| err_resp("PROJECT_ERROR", m),
                 LocalIpcResponse::RuntimeSettings,
             ),
+            LocalIpcRequest::ListWorktrees { project_path } => {
+                let managed_root = self.managed_worktrees_root();
+                let path = PathBuf::from(project_path);
+                run_worktree_op(move || crate::worktree::list_worktrees(&path, &managed_root))
+                    .await
+                    .map_or_else(
+                        |m| err_resp("WORKTREE_ERROR", m),
+                        LocalIpcResponse::Worktrees,
+                    )
+            }
+            LocalIpcRequest::CreateWorktree {
+                project_path,
+                branch,
+                base_ref,
+            } => {
+                let managed_root = self.managed_worktrees_root();
+                let path = PathBuf::from(project_path);
+                run_worktree_op(move || {
+                    crate::worktree::create_worktree(
+                        &path,
+                        &managed_root,
+                        branch.as_deref(),
+                        base_ref.as_deref(),
+                        None,
+                    )
+                })
+                .await
+                .map_or_else(
+                    |m| err_resp("WORKTREE_ERROR", m),
+                    LocalIpcResponse::WorktreeCreated,
+                )
+            }
+            LocalIpcRequest::RemoveWorktree {
+                project_path,
+                worktree_path,
+                force,
+                delete_branch,
+            } => {
+                let managed_root = self.managed_worktrees_root();
+                let repo = PathBuf::from(project_path);
+                let wt = PathBuf::from(worktree_path);
+                run_worktree_op(move || {
+                    crate::worktree::remove_worktree(
+                        &repo,
+                        &managed_root,
+                        &wt,
+                        force,
+                        delete_branch,
+                    )
+                })
+                .await
+                .map_or_else(|m| err_resp("WORKTREE_ERROR", m), |()| LocalIpcResponse::Ok)
+            }
+            LocalIpcRequest::PruneWorktrees { project_path } => {
+                let repo = PathBuf::from(project_path);
+                run_worktree_op(move || crate::worktree::prune_worktrees(&repo))
+                    .await
+                    .map_or_else(|m| err_resp("WORKTREE_ERROR", m), |()| LocalIpcResponse::Ok)
+            }
             LocalIpcRequest::ListApprovals => {
                 LocalIpcResponse::Approvals(read_lock(&self.policy_gate).list_approvals())
             }
@@ -593,6 +769,16 @@ impl WhaleDaemon {
     }
 }
 
+async fn run_worktree_op<T, F>(op: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|e| format!("worktree task panicked: {e}"))?
+}
+
 fn load_project_rules(root: &std::path::Path) -> Option<String> {
     for rel in ["AGENTS.md", ".dive/rules.md", "CLAUDE.md"] {
         let p = root.join(rel);
@@ -607,21 +793,39 @@ fn load_project_rules(root: &std::path::Path) -> Option<String> {
     None
 }
 
-fn format_user_snippet(content: &str, images: &[ImageAttachment]) -> String {
-    if content.trim().is_empty() && !images.is_empty() {
-        format!(
-            "[attached {} image{}]",
+fn format_user_snippet(
+    content: &str,
+    images: &[ImageAttachment],
+    files: &[dive_proto::FileAttachment],
+) -> String {
+    let mut notes = Vec::new();
+    if !images.is_empty() {
+        notes.push(format!(
+            "{} image{}",
             images.len(),
             if images.len() == 1 { "" } else { "s" }
-        )
-    } else if !images.is_empty() {
-        format!(
-            "{content} [{} image{}]",
-            images.len(),
-            if images.len() == 1 { "" } else { "s" }
-        )
-    } else {
+        ));
+    }
+    if !files.is_empty() {
+        let names: Vec<&str> = files.iter().take(3).map(|f| f.filename.as_str()).collect();
+        let suffix = if files.len() > 3 {
+            format!(", +{} more", files.len() - 3)
+        } else {
+            String::new()
+        };
+        notes.push(format!(
+            "{} file{}: {}{suffix}",
+            files.len(),
+            if files.len() == 1 { "" } else { "s" },
+            names.join(", ")
+        ));
+    }
+    if notes.is_empty() {
         content.to_string()
+    } else if content.trim().is_empty() {
+        format!("[attached {}]", notes.join("; "))
+    } else {
+        format!("{content} [{}]", notes.join("; "))
     }
 }
 

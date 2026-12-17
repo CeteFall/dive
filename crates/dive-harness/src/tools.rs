@@ -1,11 +1,10 @@
 use crate::{Tool, ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use dive_llm::{ModelProvider, ToolSchema};
-use dive_sandbox::{
-    CommandSpec, ForegroundOutcome, JobRegistry, PromoteReason, RunOptions, SandboxPolicy,
-};
+use dive_proto::{ThreadEvent, ThreadId};
+use dive_sandbox::{CommandSpec, ForegroundOutcome, JobRegistry, SandboxPolicy};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1017,7 +1016,7 @@ impl Tool for RunCommandTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "run_command".into(),
-            description: "Execute a shell command inside the active worktree via SandboxRunner (env scrubbed). Prefer passing `command` as a shell command string. Pass `run_in_background: true` for long-running servers, QEMU, watchers, or builds. Use `idle_timeout_secs` (return early after N seconds of output silence) and/or `stop_on_pattern` (return immediately when output matches a literal substring, e.g. `[trap]`, `panic`, `listening`) — optionally with `kill_on_stop: true` for one-shot emulator/test runs — to avoid waiting for fixed timeouts.".into(),
+            description: "Execute a shell command inside the active worktree via SandboxRunner (env scrubbed). Prefer passing `command` as a shell command string. Pass `run_in_background: true` for long-running servers, watchers, or slow builds; foreground commands still running after `timeout_secs` (default 30s) automatically move to a background job.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1025,10 +1024,7 @@ impl Tool for RunCommandTool {
                     "program": { "type": "string", "description": "Optional direct executable name (legacy alternative to `command`)" },
                     "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments when using `program`" },
                     "cwd": { "type": "string", "description": "Relative cwd inside worktree (default '.')" },
-                    "timeout_secs": { "type": "integer", "description": "Optional foreground timeout in seconds before auto-promoting to a background job" },
-                    "idle_timeout_secs": { "type": "integer", "description": "Optional output-silence timeout in seconds: return early when no stdout/stderr arrives for this long (ideal for QEMU/wfi or servers)" },
-                    "stop_on_pattern": { "type": "string", "description": "Optional literal substring: return immediately as soon as stdout or stderr contains this pattern" },
-                    "kill_on_stop": { "type": "boolean", "description": "When true and `idle_timeout_secs` or `stop_on_pattern` triggers, kill the process group immediately instead of leaving it as a background job (default false)" },
+                    "timeout_secs": { "type": "integer", "description": "Optional foreground wait in seconds before auto-promoting to a background job (default 30s when background jobs are enabled)" },
                     "run_in_background": { "type": "boolean", "description": "Start the command immediately in the background and return a job_id (default false)" }
                 }
             }),
@@ -1083,12 +1079,27 @@ impl Tool for RunCommandTool {
             return Err("missing string argument `command` (or `program`)".to_string());
         };
 
+        const DEFAULT_FOREGROUND_PROMOTE_SECS: u64 = 30;
         let run_in_background = args["run_in_background"].as_bool().unwrap_or(false);
-        let custom_policy = args["timeout_secs"].as_u64().map(|secs| {
+        let custom_policy = if let Some(secs) = args["timeout_secs"].as_u64() {
             let mut p = ctx.policy.clone();
             p.timeout = Duration::from_secs(secs.max(1));
-            p
-        });
+            Some(p)
+        } else if !run_in_background && self.jobs.is_some() {
+            let capped = ctx
+                .policy
+                .timeout
+                .min(Duration::from_secs(DEFAULT_FOREGROUND_PROMOTE_SECS));
+            if capped < ctx.policy.timeout {
+                let mut p = ctx.policy.clone();
+                p.timeout = capped;
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let effective_policy = custom_policy.as_ref().unwrap_or(ctx.policy);
 
         if run_in_background {
@@ -1111,20 +1122,9 @@ impl Tool for RunCommandTool {
             ));
         }
 
-        let run_options = RunOptions {
-            idle_timeout: args["idle_timeout_secs"]
-                .as_u64()
-                .map(|s| Duration::from_secs(s.max(1))),
-            stop_on_pattern: args["stop_on_pattern"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            kill_on_stop: args["kill_on_stop"].as_bool().unwrap_or(false),
-        };
-
         if let Some(ref jobs) = self.jobs {
             match jobs
-                .run_or_promote_with_options(effective_policy, &spec, label, run_options)
+                .run_or_promote(effective_policy, &spec, label)
                 .await
                 .map_err(|e| e.to_string())?
             {
@@ -1139,27 +1139,12 @@ impl Tool for RunCommandTool {
                 ForegroundOutcome::Promoted {
                     job_id,
                     elapsed,
-                    reason,
                     partial_stdout,
                     partial_stderr,
                 } => {
-                    let header = match reason {
-                        PromoteReason::Timeout => format!(
-                            "[command still running after {}s; automatically moved to background job `{job_id}`]",
-                            elapsed.as_secs()
-                        ),
-                        PromoteReason::IdleTimeout(idle) => format!(
-                            "[output silent for {}s after {}s; moved to background job `{job_id}`]",
-                            idle.as_secs(),
-                            elapsed.as_secs()
-                        ),
-                        PromoteReason::PatternMatched(pat) => format!(
-                            "[matched pattern `{pat}` after {}s; moved to background job `{job_id}`]",
-                            elapsed.as_secs()
-                        ),
-                    };
                     let mut msg = format!(
-                        "{header}\nUse `job_output` with job_id=\"{job_id}\" (optionally with `wait_secs`, `idle_timeout_secs`, or `until_pattern`) to check progress, or `job_kill` to stop it."
+                        "[command still running after {}s; automatically moved to background job `{job_id}`]\nYou can continue other work in parallel now — you will automatically receive a `[background notice]` when it finishes, or call `job_output` with job_id=\"{job_id}\" (`wait_secs`) / `job_kill`.",
+                        elapsed.as_secs()
                     );
                     if !partial_stdout.trim().is_empty() {
                         msg.push_str("\npartial stdout:\n");
@@ -1177,47 +1162,6 @@ impl Tool for RunCommandTool {
                             MAX_TOOL_OUTPUT_BYTES / 4,
                             effective_policy,
                             &format!("{job_id}_stderr"),
-                        ));
-                    }
-                    return Ok(msg);
-                }
-                ForegroundOutcome::StoppedEarly {
-                    elapsed,
-                    reason,
-                    stdout,
-                    stderr,
-                } => {
-                    let header = match reason {
-                        PromoteReason::IdleTimeout(idle) => format!(
-                            "[stopped early & killed after {}s ({}s output silence)]",
-                            elapsed.as_secs(),
-                            idle.as_secs()
-                        ),
-                        PromoteReason::PatternMatched(pat) => format!(
-                            "[stopped early & killed after {}s (matched pattern `{pat}`)]",
-                            elapsed.as_secs()
-                        ),
-                        PromoteReason::Timeout => {
-                            format!("[stopped early & killed after {}s]", elapsed.as_secs())
-                        }
-                    };
-                    let mut msg = header;
-                    if !stdout.trim().is_empty() {
-                        msg.push_str("\nstdout:\n");
-                        msg.push_str(&truncate_or_spill_output(
-                            &stdout,
-                            MAX_TOOL_OUTPUT_BYTES,
-                            effective_policy,
-                            "early_stdout",
-                        ));
-                    }
-                    if !stderr.trim().is_empty() {
-                        msg.push_str("\nstderr:\n");
-                        msg.push_str(&truncate_or_spill_output(
-                            &stderr,
-                            MAX_TOOL_OUTPUT_BYTES / 2,
-                            effective_policy,
-                            "early_stderr",
                         ));
                     }
                     return Ok(msg);
@@ -1274,14 +1218,12 @@ impl Tool for JobOutputTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "job_output".into(),
-            description: "Read incremental stdout/stderr and status from a background job started via `run_command`. Optionally wait until a literal `until_pattern` appears or output goes silent for `idle_timeout_secs`.".into(),
+            description: "Read incremental stdout/stderr and status from a background job started via `run_command`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string", "description": "Background job ID (e.g. 'job-1')" },
-                    "wait_secs": { "type": "integer", "description": "Optional max seconds to wait for new output, `until_pattern`, or job exit (0..=120, default 0; defaults to 30 when `until_pattern` or `idle_timeout_secs` is set)" },
-                    "idle_timeout_secs": { "type": "integer", "description": "Optional seconds of output silence before returning early" },
-                    "until_pattern": { "type": "string", "description": "Optional literal substring to wait for in unread stdout/stderr before returning" }
+                    "wait_secs": { "type": "integer", "description": "Optional max seconds to wait for new output or job exit (0..=120, default 0)" }
                 },
                 "required": ["job_id"]
             }),
@@ -1295,18 +1237,9 @@ impl Tool for JobOutputTool {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing string argument `job_id`".to_string())?;
         let wait_secs = args["wait_secs"].as_u64().unwrap_or(0).min(120);
-        let idle_timeout = args["idle_timeout_secs"]
-            .as_u64()
-            .map(|s| Duration::from_secs(s.clamp(1, 120)));
-        let until_pattern = args["until_pattern"].as_str().filter(|s| !s.is_empty());
         let snap = self
             .jobs
-            .read_output_with_options(
-                job_id,
-                Duration::from_secs(wait_secs),
-                idle_timeout,
-                until_pattern,
-            )
+            .read_output(job_id, Duration::from_secs(wait_secs))
             .await?;
         Ok(format_job_snapshot(&snap, ctx.policy))
     }
@@ -1435,56 +1368,15 @@ fn format_job_snapshot(snap: &dive_sandbox::JobOutputSnapshot, policy: &SandboxP
     out
 }
 
-#[derive(Debug, Clone)]
-struct TodoItem {
-    id: String,
-    content: String,
-    status: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TodoItem {
+    pub id: String,
+    pub content: String,
+    pub status: String,
 }
 
-#[derive(Default)]
-pub struct TodoWriteTool {
-    items: Arc<Mutex<Vec<TodoItem>>>,
-}
-
-#[async_trait]
-impl Tool for TodoWriteTool {
-    fn supports_parallel_batch(&self, _args: &Value) -> bool {
-        // Updating the session checklist never touches workspace files and should always run
-        // alongside other tools in the same step with zero extra round-trips.
-        true
-    }
-
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: "todo_write".into(),
-            description: "Create or update a structured checklist to track multi-step progress on complex tasks. Pass the complete ordered list of items. Keep it current: whenever a milestone completes or focus shifts, call `todo_write` in parallel with your next tool call (zero extra round-trips), and mark every completed item as `completed` before your final answer.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "description": "Ordered list of todo items",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "Optional stable item identifier" },
-                                "content": { "type": "string", "description": "Short actionable task description" },
-                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"], "description": "Current item status" }
-                            },
-                            "required": ["content", "status"]
-                        }
-                    }
-                },
-                "required": ["items"]
-            }),
-        }
-    }
-
-    async fn execute(&self, _ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
-        let arr = args["items"]
-            .as_array()
-            .ok_or_else(|| "missing array argument `items`".to_string())?;
+pub(crate) fn apply_todo_write_args(items: &mut Vec<TodoItem>, args: &Value) -> Result<(), String> {
+    if let Some(arr) = args.get("items").and_then(Value::as_array) {
         let mut parsed = Vec::with_capacity(arr.len());
         for (idx, item) in arr.iter().enumerate() {
             let content = item["content"]
@@ -1515,25 +1407,194 @@ impl Tool for TodoWriteTool {
                 status,
             });
         }
-        {
-            let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = parsed.clone();
+        *items = parsed;
+        return Ok(());
+    }
+
+    if let Some(arr) = args.get("updates").and_then(Value::as_array) {
+        if items.is_empty() {
+            return Err(
+                "cannot apply incremental `updates` before a checklist exists; pass `items` first"
+                    .into(),
+            );
         }
-        let done = parsed.iter().filter(|i| i.status == "completed").count();
-        let active = parsed.iter().filter(|i| i.status == "in_progress").count();
-        let mut lines = vec![format!(
-            "Todo list updated ({done}/{} completed, {active} in progress):",
-            parsed.len()
-        )];
-        for item in &parsed {
-            let mark = match item.status.as_str() {
-                "completed" => "[x]",
-                "in_progress" => "[~]",
-                _ => "[ ]",
+        if arr.is_empty() {
+            return Err("`updates` must contain at least one update entry".into());
+        }
+        let mut next = items.clone();
+        for (idx, upd) in arr.iter().enumerate() {
+            let status = upd
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(st) = status
+                && !matches!(st, "pending" | "in_progress" | "completed")
+            {
+                return Err(format!(
+                    "updates[{idx}] invalid status `{st}` (expected pending, in_progress, or completed)"
+                ));
+            }
+            let new_content = upd
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_id = upd
+                .get("id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .filter(|s| !s.is_empty());
+
+            let pos = if let Some(ref tid) = target_id {
+                next.iter().position(|it| it.id == *tid).or_else(|| {
+                    tid.parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .filter(|&i| i < next.len())
+                })
+            } else if let Some(c) = new_content {
+                next.iter().position(|it| it.content == c)
+            } else {
+                None
             };
-            lines.push(format!("{mark} ({}) {}", item.id, item.content));
+
+            let Some(pos) = pos else {
+                let valid: Vec<&str> = next.iter().map(|i| i.id.as_str()).collect();
+                return Err(format!(
+                    "updates[{idx}] could not match item {:?} (valid ids: {})",
+                    target_id.as_deref().unwrap_or(""),
+                    valid.join(", ")
+                ));
+            };
+            if let Some(st) = status {
+                next[pos].status = st.to_string();
+            }
+            if let Some(c) = new_content
+                && target_id.is_some()
+            {
+                next[pos].content = c.to_string();
+            }
         }
-        Ok(lines.join("\n"))
+        *items = next;
+        return Ok(());
+    }
+
+    Err("missing array argument `items` (full list) or `updates` (incremental status patch)".into())
+}
+
+pub(crate) fn replay_todo_history(events: &[ThreadEvent]) -> Vec<TodoItem> {
+    let mut errored_ids: HashSet<&str> = HashSet::new();
+    for ev in events {
+        if let ThreadEvent::ToolCompleted { result, .. } = ev
+            && result.is_error
+        {
+            errored_ids.insert(result.tool_call_id.as_str());
+        }
+    }
+    let mut items = Vec::new();
+    for ev in events {
+        if let ThreadEvent::ToolInvoked { call, .. } = ev
+            && call.name == "todo_write"
+            && !errored_ids.contains(call.id.as_str())
+            && let Ok(args) = serde_json::from_str::<Value>(&call.arguments_json)
+        {
+            let _ = apply_todo_write_args(&mut items, &args);
+        }
+    }
+    items
+}
+
+pub(crate) fn format_todo_list(items: &[TodoItem]) -> String {
+    let done = items.iter().filter(|i| i.status == "completed").count();
+    let active = items.iter().filter(|i| i.status == "in_progress").count();
+    let mut lines = vec![format!(
+        "Todo list updated ({done}/{} completed, {active} in progress):",
+        items.len()
+    )];
+    for item in items {
+        let mark = match item.status.as_str() {
+            "completed" => "[x]",
+            "in_progress" => "[~]",
+            _ => "[ ]",
+        };
+        lines.push(format!("{mark} ({}) {}", item.id, item.content));
+    }
+    lines.join("\n")
+}
+
+#[derive(Default)]
+pub struct TodoWriteTool {
+    items_by_thread: Arc<Mutex<HashMap<Option<ThreadId>, Vec<TodoItem>>>>,
+}
+
+#[async_trait]
+impl Tool for TodoWriteTool {
+    fn supports_parallel_batch(&self, _args: &Value) -> bool {
+        // Updating the session checklist never touches workspace files and should always run
+        // alongside other tools in the same step with zero extra round-trips.
+        true
+    }
+
+    fn sync_thread_history(&self, thread_id: ThreadId, events: &[ThreadEvent]) {
+        let replayed = replay_todo_history(events);
+        let mut guard = self
+            .items_by_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(Some(thread_id), replayed);
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "todo_write".into(),
+            description: "Create or update the structured session checklist. Pass `items` to create or replace the full ordered list, or pass lightweight `updates` (e.g. `{\"updates\":[{\"id\":\"1\",\"status\":\"completed\"},{\"id\":\"2\",\"status\":\"in_progress\"}]}`) to check off milestones without rewriting the entire list. Always call `todo_write` in parallel with your next tool call whenever a milestone completes or focus shifts (zero extra round-trips), and mark all finished items `completed` before your final answer.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "description": "Full ordered list of todo items (use to create or restructure the checklist)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Optional stable item identifier (defaults to 1-based index)" },
+                                "content": { "type": "string", "description": "Short actionable task description" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"], "description": "Current item status" }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    },
+                    "updates": {
+                        "type": "array",
+                        "description": "Lightweight incremental status updates by item `id` (preferred when checking off milestones mid-task)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Existing item id (or 1-based index)" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"], "description": "Updated status" },
+                                "content": { "type": "string", "description": "Optional updated description" }
+                            },
+                            "required": ["id", "status"]
+                        }
+                    }
+                }
+            }),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext<'_>, args: Value) -> Result<String, String> {
+        let mut guard = self
+            .items_by_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(ctx.thread_id).or_default();
+        apply_todo_write_args(entry, &args)?;
+        Ok(format_todo_list(entry))
     }
 }
 
@@ -1709,10 +1770,8 @@ fn is_read_only_shell_segment(seg: &str) -> bool {
     match bin {
         "rg" | "grep" | "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "which" | "uname"
         | "stat" | "file" | "tree" | "du" | "df" | "realpath" | "dirname" | "basename" | "env"
-        | "printenv" | "echo" | "sort" | "uniq" | "cut" | "readelf" | "llvm-readelf"
-        | "objdump" | "llvm-objdump" | "nm" | "llvm-nm" | "addr2line" | "llvm-addr2line"
-        | "strings" | "size" | "sha256sum" | "shasum" | "md5" | "otool" | "lsof" | "ps"
-        | "pgrep" | "xxd" | "hexdump" | "od" => true,
+        | "printenv" | "echo" | "sort" | "uniq" | "cut" | "sha256sum" | "shasum" | "md5"
+        | "lsof" | "ps" | "pgrep" => true,
         "sed" => {
             let args: Vec<&str> = parts.collect();
             let has_quiet = args.iter().any(|&a| a == "-n" || a == "--quiet");
@@ -1782,9 +1841,6 @@ mod tests {
         assert!(is_read_only_shell_command("find src -name '*.rs'"));
         assert!(is_read_only_shell_command("cd crates && rg foo | head -20"));
         assert!(is_read_only_shell_command("sed -n '1,20p' src/main.rs"));
-        assert!(is_read_only_shell_command(
-            "readelf -h target/kernel.elf && nm target/kernel.elf | grep _start"
-        ));
         assert!(!is_read_only_shell_command("sed -i 's/a/b/' src/main.rs"));
         assert!(!is_read_only_shell_command("git status > out.txt"));
         assert!(!is_read_only_shell_command("git status && rm -rf tmp"));
@@ -1812,6 +1868,7 @@ mod tests {
         let ctx = ToolContext {
             policy: &policy,
             sandbox: &sandbox,
+            thread_id: None,
         };
 
         // Model passes clean LF without trailing spaces — should match uniquely via fallback.
@@ -1876,6 +1933,7 @@ mod tests {
         let ctx = ToolContext {
             policy: &policy,
             sandbox: &sandbox,
+            thread_id: None,
         };
 
         let read_out = ReadFileTool
@@ -1917,6 +1975,7 @@ mod tests {
         let ctx = ToolContext {
             policy: &policy,
             sandbox: &sandbox,
+            thread_id: None,
         };
 
         // 1. Spill-to-file saves full output under .dive/spill/
@@ -1966,6 +2025,23 @@ mod tests {
         assert!(todo_out.contains("[~] (2) Implement feature"));
         assert!(todo_out.contains("[ ] (3) Run tests"));
 
+        // Incremental `updates` checks off items without rewriting full list
+        let patched = todo
+            .execute(
+                &ctx,
+                json!({
+                    "updates": [
+                        {"id": "2", "status": "completed"},
+                        {"id": "3", "status": "in_progress"}
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(patched.contains("2/3 completed, 1 in progress"));
+        assert!(patched.contains("[x] (2) Implement feature"));
+        assert!(patched.contains("[~] (3) Run tests"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1986,6 +2062,7 @@ mod tests {
         let ctx = ToolContext {
             policy: &policy,
             sandbox: &sandbox,
+            thread_id: None,
         };
 
         let started = run_tool

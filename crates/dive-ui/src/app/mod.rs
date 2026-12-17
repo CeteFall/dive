@@ -20,7 +20,7 @@ use crate::text_input::{
 use dive_proto::{
     ApprovalDecision, ApprovalRequest, CapabilityGrant, IslandEndpoint, PresenceEvent,
     ProviderProtocol, RuntimeSettingsSnapshot, SubagentActivity, SubagentRunStatus, ThreadEvent,
-    ThreadId, ThreadSummary, WhaleProfile,
+    ThreadId, ThreadSummary, WhaleProfile, WorktreeListSnapshot,
 };
 use gpui::{
     App, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, KeyBinding, MouseButton,
@@ -145,6 +145,12 @@ pub struct DiveApp {
     sidebar_motion: SidebarMotion,
     thread_menu: Option<(ThreadId, f32, f32)>,
     composer_popover: Option<ComposerPopover>,
+    draft_worktree_target: DraftWorktreeTarget,
+    worktree_branch_input: Entity<TextInput>,
+    worktrees_snapshot: Option<WorktreeListSnapshot>,
+    worktrees_snapshot_root: Option<String>,
+    loading_worktrees: bool,
+    workspace_worktrees_expanded: bool,
     model_search_input: Entity<TextInput>,
     model_search_query: String,
     model_picker_tab: ModelPickerTab,
@@ -159,7 +165,7 @@ pub struct DiveApp {
     new_session_picker_idx: usize,
     new_session_scroll: ScrollHandle,
     renaming_thread: Option<ThreadId>,
-    generating_title: Option<ThreadId>,
+    generating_titles: HashSet<ThreadId>,
     message_style: MessageStyle,
     expand_reasoning_by_default: bool,
     expanded_items: HashSet<usize>,
@@ -192,9 +198,10 @@ pub struct DiveApp {
     fetching_provider_models: bool,
     discovered_models: Vec<String>,
 
-    // Streaming & animations
-    streaming: Option<ActiveStreamState>,
-    active_stream_cancel: Option<Arc<AtomicBool>>,
+    // Streaming & animations (per-thread so multiple sessions run independently)
+    active_streams: HashMap<ThreadId, ActiveStreamState>,
+    stream_cancels: HashMap<ThreadId, Arc<AtomicBool>>,
+    pending_draft_stream_id: Option<ThreadId>,
     title_anims: HashMap<ThreadId, TitleRewriteAnim>,
     modal_opened_at: Option<Instant>,
     popover_opened_at: Option<Instant>,
@@ -215,8 +222,9 @@ pub struct DiveApp {
     base_url_input: Entity<TextInput>,
     model_input: Entity<TextInput>,
 
-    // Images & hover/nav state
+    // Images, files & hover/nav state
     pending_images: Vec<PendingImage>,
+    pending_files: Vec<PendingFile>,
     image_preview_cache: HashMap<u64, Arc<Image>>,
     lightbox_image: Option<(Arc<Image>, Option<String>)>,
     next_image_id: u64,
@@ -289,7 +297,6 @@ pub struct DiveApp {
 
     auto_start_attempted: bool,
     llm_synced_once: bool,
-    sending_prompt: bool,
     toast: Option<(SharedString, bool)>,
 }
 
@@ -544,6 +551,30 @@ impl DiveApp {
         let ui_font_input = make_font_input(FontTarget::Ui, window, cx);
         let code_font_input = make_font_input(FontTarget::Code, window, cx);
         let terminal_font_input = make_font_input(FontTarget::Terminal, window, cx);
+        let worktree_branch_input = cx.new(|cx| {
+            TextInput::new("Branch name (optional, e.g. feat/my-fix)", cx)
+                .compact()
+                .allow_empty_submit()
+        });
+        cx.subscribe_in(
+            &worktree_branch_input,
+            window,
+            |_this, _, _ev: &InputChangedEvent, _, cx| {
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &worktree_branch_input,
+            window,
+            |this, _, _ev: &InputSubmitEvent, w, cx| {
+                this.composer_popover = None;
+                this.popover_opened_at = None;
+                this.focus_prompt(w, cx);
+                cx.notify();
+            },
+        )
+        .detach();
 
         let mut app = Self {
             focus_handle: cx.focus_handle(),
@@ -562,6 +593,12 @@ impl DiveApp {
             sidebar_motion: SidebarMotion::default(),
             thread_menu: None,
             composer_popover: None,
+            draft_worktree_target: DraftWorktreeTarget::Local,
+            worktree_branch_input,
+            worktrees_snapshot: None,
+            worktrees_snapshot_root: None,
+            loading_worktrees: false,
+            workspace_worktrees_expanded: false,
             model_search_input,
             model_search_query: String::new(),
             model_picker_tab: ModelPickerTab::All,
@@ -576,7 +613,7 @@ impl DiveApp {
             new_session_picker_idx: 0,
             new_session_scroll: ScrollHandle::new(),
             renaming_thread: None,
-            generating_title: None,
+            generating_titles: HashSet::new(),
             message_style: MessageStyle::Subtle,
             expand_reasoning_by_default: false,
             expanded_items: HashSet::new(),
@@ -604,8 +641,9 @@ impl DiveApp {
             provider_preset_filter: ProviderPresetFilter::All,
             fetching_provider_models: false,
             discovered_models: Vec::new(),
-            streaming: None,
-            active_stream_cancel: None,
+            active_streams: HashMap::new(),
+            stream_cancels: HashMap::new(),
+            pending_draft_stream_id: None,
             title_anims: HashMap::new(),
             modal_opened_at: None,
             popover_opened_at: None,
@@ -624,6 +662,7 @@ impl DiveApp {
             base_url_input,
             model_input,
             pending_images: Vec::new(),
+            pending_files: Vec::new(),
             image_preview_cache: HashMap::new(),
             lightbox_image: None,
             next_image_id: 1,
@@ -685,7 +724,6 @@ impl DiveApp {
             skills_cache: discover_skills(None),
             auto_start_attempted: false,
             llm_synced_once: false,
-            sending_prompt: false,
             toast: None,
         };
         app.sync_appearance(cx);

@@ -3050,7 +3050,7 @@ mod tests {
         assert_eq!(lang_from_path("Cargo.toml"), "toml");
         assert_eq!(lang_from_path("Dockerfile"), "dockerfile");
 
-        let truncated = "Check kernel code:\n```rust\nfn main() {\n    let x = 1;";
+        let truncated = "Check source code:\n```rust\nfn main() {\n    let x = 1;";
         let stabilized = stabilize_streaming_markdown(truncated);
         let blocks = parse_blocks(&stabilized);
         assert!(matches!(blocks[0], MdBlock::Paragraph(_)));

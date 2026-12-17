@@ -379,7 +379,7 @@ impl DiveApp {
 
     fn has_fast_ui_animations(&self) -> bool {
         if !self.title_anims.is_empty()
-            || self.generating_title.is_some()
+            || !self.generating_titles.is_empty()
             || self.sidebar_anim.is_some()
             || self.sidebar_motion.has_active()
             || self.loading_thread.is_some()
@@ -402,8 +402,27 @@ impl DiveApp {
             || matches!((&self.toast, self.toast_shown_at), (Some((_, is_err)), Some(t)) if !is_err || t.elapsed() < Duration::from_millis(180))
     }
 
+    pub(super) fn active_stream_thread_id(&self) -> Option<ThreadId> {
+        self.active_thread.or(self.pending_draft_stream_id)
+    }
+
+    pub(super) fn active_stream(&self) -> Option<&ActiveStreamState> {
+        let tid = self.active_stream_thread_id()?;
+        self.active_streams.get(&tid)
+    }
+
+    pub(super) fn active_stream_mut(&mut self) -> Option<&mut ActiveStreamState> {
+        let tid = self.active_stream_thread_id()?;
+        self.active_streams.get_mut(&tid)
+    }
+
+    pub(super) fn is_active_thread_running(&self) -> bool {
+        self.active_stream_thread_id()
+            .is_some_and(|tid| self.active_streams.contains_key(&tid))
+    }
+
     pub(super) fn has_active_animations(&self) -> bool {
-        self.streaming.is_some()
+        !self.active_streams.is_empty()
             || self
                 .viewing_subagent
                 .as_ref()
@@ -431,9 +450,9 @@ impl DiveApp {
                     .read_with(cx, |app, _| {
                         app.has_fast_ui_animations()
                             || app
-                                .streaming
-                                .as_ref()
-                                .is_some_and(|s| s.content_shown_chars == 0)
+                                .active_streams
+                                .values()
+                                .any(|s| s.content_shown_chars == 0)
                     })
                     .unwrap_or(false);
                 let interval_ms = if fast { 16 } else { 33 };
@@ -452,9 +471,10 @@ impl DiveApp {
                     let needs_repaint = advanced
                         || !active
                         || app.has_fast_ui_animations()
-                        || app.streaming.as_ref().is_some_and(|s| {
-                            s.content_shown_chars == 0 || tick_idx.is_multiple_of(3)
-                        });
+                        || app
+                            .active_streams
+                            .values()
+                            .any(|s| s.content_shown_chars == 0 || tick_idx.is_multiple_of(3));
                     if needs_repaint {
                         cx.notify();
                     }
@@ -469,20 +489,26 @@ impl DiveApp {
     }
 
     fn tick_animations(&mut self, cx: &mut Context<Self>) -> bool {
-        let (mut title_upd, mut title_gen, mut advanced) = (None, None, false);
-        if let Some(stream) = &mut self.streaming {
+        let mut title_updates: Vec<ThreadSummary> = Vec::new();
+        let mut title_gens: Vec<ThreadId> = Vec::new();
+        let mut advanced = false;
+        for stream in self.active_streams.values_mut() {
             let (chg, upd, generating) = stream.drain_and_advance();
-            advanced = chg;
-            title_upd = upd;
+            if chg {
+                advanced = true;
+            }
             if generating {
-                title_gen = Some(stream.thread_id);
+                title_gens.push(stream.thread_id);
+            }
+            if let Some(updated) = upd {
+                title_updates.push(updated);
             }
         }
-        if let Some(tid) = title_gen {
-            self.generating_title = Some(tid);
+        for tid in title_gens {
+            self.generating_titles.insert(tid);
         }
-        if let Some(updated) = title_upd {
-            self.generating_title = None;
+        for updated in title_updates {
+            self.generating_titles.remove(&updated.id);
             self.replace_thread_summary_animated(updated, cx);
         }
 
@@ -572,6 +598,7 @@ impl DiveApp {
             &self.api_key_input,
             &self.base_url_input,
             &self.model_input,
+            &self.worktree_branch_input,
             &self.ui_font_input,
             &self.code_font_input,
             &self.terminal_font_input,
@@ -673,6 +700,18 @@ impl DiveApp {
         cx.notify();
     }
 
+    pub(super) fn active_thread_summary(&self) -> Option<&ThreadSummary> {
+        let tid = self.active_thread?;
+        self.threads.iter().find(|t| t.id == tid)
+    }
+
+    pub(super) fn active_repo_root_for_worktrees(&self) -> Option<String> {
+        if let Some(t) = self.active_thread_summary() {
+            return t.effective_project_root().map(ToOwned::to_owned);
+        }
+        self.active_project().map(|p| p.path.clone())
+    }
+
     pub(super) fn effective_project_dir(&self) -> Option<PathBuf> {
         if let Some(tid) = self.active_thread
             && let Some(p) = self
@@ -686,6 +725,15 @@ impl DiveApp {
                 .filter(|p| p.is_dir())
         {
             return Some(p);
+        }
+        if self.active_thread.is_none()
+            && let DraftWorktreeTarget::ExistingWorktree { ref path, .. } =
+                self.draft_worktree_target
+        {
+            let p = PathBuf::from(path);
+            if p.is_dir() {
+                return Some(p);
+            }
         }
         self.active_project()
             .map(|p| PathBuf::from(&p.path))
@@ -711,8 +759,7 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         self.last_jumped_turn = Some(turn_idx);
-        self.auto_scroll_pinned = false;
-        self.pending_scroll_to_bottom = false;
+        self.unpin_auto_scroll();
         self.scroll_handle.scroll_to_top_of_item(event_idx);
         cx.notify();
     }
@@ -1060,7 +1107,7 @@ impl DiveApp {
                     .timer(Duration::from_millis(2500))
                     .await;
                 let ok = this.update(cx, |app, cx| {
-                    if !app.sending_prompt {
+                    if !app.is_active_thread_running() {
                         app.refresh_from_daemon(cx);
                     }
                 });
@@ -1161,9 +1208,14 @@ impl DiveApp {
                         }
                         if let Some(LocalIpcResponse::ThreadEvents(ev)) = events {
                             if app.active_thread == active_tid {
-                                app.events = ev;
-                                app.warm_image_cache_for_events();
-                                if app.loading_thread == active_tid {
+                                let is_streaming_this = active_tid
+                                    .is_some_and(|tid| app.active_streams.contains_key(&tid));
+                                let is_initial_load = app.loading_thread == active_tid;
+                                if !is_streaming_this || is_initial_load {
+                                    app.events = ev;
+                                    app.warm_image_cache_for_events();
+                                }
+                                if is_initial_load {
                                     app.loading_thread = None;
                                     if app.auto_scroll_pinned {
                                         app.pending_scroll_to_bottom = true;
@@ -1217,9 +1269,8 @@ impl DiveApp {
         self.composer_popover = None;
         self.active_thread = None;
         self.loading_thread = None;
-        if !self.sending_prompt {
-            self.streaming = None;
-        }
+        self.pending_draft_stream_id = None;
+        self.draft_worktree_target = DraftWorktreeTarget::Local;
         self.events.clear();
         self.expanded_items.clear();
         self.expanded_full_items.clear();
@@ -1248,6 +1299,7 @@ impl DiveApp {
         self.composer_popover = None;
         self.active_thread = Some(thread_id);
         self.loading_thread = Some(thread_id);
+        self.pending_draft_stream_id = None;
         self.viewing_subagent = None;
         self.subagent_events.clear();
         self.loading_subagent_events = false;
@@ -1286,7 +1338,7 @@ impl DiveApp {
         if let Some(tid) = self.active_thread
             && let Some(t) = self.threads.iter().find(|t| t.id == tid)
         {
-            return self.project_label_for_worktree(t.worktree.as_deref());
+            return self.project_label_for_worktree(t.effective_project_root());
         }
         self.active_project().map(|p| p.name.clone())
     }
@@ -1303,13 +1355,8 @@ impl DiveApp {
             .iter()
             .filter(|t| !t.archived)
             .filter(|t| match project_path {
-                Some(path) => t.worktree.as_deref() == Some(path),
-                None => t
-                    .worktree
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .is_empty(),
+                Some(path) => t.effective_project_root() == Some(path),
+                None => t.effective_project_root().is_none(),
             })
             .count()
     }
@@ -1334,6 +1381,10 @@ impl DiveApp {
         self.project_menu_opened_at = None;
         self.active_thread = None;
         self.loading_thread = None;
+        self.pending_draft_stream_id = None;
+        self.draft_worktree_target = DraftWorktreeTarget::Local;
+        self.worktrees_snapshot = None;
+        self.worktrees_snapshot_root = None;
         self.viewing_subagent = None;
         self.subagent_events.clear();
         self.loading_subagent_events = false;
@@ -1443,17 +1494,36 @@ impl DiveApp {
             }
         }
         for path in paths {
-            if self.pending_images.len() >= MAX_PENDING_IMAGES {
-                last_err = Some(format!("Maximum {MAX_PENDING_IMAGES} images per message."));
-                break;
-            }
             let id = self.alloc_image_id();
-            match load_image_from_path(&path, id) {
-                Ok(p) => {
-                    self.pending_images.push(p);
-                    added += 1;
+            let probe = std::fs::read(&path);
+            let is_image = probe
+                .as_ref()
+                .ok()
+                .is_some_and(|b| !b.is_empty() && detect_image_format(Some(&path), b).is_some());
+            if is_image {
+                if self.pending_images.len() >= MAX_PENDING_IMAGES {
+                    last_err = Some(format!("Maximum {MAX_PENDING_IMAGES} images per message."));
+                    break;
                 }
-                Err(e) => last_err = Some(e),
+                match load_image_from_path(&path, id) {
+                    Ok(p) => {
+                        self.pending_images.push(p);
+                        added += 1;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            } else {
+                if self.pending_files.len() >= MAX_PENDING_FILES {
+                    last_err = Some(format!("Maximum {MAX_PENDING_FILES} files per message."));
+                    break;
+                }
+                match load_file_from_path(&path, id) {
+                    Ok(f) => {
+                        self.pending_files.push(f);
+                        added += 1;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
             }
         }
         if let Some(err) = last_err {
@@ -1473,7 +1543,7 @@ impl DiveApp {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Attach Images".into()),
+            prompt: Some("Attach Files or Images".into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -1486,6 +1556,11 @@ impl DiveApp {
 
     pub(super) fn remove_pending_image(&mut self, id: u64, cx: &mut Context<Self>) {
         self.pending_images.retain(|img| img.id != id);
+        cx.notify();
+    }
+
+    pub(super) fn remove_pending_file(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.pending_files.retain(|f| f.id != id);
         cx.notify();
     }
 
@@ -1541,7 +1616,7 @@ impl DiveApp {
             .map(|t| {
                 let id_str = t.id.0.to_string();
                 let short_id = &id_str[..id_str.len().min(8)];
-                let proj_opt = self.project_label_for_worktree(t.worktree.as_deref());
+                let proj_opt = self.project_label_for_worktree(t.effective_project_root());
                 let badge_text = project_monogram(proj_opt.as_deref());
                 let (badge_bg, badge_fg) = project_badge_palette(proj_opt.as_deref());
                 let proj = proj_opt.unwrap_or_else(|| "No Project".into());
@@ -1550,7 +1625,9 @@ impl DiveApp {
                 } else {
                     format!("{proj} · {short_id}")
                 };
-                let same_project = active_wt.is_some() && t.worktree == active_wt;
+                let same_project = active_wt.is_some()
+                    && (t.worktree == active_wt
+                        || t.effective_project_root() == active_wt.as_deref());
                 SessionCandidateInput {
                     id: id_str,
                     title: t.title.clone(),
@@ -1639,6 +1716,14 @@ impl DiveApp {
         self.composer_candidates.clear();
         self.composer_selected_idx = 0;
         if let Some(cmd) = cand.slash_cmd {
+            if cmd.takes_arguments() {
+                self.prompt_input.update(cx, |i, cx| {
+                    i.replace_from(trigger.token_start, &cand.insert_text, w, cx)
+                });
+                self.focus_prompt(w, cx);
+                cx.notify();
+                return;
+            }
             self.prompt_input.update(cx, |i, cx| i.clear(w, cx));
             self.execute_slash_command(cmd, w, cx);
             return;
@@ -1708,6 +1793,20 @@ impl DiveApp {
                 w,
                 cx,
             ),
+            SlashCommand::Swarm => {
+                if self.active_thread.is_some() {
+                    self.send_prompt_text("/swarm".into(), w, cx);
+                } else {
+                    self.prompt_input
+                        .update(cx, |i, cx| i.set_text("/swarm ", w, cx));
+                    self.focus_prompt(w, cx);
+                    self.show_toast(
+                        "Type your task after /swarm to run with parallel subagents.",
+                        false,
+                        cx,
+                    );
+                }
+            }
         }
     }
 
@@ -1730,19 +1829,32 @@ impl DiveApp {
     }
 
     pub(super) fn cancel_active_turn(&mut self, cx: &mut Context<Self>) {
-        if let Some(flag) = self.active_stream_cancel.take() {
+        let Some(tid) = self.active_stream_thread_id() else {
+            return;
+        };
+        let mut stopped = false;
+        if let Some(flag) = self.stream_cancels.remove(&tid) {
             flag.store(true, Ordering::Relaxed);
+            stopped = true;
         }
-        if self.sending_prompt || self.streaming.is_some() {
-            self.sending_prompt = false;
-            self.streaming = None;
-            self.generating_title = None;
+        if self.active_streams.remove(&tid).is_some() {
+            stopped = true;
+        }
+        self.generating_titles.remove(&tid);
+        if self.pending_draft_stream_id == Some(tid) {
+            self.pending_draft_stream_id = None;
+        }
+        if stopped {
             self.show_toast("Stopped current generation.", false, cx);
         }
     }
 
     fn send_prompt_text(&mut self, prompt: String, w: &mut Window, cx: &mut Context<Self>) {
-        if (prompt.trim().is_empty() && self.pending_images.is_empty()) || self.sending_prompt {
+        if (prompt.trim().is_empty()
+            && self.pending_images.is_empty()
+            && self.pending_files.is_empty())
+            || self.is_active_thread_running()
+        {
             return;
         }
         self.composer_trigger = None;
@@ -1770,8 +1882,12 @@ impl DiveApp {
                 .insert(attachment_cache_key(&item.attachment), item.preview);
             attachments.push(item.attachment);
         }
+        let file_attachments: Vec<dive_proto::FileAttachment> =
+            std::mem::take(&mut self.pending_files)
+                .into_iter()
+                .map(|f| f.attachment)
+                .collect();
 
-        self.sending_prompt = true;
         self.toast = None;
         if let Some(pid) = self.runtime_settings.active_project_id.clone() {
             self.appearance
@@ -1787,7 +1903,11 @@ impl DiveApp {
             }
         }
 
-        let optimistic_tid = self.active_thread.unwrap_or_default();
+        let existing_tid = self.active_thread;
+        let optimistic_tid = existing_tid.unwrap_or_default();
+        if existing_tid.is_none() {
+            self.pending_draft_stream_id = Some(optimistic_tid);
+        }
         let author = self
             .profile
             .as_ref()
@@ -1799,47 +1919,70 @@ impl DiveApp {
             author,
             content: prompt.clone(),
             images: attachments.clone(),
+            files: file_attachments.clone(),
             timestamp: Utc::now(),
         });
 
         let (stream_tx, stream_rx) = mpsc::channel::<TurnStreamChunk>();
-        self.streaming = Some(ActiveStreamState {
-            thread_id: optimistic_tid,
-            started_at: Instant::now(),
-            reasoning_full: String::new(),
-            reasoning_shown_chars: 0,
-            content_full: String::new(),
-            content_shown_chars: 0,
-            step_briefs: Vec::new(),
-            live_tools: Vec::new(),
-            live_entries: Vec::new(),
-            live_subagents: Vec::new(),
-            next_live_entry_id: 0,
-            live_work_expanded: self.appearance.working_expanded(),
-            expanded_live_entries: HashSet::new(),
-            reasoning_expanded: self.expand_reasoning_by_default,
-            steps: 1,
-            live_usage: Default::default(),
-            live_context_tokens: 0,
-            streamed_chars: 0,
-            rx: stream_rx,
-        });
+        self.active_streams.insert(
+            optimistic_tid,
+            ActiveStreamState {
+                thread_id: optimistic_tid,
+                started_at: Instant::now(),
+                reasoning_full: String::new(),
+                reasoning_shown_chars: 0,
+                content_full: String::new(),
+                content_shown_chars: 0,
+                step_briefs: Vec::new(),
+                live_tools: Vec::new(),
+                live_entries: Vec::new(),
+                live_subagents: Vec::new(),
+                next_live_entry_id: 0,
+                live_work_expanded: self.appearance.working_expanded(),
+                expanded_live_entries: HashSet::new(),
+                reasoning_expanded: self.expand_reasoning_by_default,
+                steps: 1,
+                live_usage: Default::default(),
+                live_context_tokens: 0,
+                streamed_chars: 0,
+                rx: stream_rx,
+            },
+        );
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.stream_cancels
+            .insert(optimistic_tid, cancel_flag.clone());
         self.auto_scroll_pinned = true;
         self.pending_scroll_to_bottom = true;
         self.ensure_anim_loop(cx);
         cx.notify();
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.active_stream_cancel = Some(cancel_flag.clone());
         let ipc = self.ipc.clone();
-        let existing_tid = self.active_thread;
         let active_project_path = self.active_project().map(|p| p.path.clone());
-        let initial_title = if !prompt.trim().is_empty() {
-            prompt.chars().take(42).collect()
+        let draft_wt_target = self.draft_worktree_target.clone();
+        let custom_branch = self
+            .worktree_branch_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let custom_branch_opt = (!custom_branch.is_empty()).then_some(custom_branch);
+        let title_src = prompt
+            .trim_start()
+            .get(..6)
+            .filter(|p| p.eq_ignore_ascii_case("/swarm"))
+            .and_then(|_| prompt.trim_start().get(6..))
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(prompt.trim());
+        let initial_title = if !title_src.is_empty() {
+            title_src.chars().take(42).collect()
+        } else if let Some(f) = file_attachments.first() {
+            format!("File: {}", f.filename)
         } else if let Some(name) = attachments.first().and_then(|a| a.filename.clone()) {
             format!("Image: {name}")
         } else {
-            "Image Session".into()
+            "Attachment Session".into()
         };
 
         cx.spawn(async move |this, cx| {
@@ -1848,15 +1991,50 @@ impl DiveApp {
                 Some(id) => id,
                 None => {
                     let ipc_create = ipc.clone();
+                    let create_req = match draft_wt_target {
+                        DraftWorktreeTarget::Local => LocalIpcRequest::CreateThread {
+                            title: initial_title,
+                            worktree: active_project_path,
+                            project_root: None,
+                            worktree_branch: None,
+                            managed_worktree: false,
+                            create_worktree: false,
+                            base_ref: None,
+                            shared_in_ocean: false,
+                        },
+                        DraftWorktreeTarget::NewWorktree { base_ref } => {
+                            LocalIpcRequest::CreateThread {
+                                title: initial_title,
+                                worktree: active_project_path.clone(),
+                                project_root: active_project_path,
+                                worktree_branch: custom_branch_opt,
+                                managed_worktree: true,
+                                create_worktree: true,
+                                base_ref,
+                                shared_in_ocean: false,
+                            }
+                        }
+                        DraftWorktreeTarget::ExistingWorktree {
+                            path,
+                            branch,
+                            managed,
+                        } => LocalIpcRequest::CreateThread {
+                            title: initial_title,
+                            worktree: Some(path),
+                            project_root: active_project_path,
+                            worktree_branch: branch,
+                            managed_worktree: managed,
+                            create_worktree: false,
+                            base_ref: None,
+                            shared_in_ocean: false,
+                        },
+                    };
                     let create_res = cx
                         .background_executor()
                         .spawn(async move {
-                            match ipc_create.call(&LocalIpcRequest::CreateThread {
-                                title: initial_title,
-                                worktree: active_project_path,
-                                shared_in_ocean: false,
-                            })? {
+                            match ipc_create.call(&create_req)? {
                                 LocalIpcResponse::ThreadCreated(s) => Ok(s),
+                                LocalIpcResponse::Error(e) => Err(e.message),
                                 other => Err(format!("Failed to create thread: {other:?}")),
                             }
                         })
@@ -1864,19 +2042,35 @@ impl DiveApp {
                     match create_res {
                         Ok(created) => {
                             let new_id = created.id;
+                            let is_wt = created.is_isolated_worktree();
                             let _ = this.update(cx, |app, cx| {
-                                app.active_thread = Some(new_id);
-                                app.replace_thread_summary(created);
-                                if let Some(s) = &mut app.streaming
-                                    && s.thread_id == optimistic_tid
-                                {
+                                let still_on_draft = app.active_thread.is_none()
+                                    && app.pending_draft_stream_id == Some(optimistic_tid);
+                                if let Some(mut s) = app.active_streams.remove(&optimistic_tid) {
                                     s.thread_id = new_id;
+                                    app.active_streams.insert(new_id, s);
                                 }
-                                for ev in &mut app.events {
-                                    if let ThreadEvent::UserMessage { thread_id, .. } = ev
-                                        && *thread_id == optimistic_tid
-                                    {
-                                        *thread_id = new_id;
+                                if let Some(flag) = app.stream_cancels.remove(&optimistic_tid) {
+                                    app.stream_cancels.insert(new_id, flag);
+                                }
+                                if app.generating_titles.remove(&optimistic_tid) {
+                                    app.generating_titles.insert(new_id);
+                                }
+                                app.replace_thread_summary(created);
+                                if still_on_draft {
+                                    app.active_thread = Some(new_id);
+                                    app.pending_draft_stream_id = None;
+                                    app.draft_worktree_target = DraftWorktreeTarget::Local;
+                                    for ev in &mut app.events {
+                                        if let ThreadEvent::UserMessage { thread_id, .. } = ev
+                                            && *thread_id == optimistic_tid
+                                        {
+                                            *thread_id = new_id;
+                                        }
+                                    }
+                                    if is_wt {
+                                        app.refresh_workspace_info(cx);
+                                        app.refresh_worktrees(cx);
                                     }
                                 }
                                 cx.notify();
@@ -1885,9 +2079,12 @@ impl DiveApp {
                         }
                         Err(err) => {
                             let _ = this.update(cx, |app, cx| {
-                                app.sending_prompt = false;
-                                app.streaming = None;
-                                app.active_stream_cancel = None;
+                                app.active_streams.remove(&optimistic_tid);
+                                app.stream_cancels.remove(&optimistic_tid);
+                                app.generating_titles.remove(&optimistic_tid);
+                                if app.pending_draft_stream_id == Some(optimistic_tid) {
+                                    app.pending_draft_stream_id = None;
+                                }
                                 app.show_toast(err, true, cx);
                             });
                             return;
@@ -1905,6 +2102,7 @@ impl DiveApp {
                             thread_id: tid,
                             prompt,
                             images: attachments,
+                            files: file_attachments,
                         },
                         cancel_bg,
                         |frame| {
@@ -1919,18 +2117,23 @@ impl DiveApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                let final_title = app.streaming.as_mut().and_then(|s| s.drain_and_advance().1);
+                let final_title = app
+                    .active_streams
+                    .get_mut(&tid)
+                    .and_then(|s| s.drain_and_advance().1);
                 let cancelled = cancel_flag.load(Ordering::Relaxed);
-                if app
-                    .active_stream_cancel
-                    .as_ref()
-                    .is_some_and(|f| Arc::ptr_eq(f, &cancel_flag))
-                {
-                    app.active_stream_cancel = None;
+                let is_current_stream = app
+                    .stream_cancels
+                    .get(&tid)
+                    .is_some_and(|f| Arc::ptr_eq(f, &cancel_flag));
+                if is_current_stream {
+                    app.stream_cancels.remove(&tid);
+                    app.active_streams.remove(&tid);
                 }
-                app.sending_prompt = false;
-                app.streaming = None;
-                app.generating_title = None;
+                app.generating_titles.remove(&tid);
+                if app.pending_draft_stream_id == Some(tid) {
+                    app.pending_draft_stream_id = None;
+                }
                 match outcome {
                     Ok((turn, events)) => {
                         if let Some(upd) = final_title {
@@ -2228,6 +2431,8 @@ impl DiveApp {
                     ModelPickerTab::Provider(self.runtime_settings.active_provider_id.clone())
                 };
                 w.focus(&self.model_search_input.focus_handle(cx), cx);
+            } else if target == ComposerPopover::Worktree {
+                self.refresh_worktrees(cx);
             }
             self.ensure_anim_loop(cx);
         }
@@ -2546,6 +2751,11 @@ impl DiveApp {
         );
     }
 
+    pub(super) fn unpin_auto_scroll(&mut self) {
+        self.auto_scroll_pinned = false;
+        self.pending_scroll_to_bottom = false;
+    }
+
     pub(super) fn is_item_expanded(&self, idx: usize) -> bool {
         if self.expand_reasoning_by_default {
             !self.expanded_items.contains(&idx)
@@ -2555,8 +2765,54 @@ impl DiveApp {
     }
 
     pub(super) fn toggle_item_expanded(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if !self.expanded_items.remove(&idx) {
-            self.expanded_items.insert(idx);
+        // Expanding a conversation item must unpin bottom auto-scroll so the newly revealed
+        // content grows downward from the clicked header instead of snapping to the bottom
+        // and appearing to expand upward.
+        if toggle_disclosure_key(&mut self.expanded_items, idx) {
+            self.unpin_auto_scroll();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_reasoning_expanded(&mut self, idx: usize, cx: &mut Context<Self>) {
+        toggle_disclosure_key(&mut self.expanded_items, idx);
+        if self.is_item_expanded(idx) {
+            self.unpin_auto_scroll();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_live_entry_expanded(&mut self, entry_id: usize, cx: &mut Context<Self>) {
+        let expanded = self
+            .active_stream_mut()
+            .is_some_and(|s| toggle_disclosure_key(&mut s.expanded_live_entries, entry_id));
+        if expanded {
+            self.unpin_auto_scroll();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_live_work_expanded(&mut self, cx: &mut Context<Self>) {
+        let next = if let Some(s) = self.active_stream_mut() {
+            s.live_work_expanded = !s.live_work_expanded;
+            s.live_work_expanded
+        } else {
+            !self.appearance.working_expanded()
+        };
+        self.appearance.set_working_expanded(next);
+        if next {
+            self.unpin_auto_scroll();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_live_reasoning_expanded(&mut self, cx: &mut Context<Self>) {
+        let expanded = self.active_stream_mut().is_some_and(|s| {
+            s.reasoning_expanded = !s.reasoning_expanded;
+            s.reasoning_expanded
+        });
+        if expanded {
+            self.unpin_auto_scroll();
         }
         cx.notify();
     }
@@ -2641,13 +2897,13 @@ impl DiveApp {
 
     pub(super) fn generate_thread_title(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         self.thread_menu = None;
-        self.generating_title = Some(thread_id);
+        self.generating_titles.insert(thread_id);
         self.ensure_anim_loop(cx);
         cx.notify();
         self.spawn_ipc(
             LocalIpcRequest::GenerateThreadTitle { thread_id },
-            |app, res, cx| {
-                app.generating_title = None;
+            move |app, res, cx| {
+                app.generating_titles.remove(&thread_id);
                 match res {
                     Ok(LocalIpcResponse::ThreadUpdated(u)) => {
                         app.replace_thread_summary_animated(u, cx)
@@ -2791,20 +3047,148 @@ impl DiveApp {
         );
     }
 
+    pub(super) fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
+        let Some(repo_path) = self.active_repo_root_for_worktrees() else {
+            self.worktrees_snapshot = None;
+            self.worktrees_snapshot_root = None;
+            self.loading_worktrees = false;
+            cx.notify();
+            return;
+        };
+        self.loading_worktrees = true;
+        self.worktrees_snapshot_root = Some(repo_path.clone());
+        self.ensure_anim_loop(cx);
+        cx.notify();
+        let expected_root = repo_path.clone();
+        self.spawn_ipc(
+            LocalIpcRequest::ListWorktrees {
+                project_path: repo_path,
+            },
+            move |app, res, cx| {
+                if app.worktrees_snapshot_root.as_deref() != Some(expected_root.as_str()) {
+                    return;
+                }
+                app.loading_worktrees = false;
+                match res {
+                    Ok(LocalIpcResponse::Worktrees(snap)) => {
+                        app.worktrees_snapshot = Some(snap);
+                    }
+                    _ => {
+                        app.worktrees_snapshot = None;
+                    }
+                }
+                cx.notify();
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn set_draft_worktree_target(
+        &mut self,
+        target: DraftWorktreeTarget,
+        close_popover: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft_worktree_target = target;
+        if close_popover {
+            self.composer_popover = None;
+            self.popover_opened_at = None;
+        }
+        self.refresh_workspace_info(cx);
+        cx.notify();
+    }
+
+    pub(super) fn start_new_worktree_session(
+        &mut self,
+        target: DraftWorktreeTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_card_popover_open = false;
+        self.create_new_thread(cx);
+        self.draft_worktree_target = target;
+        self.refresh_workspace_info(cx);
+        self.refresh_worktrees(cx);
+        cx.notify();
+    }
+
+    pub(super) fn remove_worktree_action(
+        &mut self,
+        project_path: String,
+        worktree_path: String,
+        force: bool,
+        delete_branch: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let removed_path = worktree_path.clone();
+        self.spawn_ipc(
+            LocalIpcRequest::RemoveWorktree {
+                project_path,
+                worktree_path,
+                force,
+                delete_branch,
+            },
+            move |app, res, cx| match res {
+                Ok(LocalIpcResponse::Ok) => {
+                    if let DraftWorktreeTarget::ExistingWorktree { ref path, .. } =
+                        app.draft_worktree_target
+                        && path == &removed_path
+                    {
+                        app.draft_worktree_target = DraftWorktreeTarget::Local;
+                    }
+                    app.show_toast("Removed Git worktree.", false, cx);
+                    app.refresh_worktrees(cx);
+                    app.refresh_workspace_info(cx);
+                }
+                Ok(LocalIpcResponse::Error(err)) => {
+                    app.show_toast(err.message, true, cx);
+                }
+                Err(err) => app.show_toast(err, true, cx),
+                _ => {}
+            },
+            cx,
+        );
+    }
+
     pub(super) fn delete_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.delete_thread_with_worktree(thread_id, false, cx);
+    }
+
+    pub(super) fn delete_thread_with_worktree(
+        &mut self,
+        thread_id: ThreadId,
+        remove_worktree: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.thread_menu = None;
         self.spawn_ipc(
-            LocalIpcRequest::DeleteThread { thread_id },
-            move |app, res, cx| {
-                if matches!(res, Ok(LocalIpcResponse::Ok)) {
+            LocalIpcRequest::DeleteThread {
+                thread_id,
+                remove_worktree,
+            },
+            move |app, res, cx| match res {
+                Ok(LocalIpcResponse::Ok) => {
+                    if let Some(flag) = app.stream_cancels.remove(&thread_id) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    app.active_streams.remove(&thread_id);
+                    app.generating_titles.remove(&thread_id);
                     app.unread_threads.remove(&thread_id);
                     app.threads.retain(|t| t.id != thread_id);
                     if app.active_thread == Some(thread_id) {
                         app.active_thread = app.threads.iter().find(|t| !t.archived).map(|t| t.id);
                         app.events.clear();
                     }
+                    if remove_worktree {
+                        app.show_toast("Deleted session and removed its Git worktree.", false, cx);
+                        app.refresh_worktrees(cx);
+                    }
                     app.refresh_from_daemon(cx);
                 }
+                Ok(LocalIpcResponse::Error(err)) => {
+                    app.show_toast(err.message, true, cx);
+                }
+                Err(err) => app.show_toast(err, true, cx),
+                _ => {}
             },
             cx,
         );
@@ -2819,20 +3203,12 @@ impl DiveApp {
     }
 
     pub(super) fn active_session_tasks(&self) -> Vec<SessionTaskItem> {
-        let live_tools = self
-            .streaming
-            .as_ref()
-            .filter(|s| self.active_thread == Some(s.thread_id))
-            .map(|s| s.live_tools.as_slice());
+        let live_tools = self.active_stream().map(|s| s.live_tools.as_slice());
         extract_session_tasks(&self.events, live_tools)
     }
 
     pub(super) fn active_session_subagents(&self) -> Vec<SubagentActivity> {
-        let live_subs = self
-            .streaming
-            .as_ref()
-            .filter(|s| self.active_thread == Some(s.thread_id))
-            .map(|s| s.live_subagents.as_slice());
+        let live_subs = self.active_stream().map(|s| s.live_subagents.as_slice());
         extract_session_subagents(&self.events, live_subs)
     }
 
@@ -2948,5 +3324,17 @@ impl DiveApp {
         if let Some(old) = prev {
             self.start_title_animation(tid, &old, &next, cx);
         }
+    }
+}
+
+pub(super) fn toggle_disclosure_key<K: Eq + std::hash::Hash>(
+    set: &mut std::collections::HashSet<K>,
+    key: K,
+) -> bool {
+    if set.remove(&key) {
+        false
+    } else {
+        set.insert(key);
+        true
     }
 }
