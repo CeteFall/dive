@@ -7,6 +7,7 @@ members = [
     "crates/dive-sandbox",
     "crates/dive-llm",
     "crates/dive-store",
+    "crates/dive-acp",
     "crates/dive-harness",
     "crates/dive-island",
     "crates/dive-server",
@@ -22,6 +23,7 @@ default-members = [
     "crates/dive-sandbox",
     "crates/dive-llm",
     "crates/dive-store",
+    "crates/dive-acp",
     "crates/dive-harness",
     "crates/dive-island",
     "crates/dive-server",
@@ -34,6 +36,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+agent-client-protocol-schema = { version = "1.26", default-features = false }
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"
@@ -70,6 +73,7 @@ dive-net = { path = "crates/dive-net" }
 dive-sandbox = { path = "crates/dive-sandbox" }
 dive-llm = { path = "crates/dive-llm" }
 dive-store = { path = "crates/dive-store" }
+dive-acp = { path = "crates/dive-acp" }
 dive-harness = { path = "crates/dive-harness" }
 dive-island = { path = "crates/dive-island" }
 dive-server = { path = "crates/dive-server" }

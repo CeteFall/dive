@@ -119,10 +119,11 @@ pub enum ProviderPresetFilter {
     Cloud,
     Gateway,
     Local,
+    Acp,
 }
 
 impl ProviderPresetFilter {
-    pub const ALL: [Self; 4] = [Self::All, Self::Cloud, Self::Gateway, Self::Local];
+    pub const ALL: [Self; 5] = [Self::All, Self::Cloud, Self::Gateway, Self::Local, Self::Acp];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -130,6 +131,7 @@ impl ProviderPresetFilter {
             Self::Cloud => "Cloud",
             Self::Gateway => "Gateways",
             Self::Local => "Local",
+            Self::Acp => "ACP",
         }
     }
 
@@ -139,6 +141,7 @@ impl ProviderPresetFilter {
             Self::Cloud => category == ProviderCategory::Cloud,
             Self::Gateway => category == ProviderCategory::Gateway,
             Self::Local => category == ProviderCategory::Local,
+            Self::Acp => category == ProviderCategory::Acp,
         }
     }
 }
@@ -826,6 +829,12 @@ pub fn provider_brand_color(provider: Option<&ProviderProfile>) -> u32 {
         Some("zhipu") => 0x3b82f6,
         Some("dashscope") => 0x8b5cf6,
         Some("siliconflow") => 0xec4899,
+        Some("agy" | "gemini-acp") => 0x818cf8,
+        Some("claude") => 0xf59e0b,
+        Some("codex") => 0x10b981,
+        Some("opencode") => 0x38bdf8,
+        Some("pi") => 0xec4899,
+        Some("dive-acp") => 0x22d3ee,
         _ => 0x38bdf8,
     }
 }
@@ -843,6 +852,9 @@ pub fn default_runtime_settings() -> RuntimeSettingsSnapshot {
             context_window: None,
             max_output_tokens: None,
             model_context_windows: std::collections::BTreeMap::new(),
+            acp_command: None,
+            acp_args: Vec::new(),
+            acp_env: std::collections::BTreeMap::new(),
         }],
         active_provider_id: "deepseek".into(),
         active_model: "deepseek-reasoner".into(),

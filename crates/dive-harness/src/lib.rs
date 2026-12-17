@@ -1,3 +1,5 @@
+pub mod acp_server;
+pub mod acp_tool;
 mod context;
 pub mod subagent;
 pub mod tools;
@@ -24,6 +26,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+pub use acp_server::{CoreAcpBackend, CoreAcpConfig, ModelResolver};
+pub use acp_tool::{
+    AcpAgentResolver, AcpDelegateTool, ConfiguredAcpAgent, SandboxAcpClientHandler,
+    register_acp_delegate_tool,
+};
 pub use subagent::{SubagentOutputTool, SubagentRegistry, SubagentTool, register_subagent_tool};
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore};

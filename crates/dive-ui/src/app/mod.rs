@@ -223,6 +223,8 @@ pub struct DiveApp {
     model_input: Entity<TextInput>,
     context_window_input: Entity<TextInput>,
     max_output_tokens_input: Entity<TextInput>,
+    acp_command_input: Entity<TextInput>,
+    acp_args_input: Entity<TextInput>,
 
     // Images, files & hover/nav state
     pending_images: Vec<PendingImage>,
@@ -369,6 +371,10 @@ impl DiveApp {
         });
         let context_window_input = cx.new(|cx| TextInput::new("Auto (e.g. 1M, 200k, 1048576)", cx));
         let max_output_tokens_input = cx.new(|cx| TextInput::new("Auto (e.g. 65536, 16k)", cx));
+        let acp_command_input =
+            cx.new(|cx| TextInput::new("e.g. opencode, agy, pi-acp, codex-acp, claude-code-acp", cx));
+        let acp_args_input =
+            cx.new(|cx| TextInput::new("Optional args (e.g. acp or -y @agentclientprotocol/codex-acp)", cx));
         let browser_url_input = cx.new(|cx| {
             TextInput::new("Enter URL or click a link...", cx)
                 .borderless()
@@ -668,6 +674,8 @@ impl DiveApp {
             model_input,
             context_window_input,
             max_output_tokens_input,
+            acp_command_input,
+            acp_args_input,
             pending_images: Vec::new(),
             pending_files: Vec::new(),
             image_preview_cache: HashMap::new(),

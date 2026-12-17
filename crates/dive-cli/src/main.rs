@@ -1,16 +1,23 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use dive_acp::{AcpAgentSpec, AcpClient, AcpTurnTranslator, schema as acp};
 use dive_auth::{WhaleKeypair, verify_invite};
+use dive_harness::SandboxAcpClientHandler;
 use dive_island::{IslandConfig, IslandServer};
 use dive_proto::{
     IslandEndpoint, LocalIpcRequest, LocalIpcResponse, OceanId, OceanInvite, ProviderProtocol,
-    RolePreset, RpcRequest, WhaleId, builtin_provider_presets, find_provider_preset,
+    ReasoningEffort, RolePreset, RpcRequest, SandboxMode, ThreadId, TurnId, TurnStreamChunk,
+    WhaleId, builtin_provider_presets, find_provider_preset,
 };
+use dive_sandbox::SandboxPolicy;
 use dive_server::ipc::{call_local_ipc, spawn_ipc_server_with_shared_network};
 use dive_server::{DeepSeekConfig, WhaleDaemon, WhaleServerConfig, open_default_store};
+use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -62,8 +69,64 @@ impl From<CliProtocol> for ProviderProtocol {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSandboxMode {
+    ReadOnly,
+    Worktree,
+    FullAccess,
+}
+
+impl From<CliSandboxMode> for SandboxMode {
+    fn from(m: CliSandboxMode) -> Self {
+        match m {
+            CliSandboxMode::ReadOnly => SandboxMode::ReadOnly,
+            CliSandboxMode::Worktree => SandboxMode::WorktreeOnly,
+            CliSandboxMode::FullAccess => SandboxMode::FullAccess,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliEffort {
+    Off,
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl From<CliEffort> for ReasoningEffort {
+    fn from(e: CliEffort) -> Self {
+        match e {
+            CliEffort::Off => ReasoningEffort::Off,
+            CliEffort::Low => ReasoningEffort::Low,
+            CliEffort::Medium => ReasoningEffort::Medium,
+            CliEffort::High => ReasoningEffort::High,
+            CliEffort::Max => ReasoningEffort::Max,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Agent Client Protocol (ACP v1) server & client commands.
+    /// Running `dive acp` with no subcommand starts Dive's core harness as an ACP stdio Agent.
+    Acp {
+        #[command(subcommand)]
+        action: Option<AcpCommands>,
+        /// Optional model override when running `dive acp` directly as a stdio ACP server.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional reasoning effort override (`off`, `low`, `medium`, `high`, `max`).
+        #[arg(long, value_enum)]
+        effort: Option<CliEffort>,
+        /// Optional sandbox mode (`read-only`, `worktree`, `full-access`).
+        #[arg(long, value_enum)]
+        sandbox: Option<CliSandboxMode>,
+        /// Use an ephemeral in-memory session store instead of `.dive/dive.sqlite`.
+        #[arg(long, default_value_t = false)]
+        ephemeral: bool,
+    },
     /// Start a local Whale daemon with persistent identity, SQLite store, IPC, and Ocean mesh.
     Up {
         #[arg(long, default_value = "local-whale")]
@@ -115,6 +178,72 @@ enum Commands {
     },
     /// Query running local daemon status (or display protocol info if offline).
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum AcpCommands {
+    /// Serve Dive's core model-facing harness over stdio as an ACP v1 Agent.
+    Serve {
+        /// Optional model override.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional reasoning effort override.
+        #[arg(long, value_enum)]
+        effort: Option<CliEffort>,
+        /// Optional sandbox mode override.
+        #[arg(long, value_enum)]
+        sandbox: Option<CliSandboxMode>,
+        /// Use an ephemeral in-memory session store instead of `.dive/dive.sqlite`.
+        #[arg(long, default_value_t = false)]
+        ephemeral: bool,
+    },
+    /// Run a prompt against any external ACP harness (agy, pi, opencode, codex, claude, or custom).
+    Run {
+        /// Configured ACP provider ID or built-in preset (`agy`, `pi`, `opencode`, `codex`, `claude`, `gemini-acp`, `dive-acp`).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Arbitrary ACP agent executable path/name (bypasses presets so any ACP harness works).
+        #[arg(long)]
+        cmd: Option<String>,
+        /// CLI arguments passed to the ACP agent subprocess (repeatable).
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Environment variable overrides in `KEY=VALUE` format (repeatable).
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// Working directory for the ACP session (defaults to current directory).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Optional model config option to request from the ACP agent.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional session mode ID to request from the ACP agent.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Sandbox policy for reverse fs/terminal/permission callbacks.
+        #[arg(long, value_enum, default_value = "worktree")]
+        sandbox: CliSandboxMode,
+        /// Prompt text to send to the ACP agent.
+        prompt: String,
+    },
+    /// Probe an external ACP harness (`initialize` + `session/new`) and print its capabilities and models.
+    Probe {
+        /// Configured ACP provider ID or built-in preset (`agy`, `pi`, `opencode`, `codex`, `claude`, `gemini-acp`, `dive-acp`).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Arbitrary ACP agent executable path/name.
+        #[arg(long)]
+        cmd: Option<String>,
+        /// CLI arguments passed to the ACP agent subprocess (repeatable).
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Environment variable overrides in `KEY=VALUE` format (repeatable).
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// Working directory for `session/new` (defaults to current directory).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -240,7 +369,34 @@ enum ProviderCommands {
         /// Optional default max output tokens per completion step (e.g. `65536`, `16k`).
         #[arg(long)]
         max_output_tokens: Option<String>,
+        /// Optional ACP executable command override (for ACP harness presets).
+        #[arg(long)]
+        cmd: Option<String>,
+        /// Optional ACP arguments override (repeatable, for ACP harness presets).
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
         /// Do not switch the active provider to this newly added provider.
+        #[arg(long, default_value_t = false)]
+        no_activate: bool,
+    },
+    /// Add any custom external ACP harness (command + args + env) to the local Whale daemon.
+    AddAcp {
+        /// Display name (e.g. "My Custom Harness", "OpenCode", "Codex").
+        #[arg(long)]
+        name: String,
+        /// Executable path or binary name on PATH (e.g. `opencode`, `agy`, `pi-acp`, `codex-acp`, `claude-code-acp`, `npx`).
+        #[arg(long)]
+        cmd: String,
+        /// CLI arguments passed to the ACP subprocess (repeatable).
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Environment variables in `KEY=VALUE` format (repeatable).
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// Optional model IDs exposed by the ACP harness (defaults to `default`).
+        #[arg(long = "model", value_delimiter = ',')]
+        models: Vec<String>,
+        /// Do not switch the active provider to this newly added ACP harness.
         #[arg(long, default_value_t = false)]
         no_activate: bool,
     },
@@ -299,16 +455,315 @@ fn socket_path(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("dive.sock")
 }
 
+fn parse_env_pairs(raw: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for item in raw {
+        let Some((k, v)) = item.split_once('=') else {
+            bail!("invalid --env `{item}` (expected KEY=VALUE)");
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            bail!("invalid --env `{item}`: key cannot be empty");
+        }
+        map.insert(key.to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
+async fn resolve_cli_acp_spec(
+    sock: &std::path::Path,
+    agent: Option<&str>,
+    cmd: Option<&str>,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    cwd: PathBuf,
+) -> Result<(String, AcpAgentSpec)> {
+    if let Some(c) = cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        let spec = AcpAgentSpec::new(c)
+            .with_args(args)
+            .with_env(env)
+            .with_cwd(cwd);
+        return Ok((c.to_string(), spec));
+    }
+    let Some(needle) = agent.map(str::trim).filter(|s| !s.is_empty()) else {
+        bail!("provide either --agent <preset-or-id> or --cmd <executable>");
+    };
+
+    // 1. Check running daemon's configured ACP providers if available.
+    if sock.exists()
+        && let Ok(LocalIpcResponse::RuntimeSettings(snap)) =
+            call_local_ipc(sock, &LocalIpcRequest::GetRuntimeSettings).await
+        && let Some(found) = snap.providers.into_iter().find(|p| {
+            p.protocol.is_acp()
+                && (p.id.eq_ignore_ascii_case(needle) || p.name.eq_ignore_ascii_case(needle))
+        })
+        && let Some(found_cmd) = found.acp_command
+    {
+        let mut merged_env = found.acp_env;
+        merged_env.extend(env);
+        let final_args = if args.is_empty() {
+            found.acp_args
+        } else {
+            args
+        };
+        let spec = AcpAgentSpec::new(found_cmd)
+            .with_args(final_args)
+            .with_env(merged_env)
+            .with_cwd(cwd);
+        return Ok((found.name, spec));
+    }
+
+    // 2. Check built-in ACP presets.
+    if let Some(preset) = find_provider_preset(needle)
+        && preset.protocol.is_acp()
+        && let Some(preset_cmd) = preset.acp_command
+    {
+        let final_args = if args.is_empty() {
+            preset.acp_args
+        } else {
+            args
+        };
+        let spec = AcpAgentSpec::new(preset_cmd)
+            .with_args(final_args)
+            .with_env(env)
+            .with_cwd(cwd);
+        return Ok((preset.name, spec));
+    }
+
+    bail!(
+        "unknown ACP agent `{needle}`. Use a built-in preset (`agy`, `pi`, `opencode`, `codex`, `claude`, `gemini-acp`, `dive-acp`), a configured provider ID, or pass --cmd <binary>."
+    )
+}
+
+async fn run_acp_stdio_server(
+    data_dir: &std::path::Path,
+    model: Option<String>,
+    effort: Option<CliEffort>,
+    sandbox: Option<CliSandboxMode>,
+    ephemeral: bool,
+) -> Result<()> {
+    let keypair = if ephemeral {
+        WhaleKeypair::generate()
+    } else {
+        std::fs::create_dir_all(data_dir)?;
+        WhaleKeypair::load_or_generate(&data_dir.join("whale.key"))?
+    };
+    let store: Arc<dyn dive_store::EventStore> = if ephemeral {
+        Arc::new(dive_store::SqliteStore::open_in_memory()?)
+    } else {
+        open_default_store(Some(&data_dir.join("dive.sqlite")))?
+    };
+    let runtime_path = data_dir.join("runtime.json");
+    let api_key = std::env::var("DEEPSEEK_API_KEY").unwrap_or_default();
+    let config = WhaleServerConfig {
+        display_name: "dive-acp".into(),
+        accent_color: "#38bdf8".into(),
+        worktree_root: std::env::current_dir()?,
+        islands: vec![],
+        allow_default_relays: false,
+        force_relay_only: false,
+        offers_inference: false,
+        deepseek: DeepSeekConfig::custom(
+            "https://api.deepseek.com/v1",
+            api_key,
+            model
+                .clone()
+                .unwrap_or_else(|| "deepseek-reasoner".to_string()),
+        ),
+        runtime_config_path: (!ephemeral || runtime_path.exists()).then_some(runtime_path),
+    };
+    let daemon = WhaleDaemon::new(keypair, config, store);
+    let backend = daemon.build_core_acp_backend(
+        model,
+        effort.map(Into::into),
+        sandbox.map(Into::into),
+    );
+    backend.serve_stdio().await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
-        .init();
-
     let cli = Cli::parse();
+
+    // CRITICAL for ACP stdio: `dive acp` / `dive acp serve` uses stdout strictly for
+    // JSON-RPC 2.0 NDJSON frames, so route all tracing output to stderr.
+    let is_acp_stdio = matches!(
+        cli.command,
+        Commands::Acp {
+            action: None | Some(AcpCommands::Serve { .. }),
+            ..
+        }
+    );
+    if is_acp_stdio {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_env_filter(EnvFilter::from_default_env().add_directive("warn".parse()?))
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
+            .init();
+    }
+
     let sock = socket_path(&cli.data_dir);
 
     match cli.command {
+        Commands::Acp {
+            action,
+            model,
+            effort,
+            sandbox,
+            ephemeral,
+        } => match action {
+            None => {
+                run_acp_stdio_server(&cli.data_dir, model, effort, sandbox, ephemeral).await?;
+            }
+            Some(AcpCommands::Serve {
+                model: sub_model,
+                effort: sub_effort,
+                sandbox: sub_sandbox,
+                ephemeral: sub_ephemeral,
+            }) => {
+                run_acp_stdio_server(
+                    &cli.data_dir,
+                    sub_model.or(model),
+                    sub_effort.or(effort),
+                    sub_sandbox.or(sandbox),
+                    sub_ephemeral || ephemeral,
+                )
+                .await?;
+            }
+            Some(AcpCommands::Probe {
+                agent,
+                cmd,
+                args,
+                env,
+                cwd,
+            }) => {
+                let cwd = cwd.unwrap_or(std::env::current_dir()?);
+                let env_map = parse_env_pairs(&env)?;
+                let (label, spec) =
+                    resolve_cli_acp_spec(&sock, agent.as_deref(), cmd.as_deref(), args, env_map, cwd.clone())
+                        .await?;
+                let probe = AcpClient::probe(&spec, cwd, Duration::from_secs(20)).await?;
+                println!("ACP Agent Probe: {label}");
+                println!("  Command:          {} {}", spec.command, spec.args.join(" "));
+                println!("  Protocol Version: {}", probe.protocol_version);
+                if let Some(info) = &probe.agent_info {
+                    println!(
+                        "  Agent Info:       {} ({}) v{}",
+                        info.title.as_deref().unwrap_or(&info.name),
+                        info.name,
+                        info.version
+                    );
+                }
+                println!(
+                    "  Capabilities:     loadSession={}, image={}, embeddedContext={}",
+                    probe.agent_capabilities.load_session,
+                    probe.agent_capabilities.prompt_capabilities.image,
+                    probe.agent_capabilities.prompt_capabilities.embedded_context
+                );
+                if let Some(modes) = &probe.modes {
+                    let ids: Vec<&str> = modes
+                        .available_modes
+                        .iter()
+                        .map(|m| m.id.0.as_ref())
+                        .collect();
+                    println!(
+                        "  Modes:            current={} | available=[{}]",
+                        modes.current_mode_id,
+                        ids.join(", ")
+                    );
+                }
+                if !probe.models.is_empty() {
+                    println!("  Models:           {}", probe.models.join(", "));
+                }
+                if !probe.config_options.is_empty() {
+                    let ids: Vec<&str> = probe
+                        .config_options
+                        .iter()
+                        .map(|c| c.id.0.as_ref())
+                        .collect();
+                    println!("  Config Options:   {}", ids.join(", "));
+                }
+            }
+            Some(AcpCommands::Run {
+                agent,
+                cmd,
+                args,
+                env,
+                cwd,
+                model,
+                mode,
+                sandbox,
+                prompt,
+            }) => {
+                let cwd = cwd.unwrap_or(std::env::current_dir()?);
+                let env_map = parse_env_pairs(&env)?;
+                let (label, spec) =
+                    resolve_cli_acp_spec(&sock, agent.as_deref(), cmd.as_deref(), args, env_map, cwd.clone())
+                        .await?;
+                let sb_mode: SandboxMode = sandbox.into();
+                let policy = match sb_mode {
+                    SandboxMode::ReadOnly => SandboxPolicy::read_only(cwd.clone()),
+                    SandboxMode::WorktreeOnly => SandboxPolicy::strict(cwd.clone()),
+                    SandboxMode::FullAccess => SandboxPolicy::full_access(cwd.clone()),
+                };
+                let client =
+                    AcpClient::spawn(&spec, Arc::new(SandboxAcpClientHandler::new(policy))).await?;
+                let init = client.initialize().await?;
+                if let Some(info) = &init.agent_info {
+                    eprintln!(
+                        "[acp] connected to {} v{} ({label})",
+                        info.title.as_deref().unwrap_or(&info.name),
+                        info.version
+                    );
+                }
+                let sess = client.new_session(cwd).await?;
+                if let Some(m) = mode {
+                    let _ = client.set_mode(sess.session_id.clone(), m).await;
+                }
+                if let Some(m) = model
+                    && !m.eq_ignore_ascii_case("default")
+                {
+                    let _ = client
+                        .set_config_option(sess.session_id.clone(), "model", m.as_str())
+                        .await;
+                }
+
+                let mut translator = AcpTurnTranslator::new(ThreadId::new(), TurnId::new());
+                let outcome = client
+                    .prompt_streaming(
+                        &sess.session_id,
+                        vec![acp::ContentBlock::Text(acp::TextContent::new(prompt))],
+                        |upd| {
+                            let (chunks, _) = translator.on_update(&upd);
+                            for ch in chunks {
+                                match ch {
+                                    TurnStreamChunk::ContentDelta(t) => {
+                                        print!("{t}");
+                                        let _ = std::io::stdout().flush();
+                                    }
+                                    TurnStreamChunk::ToolInvoked(tc) => {
+                                        eprintln!("\n[tool] {} ({})", tc.name, tc.id);
+                                    }
+                                    TurnStreamChunk::ToolCompleted(res) => {
+                                        let status = if res.is_error { "ERR" } else { "OK" };
+                                        eprintln!("[tool] {} -> {status}", res.name);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        },
+                    )
+                    .await?;
+                println!();
+                eprintln!("[acp] finished ({:?})", outcome.stop_reason);
+                client.shutdown().await;
+            }
+        },
         Commands::Up {
             name,
             islands,
@@ -611,13 +1066,23 @@ async fn main() -> Result<()> {
         Commands::Providers { action } => match action {
             ProviderCommands::Presets => {
                 for preset in builtin_provider_presets() {
+                    let target = if preset.protocol.is_acp() {
+                        let cmd = preset.acp_command.as_deref().unwrap_or("");
+                        if preset.acp_args.is_empty() {
+                            cmd.to_string()
+                        } else {
+                            format!("{cmd} {}", preset.acp_args.join(" "))
+                        }
+                    } else {
+                        preset.base_url.clone()
+                    };
                     let env_hint = preset.env_var.as_deref().unwrap_or("none (local/optional)");
                     println!(
                         "{:<12}  {:<20}  [{:<13}]  {}",
                         preset.id,
                         preset.name,
                         preset.protocol.short_label(),
-                        preset.base_url
+                        target
                     );
                     println!(
                         "              {} | env: {} | models: {}",
@@ -641,7 +1106,13 @@ async fn main() -> Result<()> {
                             } else {
                                 " "
                             };
-                            let key_state = if p.has_api_key { "key saved" } else { "no key" };
+                            let key_state = if p.protocol.is_acp() {
+                                "acp stdio"
+                            } else if p.has_api_key {
+                                "key saved"
+                            } else {
+                                "no key"
+                            };
                             let kind = if p.preset_id.is_some() {
                                 "preset"
                             } else {
@@ -655,7 +1126,16 @@ async fn main() -> Result<()> {
                                 kind,
                                 key_state
                             );
-                            println!("    url:    {}", p.base_url);
+                            if p.protocol.is_acp() {
+                                let cmd = p.acp_command.as_deref().unwrap_or("(unset)");
+                                if p.acp_args.is_empty() {
+                                    println!("    cmd:    {cmd}");
+                                } else {
+                                    println!("    cmd:    {cmd} {}", p.acp_args.join(" "));
+                                }
+                            } else {
+                                println!("    url:    {}", p.base_url);
+                            }
                             println!("    models: {}", p.models.join(", "));
                             if p.context_window.is_some()
                                 || p.max_output_tokens.is_some()
@@ -701,6 +1181,8 @@ async fn main() -> Result<()> {
                 models,
                 context_window,
                 max_output_tokens,
+                cmd,
+                args,
                 no_activate,
             } => {
                 let Some(meta) = find_provider_preset(&preset) else {
@@ -736,6 +1218,8 @@ async fn main() -> Result<()> {
                 } else {
                     models
                 };
+                let resolved_cmd = cmd.or(meta.acp_command);
+                let resolved_args = if args.is_empty() { meta.acp_args } else { args };
                 let resp = call_local_ipc(
                     &sock,
                     &LocalIpcRequest::UpsertProvider {
@@ -748,6 +1232,45 @@ async fn main() -> Result<()> {
                         preset_id: Some(meta.id),
                         context_window: parsed_cw,
                         max_output_tokens: parsed_max_out,
+                        acp_command: resolved_cmd,
+                        acp_args: resolved_args,
+                        acp_env: BTreeMap::new(),
+                        make_active: !no_activate,
+                    },
+                )
+                .await
+                .with_context(|| format!("failed to contact local daemon at {}", sock.display()))?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            ProviderCommands::AddAcp {
+                name,
+                cmd,
+                args,
+                env,
+                models,
+                no_activate,
+            } => {
+                let env_map = parse_env_pairs(&env)?;
+                let resolved_models = if models.is_empty() {
+                    vec!["default".to_string()]
+                } else {
+                    models
+                };
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::UpsertProvider {
+                        id: String::new(),
+                        name,
+                        protocol: ProviderProtocol::Acp,
+                        base_url: format!("acp://{cmd}"),
+                        api_key: None,
+                        models: resolved_models,
+                        preset_id: None,
+                        context_window: None,
+                        max_output_tokens: None,
+                        acp_command: Some(cmd),
+                        acp_args: args,
+                        acp_env: env_map,
                         make_active: !no_activate,
                     },
                 )
@@ -798,6 +1321,9 @@ async fn main() -> Result<()> {
                         preset_id: None,
                         context_window: parsed_cw,
                         max_output_tokens: parsed_max_out,
+                        acp_command: None,
+                        acp_args: Vec::new(),
+                        acp_env: BTreeMap::new(),
                         make_active: !no_activate,
                     },
                 )
@@ -829,6 +1355,9 @@ async fn main() -> Result<()> {
                         protocol: provider.protocol,
                         base_url: provider.base_url,
                         api_key: None,
+                        acp_command: provider.acp_command,
+                        acp_args: provider.acp_args,
+                        acp_env: provider.acp_env,
                     },
                 )
                 .await?;

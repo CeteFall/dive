@@ -39,6 +39,12 @@ pub struct StoredProvider {
     pub max_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_context_windows: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acp_env: BTreeMap<String, String>,
 }
 
 impl StoredProvider {
@@ -54,7 +60,28 @@ impl StoredProvider {
             context_window: self.context_window,
             max_output_tokens: self.max_output_tokens,
             model_context_windows: self.model_context_windows.clone(),
+            acp_command: self.acp_command.clone(),
+            acp_args: self.acp_args.clone(),
+            acp_env: self.acp_env.clone(),
         }
+    }
+
+    pub fn acp_spec(&self, cwd: Option<PathBuf>) -> Option<dive_acp::AcpAgentSpec> {
+        if !self.protocol.is_acp() {
+            return None;
+        }
+        let cmd = self
+            .acp_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let mut spec = dive_acp::AcpAgentSpec::new(cmd)
+            .with_args(self.acp_args.clone())
+            .with_env(self.acp_env.clone());
+        if let Some(dir) = cwd {
+            spec = spec.with_cwd(dir);
+        }
+        Some(spec)
     }
 
     pub(crate) fn resolve_context_window(&self, model: &str) -> usize {
@@ -157,6 +184,9 @@ impl PersistedRuntimeConfig {
                 context_window: None,
                 max_output_tokens: effective.default_max_tokens,
                 model_context_windows: BTreeMap::new(),
+                acp_command: None,
+                acp_args: Vec::new(),
+                acp_env: BTreeMap::new(),
             });
             id
         } else if is_default_ollama {
@@ -184,6 +214,9 @@ impl PersistedRuntimeConfig {
             context_window: None,
             max_output_tokens: None,
             model_context_windows: BTreeMap::new(),
+            acp_command: None,
+            acp_args: Vec::new(),
+            acp_env: BTreeMap::new(),
         });
 
         let mut ollama_models = vec!["deepseek-r1:14b".into(), "qwen2.5-coder:14b".into()];
@@ -205,6 +238,9 @@ impl PersistedRuntimeConfig {
             context_window: None,
             max_output_tokens: None,
             model_context_windows: BTreeMap::new(),
+            acp_command: None,
+            acp_args: Vec::new(),
+            acp_env: BTreeMap::new(),
         });
 
         Self {
@@ -256,6 +292,24 @@ impl PersistedRuntimeConfig {
 
     pub(crate) fn active_deepseek_config(&self) -> DeepSeekConfig {
         let p = self.active_provider();
+        if p.protocol.is_acp() {
+            // Fall back to first non-ACP provider (if any) for auxiliary LLM tasks; main turns
+            // dispatch directly via `AcpSessionManager`.
+            if let Some(http_p) = self.providers.iter().find(|cand| !cand.protocol.is_acp()) {
+                let fallback_model = http_p
+                    .models
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "deepseek-reasoner".into());
+                return DeepSeekConfig::with_protocol(
+                    http_p.protocol,
+                    http_p.base_url.clone(),
+                    http_p.api_key.clone(),
+                    fallback_model,
+                )
+                .with_default_max_tokens(http_p.max_output_tokens);
+            }
+        }
         DeepSeekConfig::with_protocol(
             p.protocol,
             p.base_url.clone(),

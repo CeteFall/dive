@@ -1,9 +1,11 @@
+pub mod acp;
 pub mod config;
 pub mod ipc;
 mod local_ipc;
 mod rpc;
 pub mod worktree;
 
+pub use acp::AcpSessionManager;
 pub use config::{PersistedLlmConfig, PersistedRuntimeConfig, StoredProvider};
 pub use dive_llm::DeepSeekConfig;
 
@@ -80,6 +82,7 @@ pub struct WhaleDaemon {
     pub(crate) llm: RwLock<Arc<DeepSeekProvider>>,
     pub(crate) harness: RwLock<Arc<HarnessEngine>>,
     pub(crate) jobs: Arc<JobRegistry>,
+    pub(crate) acp_sessions: Arc<AcpSessionManager>,
     pub(crate) active_subagents:
         std::sync::Mutex<std::collections::HashMap<ThreadId, Arc<dive_harness::SubagentRegistry>>>,
     pub(crate) thread_locks:
@@ -135,6 +138,7 @@ pub(crate) fn build_agent_system_prompt(
          ## Parallelism & Workflow\n\
          - **Batch independent tool calls**: emit independent read-only calls—and independent `write_file`/`edit_file` calls targeting different files—together in the same step so they execute in parallel.\n\
          - **Subagents share the local workspace**: `subagent` workers share the exact same local workspace directory and files on disk (only their LLM context window is fresh and isolated), so files created or modified by `mode: \"workspace\"` workers are immediately visible to the parent and sibling workers. Multiple `subagent` calls in the same step execute concurrently; pass disjoint `files` ownership when delegating parallel `workspace` edits, or `run_in_background: true` to continue working while a worker runs.\n\
+         - **External ACP harnesses**: When asked to call or delegate work to another coding harness (`agy`, `pi`, `opencode`, `codex`, `claude`, or any custom ACP command), use the `acp_delegate` tool.\n\
          - **Stay concise and verification-driven**: prefer clean, modular changes verified against real build/test feedback; keep progress notes brief during iterative tool calls, then deliver a clear final answer once the user's goal is verified.",
     );
     if let Some(rules) = project_rules {
@@ -272,6 +276,7 @@ impl WhaleDaemon {
             llm: RwLock::new(llm),
             harness: RwLock::new(harness),
             jobs,
+            acp_sessions: Arc::new(AcpSessionManager::new()),
             active_subagents: std::sync::Mutex::new(std::collections::HashMap::new()),
             thread_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             worktree_root: config.worktree_root,
@@ -405,21 +410,14 @@ impl WhaleDaemon {
         preset_id: Option<String>,
         context_window: Option<u64>,
         max_output_tokens: Option<u32>,
+        acp_command: Option<String>,
+        acp_args: Vec<String>,
+        acp_env: BTreeMap<String, String>,
         make_active: bool,
     ) -> Result<RuntimeSettingsSnapshot, String> {
         let name = name.trim().to_string();
-        let base_url = base_url.trim().trim_end_matches('/').to_string();
         if name.is_empty() {
             return Err("provider name cannot be empty".into());
-        }
-        validate_http_url(&base_url)?;
-
-        let mut cleaned_models: Vec<String> = Vec::new();
-        for m in models {
-            let trimmed = m.trim();
-            if !trimmed.is_empty() && !cleaned_models.iter().any(|existing| existing == trimmed) {
-                cleaned_models.push(trimmed.to_string());
-            }
         }
 
         let normalized_preset_id = preset_id
@@ -428,6 +426,59 @@ impl WhaleDaemon {
         let preset_meta = normalized_preset_id
             .as_deref()
             .and_then(find_provider_preset);
+
+        let resolved_acp_command = if protocol.is_acp() {
+            let cmd = acp_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| preset_meta.as_ref().and_then(|p| p.acp_command.clone()));
+            if cmd.is_none() {
+                return Err("ACP harness command cannot be empty".into());
+            }
+            cmd
+        } else {
+            None
+        };
+        let resolved_acp_args = if protocol.is_acp() {
+            if acp_args.is_empty() && acp_command.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                preset_meta
+                    .as_ref()
+                    .map(|p| p.acp_args.clone())
+                    .unwrap_or_default()
+            } else {
+                acp_args
+            }
+        } else {
+            Vec::new()
+        };
+        let resolved_acp_env = if protocol.is_acp() {
+            acp_env
+        } else {
+            BTreeMap::new()
+        };
+
+        let base_url = if protocol.is_acp() {
+            let trimmed = base_url.trim();
+            if trimmed.is_empty() {
+                format!("acp://{}", resolved_acp_command.as_deref().unwrap_or("agent"))
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            let url = base_url.trim().trim_end_matches('/').to_string();
+            validate_http_url(&url)?;
+            url
+        };
+
+        let mut cleaned_models: Vec<String> = Vec::new();
+        for m in models {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && !cleaned_models.iter().any(|existing| existing == trimmed) {
+                cleaned_models.push(trimmed.to_string());
+            }
+        }
 
         let mut state = write_lock(&self.runtime_state);
         let existing_ids: Vec<String> = state.providers.iter().map(|p| p.id.clone()).collect();
@@ -445,6 +496,11 @@ impl WhaleDaemon {
 
         let context_window = context_window.filter(|&w| w >= 1024);
         let max_output_tokens = max_output_tokens.filter(|&m| m > 0);
+        let default_fallback_model = if protocol.is_acp() {
+            "default".to_string()
+        } else {
+            "deepseek-reasoner".to_string()
+        };
 
         let first_model =
             if let Some(existing) = state.providers.iter_mut().find(|p| p.id == target_id) {
@@ -453,6 +509,9 @@ impl WhaleDaemon {
                 existing.base_url = base_url;
                 existing.context_window = context_window;
                 existing.max_output_tokens = max_output_tokens;
+                existing.acp_command = resolved_acp_command;
+                existing.acp_args = resolved_acp_args;
+                existing.acp_env = resolved_acp_env;
                 if let Some(pid) = normalized_preset_id {
                     existing.preset_id = Some(pid);
                 }
@@ -466,7 +525,7 @@ impl WhaleDaemon {
                 } else if existing.models.is_empty() {
                     existing.models = preset_meta
                         .map(|p| p.default_models)
-                        .unwrap_or_else(|| vec!["deepseek-reasoner".into()]);
+                        .unwrap_or_else(|| vec![default_fallback_model]);
                 }
                 existing.models[0].clone()
             } else {
@@ -474,7 +533,7 @@ impl WhaleDaemon {
                     preset_meta
                         .as_ref()
                         .map(|p| p.default_models.clone())
-                        .unwrap_or_else(|| vec!["deepseek-reasoner".into()])
+                        .unwrap_or_else(|| vec![default_fallback_model])
                 } else {
                     cleaned_models
                 };
@@ -501,6 +560,9 @@ impl WhaleDaemon {
                     context_window,
                     max_output_tokens,
                     model_context_windows: BTreeMap::new(),
+                    acp_command: resolved_acp_command,
+                    acp_args: resolved_acp_args,
+                    acp_env: resolved_acp_env,
                 });
                 m0
             };
@@ -523,13 +585,62 @@ impl WhaleDaemon {
         Ok(self.apply_runtime_state(&state))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_provider_models(
         &self,
         provider_id: Option<String>,
         protocol: ProviderProtocol,
         base_url: String,
         api_key: Option<String>,
+        acp_command: Option<String>,
+        acp_args: Vec<String>,
+        acp_env: BTreeMap<String, String>,
     ) -> Result<Vec<String>, String> {
+        if protocol.is_acp() {
+            let (cmd, args, env) = if let Some(c) = acp_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                (c.to_string(), acp_args, acp_env)
+            } else if let Some(pid) = provider_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let st = read_lock(&self.runtime_state);
+                let Some(p) = st.providers.iter().find(|p| p.id == pid) else {
+                    return Err(format!("ACP provider `{pid}` not found"));
+                };
+                let c = p
+                    .acp_command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("ACP provider `{pid}` has no command configured"))?
+                    .to_string();
+                (c, p.acp_args.clone(), p.acp_env.clone())
+            } else {
+                return Err("ACP command is required to probe models".into());
+            };
+            let spec = dive_acp::AcpAgentSpec::new(cmd)
+                .with_args(args)
+                .with_env(env)
+                .with_cwd(self.worktree_root.clone());
+            let probe = dive_acp::AcpClient::probe(
+                &spec,
+                self.worktree_root.clone(),
+                Duration::from_secs(20),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let mut models = probe.models;
+            if models.is_empty() {
+                models.push("default".to_string());
+            }
+            return Ok(models);
+        }
+
         let base_url = base_url.trim().trim_end_matches('/').to_string();
         validate_http_url(&base_url)?;
 
@@ -1133,6 +1244,9 @@ mod tests {
                     preset_id: Some("openrouter".into()),
                     context_window: Some(200_000),
                     max_output_tokens: Some(32_768),
+                    acp_command: None,
+                    acp_args: vec![],
+                    acp_env: BTreeMap::new(),
                     make_active: true,
                 },
             )
@@ -1244,6 +1358,9 @@ mod tests {
                     preset_id: Some("anthropic".into()),
                     context_window: None,
                     max_output_tokens: None,
+                    acp_command: None,
+                    acp_args: vec![],
+                    acp_env: BTreeMap::new(),
                     make_active: true,
                 },
             )
@@ -1274,6 +1391,9 @@ mod tests {
                     preset_id: None,
                     context_window: None,
                     max_output_tokens: None,
+                    acp_command: None,
+                    acp_args: vec![],
+                    acp_env: BTreeMap::new(),
                     make_active: false,
                 },
             )
@@ -1305,6 +1425,9 @@ mod tests {
                     preset_id: None,
                     context_window: None,
                     max_output_tokens: None,
+                    acp_command: None,
+                    acp_args: vec![],
+                    acp_env: BTreeMap::new(),
                     make_active: false,
                 },
             )
@@ -1319,6 +1442,9 @@ mod tests {
                     protocol: ProviderProtocol::OpenAiCompatible,
                     base_url: custom_url,
                     api_key: None,
+                    acp_command: None,
+                    acp_args: vec![],
+                    acp_env: BTreeMap::new(),
                 },
             )
             .await;
@@ -1355,6 +1481,94 @@ mod tests {
         assert!(prompt.contains("multi_edit"));
         assert!(prompt.contains("subagent"));
         assert!(prompt.contains("run_in_background"));
+        assert!(prompt.contains("acp_delegate"));
         assert!(prompt.contains("Always run cargo test."));
+    }
+
+    #[tokio::test]
+    async fn persists_preset_and_custom_acp_providers_in_runtime_json() {
+        let dir = std::env::temp_dir().join(format!("dive-acp-prov-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime_path = dir.join("runtime.json");
+        let make_daemon = || test_daemon(dir.clone(), Some(runtime_path.clone()));
+        let daemon = make_daemon();
+
+        // Add built-in `opencode` ACP preset
+        let resp = daemon
+            .handle_local_ipc(
+                None,
+                LocalIpcRequest::UpsertProvider {
+                    id: String::new(),
+                    name: "OpenCode (ACP)".into(),
+                    protocol: ProviderProtocol::Acp,
+                    base_url: String::new(),
+                    api_key: None,
+                    models: vec![],
+                    preset_id: Some("opencode".into()),
+                    context_window: None,
+                    max_output_tokens: None,
+                    acp_command: None,
+                    acp_args: vec![],
+                    acp_env: BTreeMap::new(),
+                    make_active: true,
+                },
+            )
+            .await;
+        match resp {
+            LocalIpcResponse::RuntimeSettings(snap) => {
+                assert_eq!(snap.active_provider_id, "opencode");
+                let oc = snap.providers.iter().find(|p| p.id == "opencode").unwrap();
+                assert_eq!(oc.protocol, ProviderProtocol::Acp);
+                assert_eq!(oc.acp_command.as_deref(), Some("opencode"));
+                assert_eq!(oc.acp_args, vec!["acp".to_string()]);
+                assert_eq!(oc.models, vec!["default".to_string()]);
+            }
+            other => panic!("expected RuntimeSettings, got {other:?}"),
+        }
+
+        // Add an arbitrary custom ACP harness (e.g. npx adapter)
+        let resp = daemon
+            .handle_local_ipc(
+                None,
+                LocalIpcRequest::UpsertProvider {
+                    id: String::new(),
+                    name: "My Custom Harness".into(),
+                    protocol: ProviderProtocol::Acp,
+                    base_url: String::new(),
+                    api_key: None,
+                    models: vec!["fast".into()],
+                    preset_id: None,
+                    context_window: None,
+                    max_output_tokens: None,
+                    acp_command: Some("npx".into()),
+                    acp_args: vec!["-y".into(), "@example/custom-acp".into()],
+                    acp_env: BTreeMap::from([("FOO".into(), "bar".into())]),
+                    make_active: false,
+                },
+            )
+            .await;
+        assert!(matches!(resp, LocalIpcResponse::RuntimeSettings(_)));
+
+        // Reload from runtime.json and confirm ACP config survives restart
+        let reloaded = make_daemon();
+        let snap = reloaded.runtime_settings();
+        let custom = snap
+            .providers
+            .iter()
+            .find(|p| p.name == "My Custom Harness")
+            .unwrap();
+        assert_eq!(custom.protocol, ProviderProtocol::Acp);
+        assert_eq!(custom.acp_command.as_deref(), Some("npx"));
+        assert_eq!(
+            custom.acp_args,
+            vec!["-y".to_string(), "@example/custom-acp".to_string()]
+        );
+        assert_eq!(custom.acp_env.get("FOO").map(String::as_str), Some("bar"));
+
+        let resolved = (reloaded.configured_acp_agent_resolver())();
+        assert!(resolved.iter().any(|a| a.id == "opencode"));
+        assert!(resolved.iter().any(|a| a.name == "My Custom Harness"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -94,6 +94,9 @@ pub enum ProviderProtocol {
     OpenAiCompatible,
     /// Anthropic Messages API (`/messages`, `x-api-key` + `anthropic-version` headers).
     Anthropic,
+    /// Agent Client Protocol (ACP v1) over stdio JSON-RPC 2.0.
+    /// Connects Dive to external coding harnesses (agy, pi, opencode, codex, claude, custom).
+    Acp,
 }
 
 impl ProviderProtocol {
@@ -101,6 +104,7 @@ impl ProviderProtocol {
         match self {
             ProviderProtocol::OpenAiCompatible => "OpenAI Compatible",
             ProviderProtocol::Anthropic => "Anthropic Messages",
+            ProviderProtocol::Acp => "ACP Agent",
         }
     }
 
@@ -108,6 +112,7 @@ impl ProviderProtocol {
         match self {
             ProviderProtocol::OpenAiCompatible => "OpenAI API",
             ProviderProtocol::Anthropic => "Anthropic API",
+            ProviderProtocol::Acp => "ACP",
         }
     }
 
@@ -119,12 +124,20 @@ impl ProviderProtocol {
             ProviderProtocol::Anthropic => {
                 "POST /messages with x-api-key header and native extended thinking blocks."
             }
+            ProviderProtocol::Acp => {
+                "Agent Client Protocol (ACP v1) over stdio JSON-RPC 2.0 (agy, pi, opencode, codex, claude, or any custom harness)."
+            }
         }
     }
 
-    pub const ALL: [ProviderProtocol; 2] = [
+    pub fn is_acp(self) -> bool {
+        matches!(self, ProviderProtocol::Acp)
+    }
+
+    pub const ALL: [ProviderProtocol; 3] = [
         ProviderProtocol::OpenAiCompatible,
         ProviderProtocol::Anthropic,
+        ProviderProtocol::Acp,
     ];
 }
 
@@ -135,6 +148,7 @@ pub enum ProviderCategory {
     Cloud,
     Gateway,
     Local,
+    Acp,
 }
 
 impl ProviderCategory {
@@ -143,17 +157,19 @@ impl ProviderCategory {
             ProviderCategory::Cloud => "Cloud APIs",
             ProviderCategory::Gateway => "Gateways & Fast",
             ProviderCategory::Local => "Local / Self-Hosted",
+            ProviderCategory::Acp => "ACP Harnesses",
         }
     }
 
-    pub const ALL: [ProviderCategory; 3] = [
+    pub const ALL: [ProviderCategory; 4] = [
         ProviderCategory::Cloud,
         ProviderCategory::Gateway,
         ProviderCategory::Local,
+        ProviderCategory::Acp,
     ];
 }
 
-/// Built-in metadata template for a commonly used model provider.
+/// Built-in metadata template for a commonly used model provider or ACP harness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderPreset {
     pub id: String,
@@ -167,6 +183,12 @@ pub struct ProviderPreset {
     pub requires_api_key: bool,
     pub default_models: Vec<String>,
     pub api_key_placeholder: String,
+    /// Executable command for ACP harness presets (`protocol == ProviderProtocol::Acp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_command: Option<String>,
+    /// Default CLI arguments passed when launching an ACP harness subprocess.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_args: Vec<String>,
 }
 
 /// Curated catalog of commonly used model providers (cloud, gateways, and local runtimes).
@@ -183,6 +205,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
             requires_api_key: true,
             default_models: vec!["deepseek-reasoner".into(), "deepseek-chat".into()],
             api_key_placeholder: "sk-... (or set DEEPSEEK_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "openai".into(),
@@ -200,6 +224,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
                 "o3".into(),
             ],
             api_key_placeholder: "sk-... (or set OPENAI_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "anthropic".into(),
@@ -216,6 +242,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
                 "claude-haiku-4-5".into(),
             ],
             api_key_placeholder: "sk-ant-... (or set ANTHROPIC_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "gemini".into(),
@@ -228,6 +256,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
             requires_api_key: true,
             default_models: vec!["gemini-2.5-pro".into(), "gemini-2.5-flash".into()],
             api_key_placeholder: "AIza... (or set GEMINI_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "xai".into(),
@@ -240,6 +270,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
             requires_api_key: true,
             default_models: vec!["grok-3".into(), "grok-3-mini".into()],
             api_key_placeholder: "xai-... (or set XAI_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "moonshot".into(),
@@ -256,6 +288,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
                 "moonshot-v1-128k".into(),
             ],
             api_key_placeholder: "sk-... (or set MOONSHOT_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "zhipu".into(),
@@ -268,6 +302,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
             requires_api_key: true,
             default_models: vec!["glm-4.5".into(), "glm-4.5-air".into()],
             api_key_placeholder: "API key (or set ZHIPU_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "dashscope".into(),
@@ -284,6 +320,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
                 "qwen-max".into(),
             ],
             api_key_placeholder: "sk-... (or set DASHSCOPE_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "openrouter".into(),
@@ -301,6 +339,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
                 "google/gemini-2.5-pro".into(),
             ],
             api_key_placeholder: "sk-or-... (or set OPENROUTER_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "groq".into(),
@@ -317,6 +357,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
                 "deepseek-r1-distill-llama-70b".into(),
             ],
             api_key_placeholder: "gsk_... (or set GROQ_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "siliconflow".into(),
@@ -333,6 +375,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
                 "Qwen/Qwen2.5-Coder-32B-Instruct".into(),
             ],
             api_key_placeholder: "sk-... (or set SILICONFLOW_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "ollama".into(),
@@ -349,6 +393,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
                 "llama3.3".into(),
             ],
             api_key_placeholder: "Optional (Ollama usually needs no API key)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "lmstudio".into(),
@@ -361,6 +407,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
             requires_api_key: false,
             default_models: vec!["local-model".into()],
             api_key_placeholder: "Optional (LM Studio needs no API key)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "vllm".into(),
@@ -373,6 +421,8 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
             requires_api_key: false,
             default_models: vec!["deepseek-ai/DeepSeek-R1-Distill-Qwen-32B".into()],
             api_key_placeholder: "Optional bearer token (if configured on server)".into(),
+            acp_command: None,
+            acp_args: vec![],
         },
         ProviderPreset {
             id: "litellm".into(),
@@ -385,6 +435,107 @@ pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
             requires_api_key: false,
             default_models: vec!["deepseek-reasoner".into()],
             api_key_placeholder: "sk-... (optional virtual key / LITELLM_API_KEY)".into(),
+            acp_command: None,
+            acp_args: vec![],
+        },
+        // ── Built-in ACP External Harnesses ─────────────────────────────────
+        ProviderPreset {
+            id: "agy".into(),
+            name: "Antigravity (ACP)".into(),
+            description: "Google Antigravity CLI over ACP (`agy acp`)".into(),
+            category: ProviderCategory::Acp,
+            protocol: ProviderProtocol::Acp,
+            base_url: "acp://agy".into(),
+            env_var: None,
+            requires_api_key: false,
+            default_models: vec!["default".into()],
+            api_key_placeholder: "Uses local `agy` authentication".into(),
+            acp_command: Some("agy".into()),
+            acp_args: vec!["acp".into()],
+        },
+        ProviderPreset {
+            id: "pi".into(),
+            name: "Pi (ACP)".into(),
+            description: "Pi coding agent via ACP adapter (`pi-acp` or `npx -y @spacering/pi-acp`)".into(),
+            category: ProviderCategory::Acp,
+            protocol: ProviderProtocol::Acp,
+            base_url: "acp://pi-acp".into(),
+            env_var: None,
+            requires_api_key: false,
+            default_models: vec!["default".into()],
+            api_key_placeholder: "Uses local Pi configuration".into(),
+            acp_command: Some("pi-acp".into()),
+            acp_args: vec![],
+        },
+        ProviderPreset {
+            id: "opencode".into(),
+            name: "OpenCode (ACP)".into(),
+            description: "OpenCode native stdio ACP server (`opencode acp`)".into(),
+            category: ProviderCategory::Acp,
+            protocol: ProviderProtocol::Acp,
+            base_url: "acp://opencode".into(),
+            env_var: None,
+            requires_api_key: false,
+            default_models: vec!["default".into()],
+            api_key_placeholder: "Uses local OpenCode provider config".into(),
+            acp_command: Some("opencode".into()),
+            acp_args: vec!["acp".into()],
+        },
+        ProviderPreset {
+            id: "codex".into(),
+            name: "Codex (ACP)".into(),
+            description: "OpenAI Codex via ACP (`codex-acp` or `npx -y @agentclientprotocol/codex-acp`)".into(),
+            category: ProviderCategory::Acp,
+            protocol: ProviderProtocol::Acp,
+            base_url: "acp://codex-acp".into(),
+            env_var: Some("OPENAI_API_KEY".into()),
+            requires_api_key: false,
+            default_models: vec!["default".into()],
+            api_key_placeholder: "Uses Codex CLI auth or OPENAI_API_KEY".into(),
+            acp_command: Some("codex-acp".into()),
+            acp_args: vec![],
+        },
+        ProviderPreset {
+            id: "claude".into(),
+            name: "Claude Code (ACP)".into(),
+            description: "Claude Code via ACP (`claude-code-acp` or `npx -y @zed-industries/claude-code-acp`)".into(),
+            category: ProviderCategory::Acp,
+            protocol: ProviderProtocol::Acp,
+            base_url: "acp://claude-code-acp".into(),
+            env_var: Some("ANTHROPIC_API_KEY".into()),
+            requires_api_key: false,
+            default_models: vec!["default".into()],
+            api_key_placeholder: "Uses Claude Code login or ANTHROPIC_API_KEY".into(),
+            acp_command: Some("claude-code-acp".into()),
+            acp_args: vec![],
+        },
+        ProviderPreset {
+            id: "gemini-acp".into(),
+            name: "Gemini CLI (ACP)".into(),
+            description: "Google Gemini CLI over ACP (`gemini --experimental-acp`)".into(),
+            category: ProviderCategory::Acp,
+            protocol: ProviderProtocol::Acp,
+            base_url: "acp://gemini".into(),
+            env_var: Some("GEMINI_API_KEY".into()),
+            requires_api_key: false,
+            default_models: vec!["default".into()],
+            api_key_placeholder: "Uses Gemini CLI auth or GEMINI_API_KEY".into(),
+            acp_command: Some("gemini".into()),
+            acp_args: vec!["--experimental-acp".into()],
+        },
+        ProviderPreset {
+            id: "dive-acp".into(),
+            name: "Dive (ACP)".into(),
+            description: "Federate or nest another Dive harness over ACP (`dive acp`)".into(),
+            category: ProviderCategory::Acp,
+            protocol: ProviderProtocol::Acp,
+            base_url: "acp://dive".into(),
+            env_var: None,
+            requires_api_key: false,
+            default_models: vec!["default".into()],
+            api_key_placeholder: "Uses target Dive runtime config".into(),
+            acp_command: Some("dive".into()),
+            acp_args: vec!["acp".into()],
         },
     ]
 }
@@ -465,6 +616,80 @@ pub struct ProviderProfile {
     /// Optional per-model context window overrides (populated from `/models` metadata or manual config).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_context_windows: BTreeMap<String, u64>,
+    /// Executable command for ACP harness providers (`protocol == ProviderProtocol::Acp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_command: Option<String>,
+    /// CLI arguments passed to the ACP harness subprocess.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_args: Vec<String>,
+    /// Optional non-empty environment overrides for the ACP harness subprocess (values masked in public views if needed).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acp_env: BTreeMap<String, String>,
+}
+
+/// Split a shell-like argument string into individual argv tokens (supports single/double quotes and backslash escapes).
+pub fn split_cli_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut has_token = false;
+
+    for ch in raw.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            has_token = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            has_token = true;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escape = true,
+                _ => cur.push(ch),
+            }
+            has_token = true;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escape = true;
+                has_token = true;
+            }
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            _ => {
+                cur.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
 }
 
 impl ProviderProfile {
@@ -516,12 +741,20 @@ mod tests {
         for p in &presets {
             assert!(ids.insert(p.id.clone()), "duplicate preset id: {}", p.id);
             assert!(!p.name.trim().is_empty());
-            assert!(
-                p.base_url.starts_with("http://") || p.base_url.starts_with("https://"),
-                "invalid base_url for {}: {}",
-                p.id,
-                p.base_url
-            );
+            if p.protocol.is_acp() {
+                assert!(
+                    p.acp_command.as_deref().is_some_and(|c| !c.trim().is_empty()),
+                    "ACP preset {} missing acp_command",
+                    p.id
+                );
+            } else {
+                assert!(
+                    p.base_url.starts_with("http://") || p.base_url.starts_with("https://"),
+                    "invalid base_url for {}: {}",
+                    p.id,
+                    p.base_url
+                );
+            }
             assert!(
                 !p.default_models.is_empty(),
                 "preset {} missing default models",
@@ -532,6 +765,11 @@ mod tests {
         assert_eq!(anthropic.protocol, ProviderProtocol::Anthropic);
         let openai = find_provider_preset("openai").unwrap();
         assert_eq!(openai.protocol, ProviderProtocol::OpenAiCompatible);
+        for acp_id in ["agy", "pi", "opencode", "codex", "claude", "gemini-acp", "dive-acp"] {
+            let preset = find_provider_preset(acp_id).unwrap();
+            assert_eq!(preset.protocol, ProviderProtocol::Acp);
+            assert_eq!(preset.category, ProviderCategory::Acp);
+        }
     }
 
     #[test]
@@ -573,6 +811,9 @@ mod tests {
             context_window: Some(512_000),
             max_output_tokens: Some(65_536),
             model_context_windows: BTreeMap::from([("m-large".into(), 1_048_576)]),
+            acp_command: None,
+            acp_args: vec![],
+            acp_env: BTreeMap::new(),
         };
         // Per-model override > provider override > heuristic fallback.
         assert_eq!(p.resolve_context_window("m-large"), 1_048_576);
@@ -581,5 +822,14 @@ mod tests {
         assert_eq!(p.resolve_context_window("m-other"), 128_000);
         assert_eq!(p.resolve_context_window("claude-opus-4-7"), 200_000);
         assert_eq!(p.resolve_context_window("gemini-2.5-pro"), 1_000_000);
+    }
+
+    #[test]
+    fn split_cli_args_handles_quotes_and_escapes() {
+        assert_eq!(
+            split_cli_args(r#"acp --model "gpt 5" --flag 'hello world' escaped\ arg"#),
+            vec!["acp", "--model", "gpt 5", "--flag", "hello world", "escaped arg"]
+        );
+        assert!(split_cli_args("   ").is_empty());
     }
 }

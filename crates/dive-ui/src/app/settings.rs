@@ -1485,7 +1485,9 @@ impl DiveApp {
                 );
             }
 
-            let (key_lbl, key_col) = if p.has_api_key {
+            let (key_lbl, key_col) = if p.protocol.is_acp() {
+                ("ACP stdio", theme.accent)
+            } else if p.has_api_key {
                 ("Key saved", theme.success)
             } else if is_local {
                 ("Local", theme.accent)
@@ -1547,6 +1549,13 @@ impl DiveApp {
                                         .when(p.protocol == ProviderProtocol::Anthropic, |el| {
                                             el.child(badge(
                                                 "Anthropic API",
+                                                theme.accent_surface,
+                                                theme.accent,
+                                            ))
+                                        })
+                                        .when(p.protocol == ProviderProtocol::Acp, |el| {
+                                            el.child(badge(
+                                                "ACP",
                                                 theme.accent_surface,
                                                 theme.accent,
                                             ))
@@ -1640,7 +1649,16 @@ impl DiveApp {
                                 .truncate()
                                 .text_size(px(11.0))
                                 .text_color(rgb(theme.text_muted))
-                                .child(p.base_url.clone()),
+                                .child(if p.protocol.is_acp() {
+                                    let cmd = p.acp_command.as_deref().unwrap_or("(unset)");
+                                    if p.acp_args.is_empty() {
+                                        format!("$ {cmd}")
+                                    } else {
+                                        format!("$ {cmd} {}", p.acp_args.join(" "))
+                                    }
+                                } else {
+                                    p.base_url.clone()
+                                }),
                         )
                         .child(model_chips),
                 );
@@ -1733,6 +1751,16 @@ impl DiveApp {
                                                             theme.accent,
                                                         ))
                                                     },
+                                                )
+                                                .when(
+                                                    preset.protocol == ProviderProtocol::Acp,
+                                                    |el| {
+                                                        el.child(badge(
+                                                            "ACP",
+                                                            theme.accent_surface,
+                                                            theme.accent,
+                                                        ))
+                                                    },
                                                 ),
                                         )
                                         .child(if added {
@@ -1816,7 +1844,7 @@ impl DiveApp {
                                         .truncate()
                                         .text_size(px(10.5))
                                         .text_color(rgb(theme.text_muted))
-                                        .child("Any OpenAI-compatible or Anthropic URL"),
+                                        .child("Any OpenAI, Anthropic, or ACP harness"),
                                 ),
                         );
                     }
@@ -2002,34 +2030,64 @@ impl DiveApp {
                             .child(div().text_size(px(10.5)).text_color(rgb(theme.text_muted)).child(self.editing_provider_protocol.description())),
                     )
                     .child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(theme.text_muted)).child("Provider Name")).child(self.provider_name_input.clone()))
-                    .child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(theme.text_muted)).child("Base URL")).child(self.base_url_input.clone()))
-                    .child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(theme.text_muted)).child("API Key")).child(self.api_key_input.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2p5()
+                    .when(self.editing_provider_protocol.is_acp(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(rgb(theme.text_muted)).child("ACP Command"))
+                                        .child(self.acp_command_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Arguments (optional)"))
+                                        .child(self.acp_args_input.clone()),
+                                ),
+                        )
+                    })
+                    .when(!self.editing_provider_protocol.is_acp(), |el| {
+                        el.child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(theme.text_muted)).child("Base URL")).child(self.base_url_input.clone()))
+                            .child(div().flex().flex_col().gap_1().child(div().text_xs().text_color(rgb(theme.text_muted)).child("API Key")).child(self.api_key_input.clone()))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
                                     .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Context Window"))
-                                    .child(self.context_window_input.clone()),
+                                    .flex_row()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Context Window"))
+                                            .child(self.context_window_input.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Max Output Tokens"))
+                                            .child(self.max_output_tokens_input.clone()),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Max Output Tokens"))
-                                    .child(self.max_output_tokens_input.clone()),
-                            ),
-                    )
+                    })
                     .child(
                         div()
                             .flex()
@@ -2042,7 +2100,11 @@ impl DiveApp {
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child("Models (comma-separated)"))
+                                    .child(div().text_xs().text_color(rgb(theme.text_muted)).child(if self.editing_provider_protocol.is_acp() {
+                                        "Models / Modes (optional, comma-separated)"
+                                    } else {
+                                        "Models (comma-separated)"
+                                    }))
                                     .child(
                                         div()
                                             .id("fetch-provider-models-btn")
@@ -2062,7 +2124,13 @@ impl DiveApp {
                                             .text_color(if fetching { rgb(theme.accent) } else { rgb(theme.text_secondary) })
                                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.fetch_provider_models_for_form(cx)))
                                             .child(if fetching { icon_rotated(Icon::Loader, 11.5, theme.accent, spin_rad) } else { icon(Icon::RefreshCw, 11.5, theme.text_muted) })
-                                            .child(if fetching { "Fetching..." } else { "Fetch Models" }),
+                                            .child(if fetching {
+                                                if self.editing_provider_protocol.is_acp() { "Probing..." } else { "Fetching..." }
+                                            } else if self.editing_provider_protocol.is_acp() {
+                                                "Probe ACP"
+                                            } else {
+                                                "Fetch Models"
+                                            }),
                                     ),
                             )
                             .child(self.model_input.clone())

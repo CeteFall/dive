@@ -225,7 +225,7 @@ impl DeepSeekProvider {
                     format!("{stripped}/files")
                 }
             }
-            ProviderProtocol::OpenAiCompatible => {
+            ProviderProtocol::OpenAiCompatible | ProviderProtocol::Acp => {
                 if !has_url_path(stripped) {
                     format!("{stripped}/v1/files")
                 } else {
@@ -254,7 +254,7 @@ impl DeepSeekProvider {
         let boundary = format!("----dive-file-{key:016x}");
         let extra_fields: &[(&str, &str)] = match self.config.protocol {
             ProviderProtocol::OpenAiCompatible => &[("purpose", "user_data")],
-            ProviderProtocol::Anthropic => &[],
+            ProviderProtocol::Anthropic | ProviderProtocol::Acp => &[],
         };
         let body = build_multipart_upload(
             &boundary,
@@ -351,6 +351,7 @@ impl DeepSeekProvider {
                     req = req.header("x-api-key", key);
                 }
             }
+            ProviderProtocol::Acp => {}
         }
         req
     }
@@ -842,10 +843,17 @@ impl DeepSeekProvider {
         req: &CompletionRequest,
         stream: bool,
     ) -> Result<reqwest::Response, LlmError> {
+        if self.config.protocol == ProviderProtocol::Acp {
+            return Err(LlmError::Api {
+                status: 400,
+                body: "ACP providers execute via dive-acp stdio JSON-RPC, not HTTP completions"
+                    .into(),
+            });
+        }
         let prepared = self.prepare_request_files(req).await;
         let uses_file_ids = request_uses_file_ids(&prepared);
         let build = |r: &CompletionRequest| match self.config.protocol {
-            ProviderProtocol::OpenAiCompatible => (
+            ProviderProtocol::OpenAiCompatible | ProviderProtocol::Acp => (
                 self.openai_chat_completions_url(),
                 self.build_payload(r, stream),
             ),
@@ -901,6 +909,11 @@ impl DeepSeekProvider {
                 drain_sse_stream(resp, |line| acc.feed_sse_line(line), &mut on_delta).await?;
                 Ok(acc.finish())
             }
+            ProviderProtocol::Acp => Err(LlmError::Api {
+                status: 400,
+                body: "ACP providers execute via dive-acp stdio JSON-RPC, not HTTP completions"
+                    .into(),
+            }),
         }
     }
 
@@ -1589,6 +1602,11 @@ impl ModelProvider for DeepSeekProvider {
         match self.config.protocol {
             ProviderProtocol::OpenAiCompatible => self.complete_openai(req).await,
             ProviderProtocol::Anthropic => self.complete_anthropic(req).await,
+            ProviderProtocol::Acp => Err(LlmError::Api {
+                status: 400,
+                body: "ACP providers execute via dive-acp stdio JSON-RPC, not HTTP completions"
+                    .into(),
+            }),
         }
     }
 

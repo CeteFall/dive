@@ -2241,6 +2241,12 @@ impl DiveApp {
             .unwrap_or_default();
         self.max_output_tokens_input
             .update(cx, |i, cx| i.set_text_silent(mo_text, cx));
+        let acp_cmd = p.acp_command.clone().unwrap_or_default();
+        self.acp_command_input
+            .update(cx, |i, cx| i.set_text_silent(acp_cmd, cx));
+        let acp_args_text = p.acp_args.join(" ");
+        self.acp_args_input
+            .update(cx, |i, cx| i.set_text_silent(acp_args_text, cx));
         let ph = Self::key_placeholder_for(p);
         self.api_key_input.update(cx, |i, cx| {
             i.set_text_silent(String::new(), cx);
@@ -2273,6 +2279,12 @@ impl DiveApp {
             .unwrap_or_default();
         self.max_output_tokens_input
             .update(cx, |i, cx| i.set_text(mo_text, w, cx));
+        let acp_cmd = p.acp_command.clone().unwrap_or_default();
+        self.acp_command_input
+            .update(cx, |i, cx| i.set_text(acp_cmd, w, cx));
+        let acp_args_text = p.acp_args.join(" ");
+        self.acp_args_input
+            .update(cx, |i, cx| i.set_text(acp_args_text, w, cx));
         let ph = Self::key_placeholder_for(p);
         self.api_key_input.update(cx, |i, cx| {
             i.clear(w, cx);
@@ -2316,7 +2328,15 @@ impl DiveApp {
         self.context_window_input.update(cx, |i, cx| i.clear(w, cx));
         self.max_output_tokens_input
             .update(cx, |i, cx| i.clear(w, cx));
-        if preset.requires_api_key {
+        let acp_cmd = preset.acp_command.clone().unwrap_or_default();
+        self.acp_command_input
+            .update(cx, |i, cx| i.set_text(acp_cmd, w, cx));
+        let acp_args = preset.acp_args.join(" ");
+        self.acp_args_input
+            .update(cx, |i, cx| i.set_text(acp_args, w, cx));
+        if preset.protocol.is_acp() {
+            w.focus(&self.acp_command_input.focus_handle(cx), cx);
+        } else if preset.requires_api_key {
             w.focus(&self.api_key_input.focus_handle(cx), cx);
         } else {
             w.focus(&self.base_url_input.focus_handle(cx), cx);
@@ -2342,6 +2362,14 @@ impl DiveApp {
             (&self.api_key_input, "sk-... (optional for local endpoints)"),
             (&self.context_window_input, "Auto (e.g. 1M, 200k, 1048576)"),
             (&self.max_output_tokens_input, "Auto (e.g. 65536, 16k)"),
+            (
+                &self.acp_command_input,
+                "e.g. opencode, agy, pi-acp, codex-acp, claude-code-acp",
+            ),
+            (
+                &self.acp_args_input,
+                "Optional args (e.g. acp or -y @agentclientprotocol/codex-acp)",
+            ),
         ] {
             input.update(cx, |i, cx| {
                 i.clear(w, cx);
@@ -2361,9 +2389,14 @@ impl DiveApp {
         let ph = match protocol {
             ProviderProtocol::OpenAiCompatible => "https://api.example.com/v1",
             ProviderProtocol::Anthropic => "https://api.anthropic.com/v1",
+            ProviderProtocol::Acp => "acp://agent",
         };
         self.base_url_input
             .update(cx, |i, cx| i.set_placeholder(ph, cx));
+        if protocol.is_acp() && self.model_input.read(cx).text().trim().is_empty() {
+            self.model_input
+                .update(cx, |i, cx| i.set_text_silent("default".to_string(), cx));
+        }
         cx.notify();
     }
 
@@ -2371,8 +2404,15 @@ impl DiveApp {
         if self.fetching_provider_models {
             return;
         }
+        let is_acp = self.editing_provider_protocol.is_acp();
+        let acp_cmd = self.acp_command_input.read(cx).text().trim().to_string();
+        let acp_args = dive_proto::split_cli_args(self.acp_args_input.read(cx).text().trim());
         let base_url = self.base_url_input.read(cx).text().trim().to_string();
-        if base_url.is_empty() {
+        if is_acp && acp_cmd.is_empty() {
+            self.show_toast("Enter an ACP Command before probing.", true, cx);
+            return;
+        }
+        if !is_acp && base_url.is_empty() {
             self.show_toast("Enter a Base URL before fetching models.", true, cx);
             return;
         }
@@ -2383,6 +2423,9 @@ impl DiveApp {
             protocol: self.editing_provider_protocol,
             base_url,
             api_key,
+            acp_command: is_acp.then_some(acp_cmd),
+            acp_args: if is_acp { acp_args } else { Vec::new() },
+            acp_env: std::collections::BTreeMap::new(),
         };
         self.fetching_provider_models = true;
         self.ensure_anim_loop(cx);
@@ -2683,7 +2726,23 @@ impl DiveApp {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        if name.is_empty() || base_url.is_empty() || models.is_empty() {
+        let is_acp = self.editing_provider_protocol.is_acp();
+        let acp_cmd = self.acp_command_input.read(cx).text().trim().to_string();
+        let acp_args = dive_proto::split_cli_args(self.acp_args_input.read(cx).text().trim());
+        let mut models = models;
+        if is_acp {
+            if name.is_empty() || acp_cmd.is_empty() {
+                self.show_toast(
+                    "Provider name and ACP Command are required.",
+                    true,
+                    cx,
+                );
+                return;
+            }
+            if models.is_empty() {
+                models.push("default".to_string());
+            }
+        } else if name.is_empty() || base_url.is_empty() || models.is_empty() {
             self.show_toast(
                 "Provider name, Base URL, and at least one model are required.",
                 true,
@@ -2691,8 +2750,13 @@ impl DiveApp {
             );
             return;
         }
+        let effective_base_url = if is_acp {
+            format!("acp://{acp_cmd}")
+        } else {
+            base_url
+        };
         let cw_raw = self.context_window_input.read(cx).text().trim().to_string();
-        let context_window = if cw_raw.is_empty() {
+        let context_window = if is_acp || cw_raw.is_empty() {
             None
         } else {
             let Some(val) = dive_proto::parse_token_count_shorthand(&cw_raw) else {
@@ -2715,7 +2779,7 @@ impl DiveApp {
             .text()
             .trim()
             .to_string();
-        let max_output_tokens = if mo_raw.is_empty() {
+        let max_output_tokens = if is_acp || mo_raw.is_empty() {
             None
         } else {
             let Some(val) = dive_proto::parse_token_count_shorthand(&mo_raw)
@@ -2736,12 +2800,15 @@ impl DiveApp {
             id: self.editing_provider_id.clone().unwrap_or_default(),
             name,
             protocol: self.editing_provider_protocol,
-            base_url,
-            api_key,
+            base_url: effective_base_url,
+            api_key: if is_acp { None } else { api_key },
             models,
             preset_id: self.editing_provider_preset_id.clone(),
             context_window,
             max_output_tokens,
+            acp_command: is_acp.then_some(acp_cmd),
+            acp_args: if is_acp { acp_args } else { Vec::new() },
+            acp_env: std::collections::BTreeMap::new(),
             make_active: true,
         };
         self.spawn_ipc(

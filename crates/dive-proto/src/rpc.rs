@@ -267,6 +267,12 @@ pub enum LocalIpcRequest {
         context_window: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_output_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_command: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        acp_args: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        acp_env: std::collections::BTreeMap<String, String>,
         make_active: bool,
     },
     DeleteProvider {
@@ -280,6 +286,12 @@ pub enum LocalIpcRequest {
         base_url: String,
         #[serde(default)]
         api_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_command: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        acp_args: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        acp_env: std::collections::BTreeMap<String, String>,
     },
     SelectProject {
         /// `None` switches to "No Project" mode.

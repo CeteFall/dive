@@ -1,7 +1,7 @@
 use crate::{WhaleDaemon, read_lock, write_lock};
 use dive_harness::{
-    CancelSignal, HarnessEngine, ToolRegistry, register_default_tools_with_jobs,
-    register_subagent_tool, register_web_tools,
+    CancelSignal, HarnessEngine, ToolRegistry, register_acp_delegate_tool,
+    register_default_tools_with_jobs, register_subagent_tool, register_web_tools,
 };
 use dive_llm::{CompletionRequest, ModelProvider};
 use dive_net::WhaleNetwork;
@@ -156,7 +156,7 @@ impl WhaleDaemon {
             sandbox_mode,
             effort,
             active_model,
-            active_provider_name,
+            active_provider,
             active_context_window,
             active_max_output_tokens,
         ) = {
@@ -165,11 +165,12 @@ impl WhaleDaemon {
                 st.sandbox_mode,
                 st.reasoning_effort,
                 st.active_model.clone(),
-                st.active_provider().name.clone(),
+                st.active_provider().clone(),
                 st.active_context_window(),
                 st.active_max_output_tokens(),
             )
         };
+        let active_provider_name = active_provider.name.clone();
         self.set_local_activity(
             WhaleActivity::DeepThinking,
             Some(format!("{active_provider_name} reasoning...")),
@@ -178,6 +179,51 @@ impl WhaleDaemon {
         let thread_worktree = thread_summary
             .and_then(|s| s.worktree)
             .filter(|w| !w.trim().is_empty());
+
+        // If the active provider speaks ACP (e.g. agy, pi, opencode, codex, claude, custom),
+        // dispatch the turn directly through `AcpSessionManager` over stdio JSON-RPC 2.0.
+        if active_provider.protocol.is_acp() {
+            let cwd = thread_worktree
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.worktree_root.clone());
+            let thread_lock = self.thread_turn_lock(thread_id);
+            let _turn_guard = if let Some(sig) = cancel.as_ref() {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => return Err("turn cancelled".into()),
+                    g = thread_lock.lock() => g,
+                }
+            } else {
+                thread_lock.lock().await
+            };
+
+            let res = self
+                .acp_sessions
+                .run_turn(
+                    self.store.clone(),
+                    self.whale_id(),
+                    thread_id,
+                    &active_provider,
+                    &active_model,
+                    cwd,
+                    sandbox_mode,
+                    prompt,
+                    images,
+                    files,
+                    tx,
+                    cancel,
+                )
+                .await;
+            self.set_local_activity(WhaleActivity::Idle, Some("Ready".into()));
+            if let Some(handle) = title_task {
+                if res.is_ok() {
+                    let _ = handle.await;
+                } else {
+                    handle.abort();
+                }
+            }
+            return res;
+        }
 
         let (policy, harness) = if let Some(wt_path) = thread_worktree {
             let root = PathBuf::from(wt_path);
@@ -192,6 +238,7 @@ impl WhaleDaemon {
             let mut registry = ToolRegistry::new();
             register_default_tools_with_jobs(&mut registry, self.jobs.clone());
             register_web_tools(&mut registry, llm.clone());
+            register_acp_delegate_tool(&mut registry, self.configured_acp_agent_resolver());
             let subagents = register_subagent_tool(
                 &mut registry,
                 llm.clone(),
@@ -529,6 +576,7 @@ impl WhaleDaemon {
                         }
                     }
                 }
+                self.acp_sessions.evict_thread(thread_id).await;
                 self.run_store(move |s| s.delete_thread(thread_id))
                     .await
                     .map_or_else(store_err, |()| LocalIpcResponse::Ok)
@@ -652,9 +700,15 @@ impl WhaleDaemon {
                 preset_id,
                 context_window,
                 max_output_tokens,
+                acp_command,
+                acp_args,
+                acp_env,
                 make_active,
-            } => self
-                .upsert_provider(
+            } => {
+                if !id.trim().is_empty() {
+                    self.acp_sessions.evict_provider(id.trim()).await;
+                }
+                self.upsert_provider(
                     id,
                     name,
                     protocol,
@@ -664,23 +718,41 @@ impl WhaleDaemon {
                     preset_id,
                     context_window,
                     max_output_tokens,
+                    acp_command,
+                    acp_args,
+                    acp_env,
                     make_active,
                 )
                 .map_or_else(
                     |m| err_resp("PROVIDER_ERROR", m),
                     LocalIpcResponse::RuntimeSettings,
-                ),
-            LocalIpcRequest::DeleteProvider { id } => self.delete_provider(&id).map_or_else(
-                |m| err_resp("PROVIDER_ERROR", m),
-                LocalIpcResponse::RuntimeSettings,
-            ),
+                )
+            }
+            LocalIpcRequest::DeleteProvider { id } => {
+                self.acp_sessions.evict_provider(&id).await;
+                self.delete_provider(&id).map_or_else(
+                    |m| err_resp("PROVIDER_ERROR", m),
+                    LocalIpcResponse::RuntimeSettings,
+                )
+            }
             LocalIpcRequest::FetchProviderModels {
                 provider_id,
                 protocol,
                 base_url,
                 api_key,
+                acp_command,
+                acp_args,
+                acp_env,
             } => self
-                .fetch_provider_models(provider_id, protocol, base_url, api_key)
+                .fetch_provider_models(
+                    provider_id,
+                    protocol,
+                    base_url,
+                    api_key,
+                    acp_command,
+                    acp_args,
+                    acp_env,
+                )
                 .await
                 .map_or_else(
                     |m| err_resp("PROVIDER_FETCH_ERROR", m),
@@ -800,7 +872,7 @@ where
         .map_err(|e| format!("worktree task panicked: {e}"))?
 }
 
-fn load_project_rules(root: &std::path::Path) -> Option<String> {
+pub(crate) fn load_project_rules(root: &std::path::Path) -> Option<String> {
     for rel in ["AGENTS.md", ".dive/rules.md", "CLAUDE.md"] {
         let p = root.join(rel);
         if let Ok(raw) = std::fs::read_to_string(&p) {

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+dive-acp.workspace = true
 dive-llm.workspace = true
 dive-proto.workspace = true
 dive-sandbox.workspace = true
@@ -16,6 +17,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-uuid.workspace = true

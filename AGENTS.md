@@ -25,6 +25,7 @@
   - `dive-sandbox`: Execution isolation (`SandboxRunner` trait, symlink-safe worktree path confinement, env secret scrubbing, `LocalProcessSandbox`).
   - `dive-llm`: Multi-protocol model provider (OpenAI/DeepSeek + Anthropic Messages, `reasoning_content` management, prefix-cache stabilization, tool-call JSON repair, SSE streaming).
   - `dive-store`: SQLite WAL append-only event log, thread lifecycle, audit trail.
+  - `dive-acp`: Bidirectional Agent Client Protocol (ACP v1) JSON-RPC 2.0 NDJSON transport, Agent server (`AcpAgentServer`), external harness client (`AcpClient`), and Dive↔ACP event translators.
 - **Layer 2 (Core orchestration — trait-injected agent loop & sandbox-confined tools)**
   - `dive-harness`: Agent loop, tool registry, optional `ToolAuthorizer` host-approval hook, built-in workspace tools constrained by `SandboxPolicy` + `SandboxRunner`.
 - **Layer 3 (Runtime assembly)**

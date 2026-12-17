@@ -16,6 +16,7 @@ pub use runtime::{
     ProjectEntry, ProviderCategory, ProviderPreset, ProviderProfile, ProviderProtocol,
     ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, builtin_provider_presets,
     default_model_context_window, find_provider_preset, parse_token_count_shorthand,
+    split_cli_args,
 };
 pub use thread::{
     FileAttachment, GitWorktreeInfo, ImageAttachment, ModelRole, SubagentActivity,

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+dive-acp.workspace = true
 dive-auth.workspace = true
 dive-harness.workspace = true
 dive-llm.workspace = true
