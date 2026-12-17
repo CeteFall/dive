@@ -3,11 +3,12 @@ use super::ui_kit::{divider, icon_btn_hover, menu_row, popover_card, section_hea
 use super::*;
 use crate::composer_triggers::{ActiveTrigger, TriggerKind};
 use crate::icons::{Icon, icon};
+use crate::selectable_text::FileIconKind;
 use dive_proto::{ReasoningEffort, SandboxMode, ThreadId};
 use gpui::{
     Bounds, ClipboardItem, Context, Corners, Edges, FontWeight, Image, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, PaintQuad, SharedString, anchored, canvas, div, img,
-    point, prelude::*, px, rgb, rgba, size,
+    point, prelude::*, px, rgb, rgba, size, svg,
 };
 use std::sync::Arc;
 
@@ -1533,21 +1534,49 @@ impl DiveApp {
             0.0
         };
         let img_offset = if !self.pending_images.is_empty() {
-            64.0
+            72.0
         } else if !self.pending_files.is_empty() {
-            48.0
+            50.0
         } else {
             0.0
         };
-        let pb = 114.0 + term_offset + img_offset;
+        let dock_offset = self.execution_dock_offset_px();
+        let prompt_h = self.prompt_input.read(cx).rendered_height_px().max(22.0);
+        // Dock flush against the top edge of the composer (or unified execution dock).
+        let pb = 103.0 + prompt_h + term_offset + img_offset + dock_offset;
+
+        let has_both_mention_kinds = trigger.kind == TriggerKind::Mention
+            && self
+                .composer_candidates
+                .iter()
+                .any(|c| c.kind == TriggerKind::Session)
+            && self
+                .composer_candidates
+                .iter()
+                .any(|c| c.kind == TriggerKind::File);
+
+        let max_list_h = (self.window_height_px - pb - 64.0).clamp(140.0, 336.0);
+        let estimated_h = if self.composer_candidates.is_empty() {
+            36.0
+        } else {
+            let section_headers = if has_both_mention_kinds { 2.0 } else { 0.0 };
+            let rows = self.composer_candidates.len() as f32;
+            rows * 33.0 + section_headers * 22.0 + 4.0
+        };
+        let list_h = estimated_h.min(max_list_h);
+        let is_scrollable = estimated_h > list_h + 4.0;
 
         let mut list = div()
             .id("composer-ac-scroll")
-            .max_h(px(236.0))
+            .w_full()
+            .h(px(list_h))
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.composer_ac_scroll)
             .flex()
             .flex_col()
-            .gap_0p5();
+            .gap_0p5()
+            .when(is_scrollable, |el| el.pb_3());
 
         if self.composer_candidates.is_empty() {
             let msg = match trigger.kind {
@@ -1559,36 +1588,29 @@ impl DiveApp {
             };
             list = list.child(
                 div()
-                    .px_2p5()
+                    .flex_shrink_0()
+                    .px_3()
                     .py_2()
-                    .text_xs()
+                    .text_size(px(13.0))
                     .text_color(rgb(theme.text_muted))
                     .child(msg),
             );
         } else {
-            let has_both_mention_kinds = trigger.kind == TriggerKind::Mention
-                && self
-                    .composer_candidates
-                    .iter()
-                    .any(|c| c.kind == TriggerKind::Session)
-                && self
-                    .composer_candidates
-                    .iter()
-                    .any(|c| c.kind == TriggerKind::File);
             let mut prev_kind: Option<TriggerKind> = None;
 
             for (idx, item) in self.composer_candidates.iter().enumerate() {
                 if has_both_mention_kinds && prev_kind != Some(item.kind) {
                     list = list.child(
                         div()
-                            .px_2p5()
+                            .flex_shrink_0()
+                            .px_3()
                             .pt(if prev_kind.is_some() {
-                                px(6.0)
+                                px(8.0)
                             } else {
                                 px(2.0)
                             })
                             .pb(px(2.0))
-                            .text_size(px(9.5))
+                            .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme.text_faint))
                             .child(item.kind.heading()),
@@ -1597,126 +1619,188 @@ impl DiveApp {
                 prev_kind = Some(item.kind);
 
                 let sel = idx == self.composer_selected_idx;
-                let (ic, col) = match item.kind {
-                    TriggerKind::Session => (
-                        Icon::MessageSquare,
-                        if theme.is_dark { 0x62a9bd } else { 0x2a6f82 },
-                    ),
-                    TriggerKind::File | TriggerKind::Mention => (Icon::FileCode, theme.accent),
-                    TriggerKind::Skill => (Icon::Sparkles, 0xa855f7),
-                    TriggerKind::Command => (Icon::Command, 0x10b981),
+                let leading: Option<gpui::AnyElement> = if let Some(sref) = &item.session_ref {
+                    Some(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(18.0))
+                            .h(px(16.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(sref.badge_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(sref.badge_fg))
+                            .child(sref.badge_text.clone())
+                            .into_any_element(),
+                    )
+                } else {
+                    match item.kind {
+                        TriggerKind::File | TriggerKind::Mention => {
+                            let fkind = FileIconKind::from_filename(&item.label);
+                            let (_, bytes) = fkind.svg_bytes();
+                            let col = fkind.color(theme.is_dark);
+                            Some(
+                                svg()
+                                    .data(bytes)
+                                    .size(px(15.0))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(col))
+                                    .into_any_element(),
+                            )
+                        }
+                        TriggerKind::Skill => Some(
+                            div()
+                                .flex_shrink_0()
+                                .child(icon(Icon::Sparkles, 13.5, 0xa855f7))
+                                .into_any_element(),
+                        ),
+                        TriggerKind::Command => None,
+                        TriggerKind::Session => Some(
+                            div()
+                                .flex_shrink_0()
+                                .child(icon(
+                                    Icon::MessageSquare,
+                                    13.5,
+                                    if theme.is_dark { 0x62a9bd } else { 0x2a6f82 },
+                                ))
+                                .into_any_element(),
+                        ),
+                    }
                 };
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("composer-ac-{idx}")))
-                        .w_full()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(if sel {
-                            rgb(theme.row_active)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .hover(move |s| s.bg(rgb(theme.row_hover)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, w, cx| {
-                                cx.stop_propagation();
-                                this.accept_composer_candidate(idx, w, cx);
-                            }),
-                        )
+
+                let label_weight = match item.kind {
+                    TriggerKind::Command | TriggerKind::Skill => FontWeight::MEDIUM,
+                    TriggerKind::File | TriggerKind::Mention | TriggerKind::Session => {
+                        FontWeight::NORMAL
+                    }
+                };
+                let label_color = if item.session_ref.is_some() {
+                    if theme.is_dark { 0x1fa89e } else { 0x0f766e }
+                } else {
+                    theme.text
+                };
+
+                let mut row = div()
+                    .id(SharedString::from(format!("composer-ac-{idx}")))
+                    .flex_shrink_0()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .bg(if sel {
+                        rgb(theme.row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.accept_composer_candidate(idx, w, cx);
+                        }),
+                    );
+
+                if let Some(el) = leading {
+                    row = row.child(el);
+                }
+
+                if item.session_ref.is_some() {
+                    row = row
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .flex_1()
                                 .min_w_0()
-                                .gap_2()
-                                .child(if let Some(sref) = &item.session_ref {
-                                    div()
-                                        .flex_shrink_0()
-                                        .w(px(18.0))
-                                        .h(px(16.0))
-                                        .rounded(px(4.0))
-                                        .bg(rgb(sref.badge_bg))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(9.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(sref.badge_fg))
-                                        .child(sref.badge_text.clone())
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .flex_shrink_0()
-                                        .child(icon(ic, 13.0, col))
-                                        .into_any_element()
-                                })
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if item.session_ref.is_some() {
-                                            rgb(if theme.is_dark { 0x1fa89e } else { 0x0f766e })
-                                        } else {
-                                            rgb(theme.text)
-                                        })
-                                        .child(item.label.clone()),
-                                ),
+                                .truncate()
+                                .text_size(px(13.0))
+                                .font_weight(label_weight)
+                                .text_color(rgb(label_color))
+                                .child(item.label.clone()),
                         )
                         .when(!item.detail.is_empty(), |el| {
                             el.child(
                                 div()
                                     .flex_shrink_0()
-                                    .max_w(px(170.0))
+                                    .max_w(px(240.0))
                                     .truncate()
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.5))
                                     .text_color(rgb(theme.text_muted))
                                     .child(item.detail.clone()),
                             )
-                        }),
-                );
+                        });
+                } else {
+                    row = row
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(13.0))
+                                .font_weight(label_weight)
+                                .text_color(rgb(label_color))
+                                .child(item.label.clone()),
+                        )
+                        .when(!item.detail.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(item.detail.clone()),
+                            )
+                        });
+                }
+
+                list = list.child(row);
             }
         }
 
-        let card = popover_card("composer-autocomplete-card", 420.0, theme)
-            .p_1p5()
-            .max_h(px(280.0))
-            .gap_1()
-            .child(
-                div()
-                    .px_2p5()
-                    .pt_0p5()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.text_muted))
-                            .child(trigger.kind.heading()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(rgb(theme.text_faint))
-                            .child("↑↓ navigate · ⇥ / ↩ select"),
-                    ),
-            )
-            .child(list);
+        let fade_rgb = theme.surface_overlay << 8;
+        let list_wrap = div()
+            .relative()
+            .w_full()
+            .child(list)
+            .when(is_scrollable, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().h(px(7.0)).bg(rgba(fade_rgb | 0x26)))
+                        .child(div().h(px(7.0)).bg(rgba(fade_rgb | 0x62)))
+                        .child(div().h(px(7.0)).bg(rgba(fade_rgb | 0xa8)))
+                        .child(div().h(px(7.0)).bg(rgba(fade_rgb | 0xe2))),
+                )
+            });
+
+        let sheet = div()
+            .id("composer-autocomplete-card")
+            .occlude()
+            .w_full()
+            .px_2()
+            .pt_2()
+            .pb_1p5()
+            .rounded_t_xl()
+            .bg(rgb(theme.surface_overlay))
+            .border_t_1()
+            .border_l_1()
+            .border_r_1()
+            .border_color(rgb(theme.border_strong))
+            .shadow_2xl()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(list_wrap);
 
         div()
             .absolute()
@@ -1729,14 +1813,17 @@ impl DiveApp {
                 el.child(div().w(px(self.sidebar_width_px)).flex_shrink_0())
             })
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_6()
-                    .child(div().mx_auto().w_full().max_w(px(780.0)).child(card)),
+                div().flex_1().min_w_0().px_6().child(
+                    div()
+                        .mx_auto()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .px_3p5()
+                        .child(sheet),
+                ),
             )
             .when(self.side_panel_open, |el| {
-                el.child(div().w(px(340.0)).flex_shrink_0())
+                el.child(div().w(px(self.side_panel_width_px)).flex_shrink_0())
             })
     }
 

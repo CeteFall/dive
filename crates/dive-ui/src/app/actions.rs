@@ -3,7 +3,7 @@ use super::*;
 use crate::appearance::{FontTarget, ThemeMode, ThemePreset, collect_system_fonts};
 use crate::composer_triggers::{
     SessionCandidateInput, SlashCommand, TriggerKind, build_candidates, collect_project_files,
-    discover_skills, expand_skills_in_prompt, parse_active_trigger,
+    discover_skills, expand_skills_in_prompt, parse_active_trigger_at,
 };
 use crate::ipc_client::StreamCallOutcome;
 use crate::keybindings::{KeybindingAction, format_keystroke_display, keystroke_from_key_down};
@@ -423,10 +423,6 @@ impl DiveApp {
 
     pub(super) fn has_active_animations(&self) -> bool {
         !self.active_streams.is_empty()
-            || self
-                .viewing_subagent
-                .as_ref()
-                .is_some_and(|s| s.status == SubagentRunStatus::Running)
             || self.has_fast_ui_animations()
             || (self.side_panel_open
                 && self.side_panel_tab == SidePanelTab::Browser
@@ -547,24 +543,17 @@ impl DiveApp {
             }
         }
 
-        // Keep inspected subagent metadata synced with live stream updates and periodically
-        // refresh its child transcript while it is still running.
-        if let Some(viewing_id) = self
-            .viewing_subagent
-            .as_ref()
-            .map(|s| s.subagent_id.clone())
+        // Periodically refresh the subagent transcript when a subagent is open in the Execution Dock.
+        if let Some(ExecutionDockTab::Subagent(cid)) = self.execution_dock_tab
             && let Some(updated) = self
                 .active_session_subagents()
                 .into_iter()
-                .find(|s| s.subagent_id == viewing_id)
+                .find(|s| s.child_thread_id == cid)
         {
-            let became_terminal = self
-                .viewing_subagent
-                .as_ref()
-                .is_some_and(|prev| prev.status == SubagentRunStatus::Running)
+            let became_terminal = self.subagent_last_status == Some(SubagentRunStatus::Running)
                 && updated.status != SubagentRunStatus::Running;
-            if self.viewing_subagent.as_ref() != Some(&updated) {
-                self.viewing_subagent = Some(updated.clone());
+            if self.subagent_last_status != Some(updated.status) {
+                self.subagent_last_status = Some(updated.status);
                 advanced = true;
             }
             if became_terminal
@@ -951,13 +940,11 @@ impl DiveApp {
         } else if self.project_menu_open {
             self.project_menu_open = false;
             self.project_menu_opened_at = None;
-        } else if self.subagent_switcher_open {
-            self.subagent_switcher_open = false;
+        } else if self.execution_dock_tab.is_some() {
+            self.close_execution_dock(cx);
+            return;
         } else if self.workspace_card_popover_open {
             self.workspace_card_popover_open = false;
-        } else if self.viewing_subagent.is_some() {
-            self.close_subagent_view(cx);
-            return;
         } else if self.renaming_thread.take().is_some() || self.settings_open.take().is_some() {
             self.focus_prompt(w, cx);
         } else if !self.sidebar_search_query.is_empty()
@@ -1300,11 +1287,7 @@ impl DiveApp {
         self.active_thread = Some(thread_id);
         self.loading_thread = Some(thread_id);
         self.pending_draft_stream_id = None;
-        self.viewing_subagent = None;
-        self.subagent_events.clear();
-        self.loading_subagent_events = false;
-        self.subagent_switcher_open = false;
-        self.last_subagent_poll_at = None;
+        self.reset_execution_dock();
         self.events.clear();
         self.expanded_items.clear();
         self.expanded_full_items.clear();
@@ -1385,11 +1368,7 @@ impl DiveApp {
         self.draft_worktree_target = DraftWorktreeTarget::Local;
         self.worktrees_snapshot = None;
         self.worktrees_snapshot_root = None;
-        self.viewing_subagent = None;
-        self.subagent_events.clear();
-        self.loading_subagent_events = false;
-        self.subagent_switcher_open = false;
-        self.last_subagent_poll_at = None;
+        self.reset_execution_dock();
         self.events.clear();
         self.expanded_items.clear();
         self.expanded_full_items.clear();
@@ -1586,8 +1565,11 @@ impl DiveApp {
             let _ = this.update(cx, |app, cx| {
                 if app.project_files_root.as_ref() == Some(&target) {
                     app.project_files_cache = files;
-                    let text = app.prompt_input.read(cx).text();
-                    app.recompute_composer_candidates(&text);
+                    let (text, cursor) = {
+                        let input = app.prompt_input.read(cx);
+                        (input.text(), input.cursor_offset())
+                    };
+                    app.recompute_composer_candidates(&text, cursor);
                     cx.notify();
                 }
             });
@@ -1595,8 +1577,8 @@ impl DiveApp {
         .detach();
     }
 
-    fn recompute_composer_candidates(&mut self, text: &str) {
-        let Some(trigger) = parse_active_trigger(text) else {
+    fn recompute_composer_candidates(&mut self, text: &str, cursor: usize) {
+        let Some(trigger) = parse_active_trigger_at(text, cursor) else {
             self.composer_trigger = None;
             self.composer_candidates.clear();
             self.composer_selected_idx = 0;
@@ -1653,12 +1635,21 @@ impl DiveApp {
         self.composer_candidates = candidates;
     }
 
-    pub(super) fn update_composer_autocomplete(&mut self, text: &str, cx: &mut Context<Self>) {
-        if let Some(trigger) = parse_active_trigger(text) {
+    pub(super) fn update_composer_autocomplete(
+        &mut self,
+        text: &str,
+        cursor: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(trigger) = parse_active_trigger_at(text, cursor) {
+            if self.composer_popover.is_some() {
+                self.composer_popover = None;
+                self.popover_opened_at = None;
+            }
             if matches!(trigger.kind, TriggerKind::Mention | TriggerKind::Skill) {
                 self.ensure_project_files_and_skills_loaded(cx);
             }
-            self.recompute_composer_candidates(text);
+            self.recompute_composer_candidates(text, cursor);
         } else {
             self.composer_trigger = None;
             self.composer_candidates.clear();
@@ -1691,10 +1682,14 @@ impl DiveApp {
         match key {
             InputNavKey::Up => {
                 self.composer_selected_idx = (self.composer_selected_idx + len - 1) % len;
+                self.composer_ac_scroll
+                    .scroll_to_item(self.composer_selected_idx);
                 cx.notify();
             }
             InputNavKey::Down => {
                 self.composer_selected_idx = (self.composer_selected_idx + 1) % len;
+                self.composer_ac_scroll
+                    .scroll_to_item(self.composer_selected_idx);
                 cx.notify();
             }
             InputNavKey::Tab => self.accept_composer_candidate(self.composer_selected_idx, w, cx),
@@ -1724,7 +1719,18 @@ impl DiveApp {
                 cx.notify();
                 return;
             }
-            self.prompt_input.update(cx, |i, cx| i.clear(w, cx));
+            let has_other_text = {
+                let text = self.prompt_input.read(cx).text();
+                !text[..trigger.token_start.min(text.len())]
+                    .trim()
+                    .is_empty()
+            };
+            if has_other_text && !matches!(cmd, SlashCommand::New | SlashCommand::Clear) {
+                self.prompt_input
+                    .update(cx, |i, cx| i.replace_from(trigger.token_start, "", w, cx));
+            } else {
+                self.prompt_input.update(cx, |i, cx| i.clear(w, cx));
+            }
             self.execute_slash_command(cmd, w, cx);
             return;
         }
@@ -1846,6 +1852,7 @@ impl DiveApp {
         }
         if stopped {
             self.show_toast("Stopped current generation.", false, cx);
+            self.refresh_from_daemon(cx);
         }
     }
 
@@ -3212,47 +3219,57 @@ impl DiveApp {
         extract_session_subagents(&self.events, live_subs)
     }
 
-    pub(super) fn open_subagent_view(&mut self, sub: SubagentActivity, cx: &mut Context<Self>) {
-        let target_cid = sub.child_thread_id;
-        let same_target = self
-            .viewing_subagent
-            .as_ref()
-            .is_some_and(|cur| cur.child_thread_id == target_cid);
-        self.viewing_subagent = Some(sub);
-        self.subagent_switcher_open = false;
-        self.workspace_card_popover_open = false;
-        if !same_target {
+    pub(super) fn reset_execution_dock(&mut self) {
+        self.execution_dock_tab = None;
+        self.subagent_events_thread = None;
+        self.subagent_last_status = None;
+        self.subagent_events.clear();
+        self.loading_subagent_events = false;
+        self.last_subagent_poll_at = None;
+    }
+
+    pub(super) fn toggle_execution_dock_plan(&mut self, cx: &mut Context<Self>) {
+        if self.execution_dock_tab == Some(ExecutionDockTab::Plan) {
+            self.execution_dock_tab = None;
+        } else {
+            self.execution_dock_tab = Some(ExecutionDockTab::Plan);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_execution_dock_subagent(
+        &mut self,
+        sub: SubagentActivity,
+        cx: &mut Context<Self>,
+    ) {
+        let cid = sub.child_thread_id;
+        if self.execution_dock_tab == Some(ExecutionDockTab::Subagent(cid)) {
+            self.execution_dock_tab = None;
+            cx.notify();
+            return;
+        }
+        let same_cached = self.subagent_events_thread == Some(cid);
+        self.execution_dock_tab = Some(ExecutionDockTab::Subagent(cid));
+        self.subagent_last_status = Some(sub.status);
+        if !same_cached {
+            self.subagent_events_thread = Some(cid);
             self.subagent_events.clear();
-            self.expanded_items.clear();
-            self.expanded_full_items.clear();
-            self.text_selection.clear();
-            self.auto_scroll_pinned = true;
-            self.pending_scroll_to_bottom = true;
         }
         self.refresh_subagent_events(cx);
         self.ensure_anim_loop(cx);
         cx.notify();
     }
 
-    pub(super) fn close_subagent_view(&mut self, cx: &mut Context<Self>) {
-        if self.viewing_subagent.is_none() {
+    pub(super) fn close_execution_dock(&mut self, cx: &mut Context<Self>) {
+        if self.execution_dock_tab.is_none() {
             return;
         }
-        self.viewing_subagent = None;
-        self.subagent_events.clear();
-        self.loading_subagent_events = false;
-        self.subagent_switcher_open = false;
-        self.last_subagent_poll_at = None;
-        self.expanded_items.clear();
-        self.expanded_full_items.clear();
-        self.text_selection.clear();
-        self.auto_scroll_pinned = true;
-        self.pending_scroll_to_bottom = true;
+        self.execution_dock_tab = None;
         cx.notify();
     }
 
     pub(super) fn refresh_subagent_events(&mut self, cx: &mut Context<Self>) {
-        let Some(cid) = self.viewing_subagent.as_ref().map(|s| s.child_thread_id) else {
+        let Some(ExecutionDockTab::Subagent(cid)) = self.execution_dock_tab else {
             return;
         };
         self.loading_subagent_events = self.subagent_events.is_empty();
@@ -3260,17 +3277,14 @@ impl DiveApp {
         self.spawn_ipc(
             LocalIpcRequest::GetThreadEvents { thread_id: cid },
             move |app, res, cx| {
-                if app
-                    .viewing_subagent
-                    .as_ref()
-                    .is_some_and(|cur| cur.child_thread_id == cid)
-                {
+                if app.execution_dock_tab == Some(ExecutionDockTab::Subagent(cid)) {
                     app.loading_subagent_events = false;
                     if let Ok(LocalIpcResponse::ThreadEvents(events)) = res {
                         let grew = events.len() > app.subagent_events.len();
+                        app.subagent_events_thread = Some(cid);
                         app.subagent_events = events;
-                        if grew && app.auto_scroll_pinned {
-                            app.pending_scroll_to_bottom = true;
+                        if grew {
+                            app.execution_dock_scroll.scroll_to_bottom();
                         }
                     }
                     cx.notify();

@@ -56,6 +56,12 @@ pub enum SidebarViewMode {
     Settled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionDockTab {
+    Plan,
+    Subagent(ThreadId),
+}
+
 #[derive(Debug, Clone)]
 pub enum NewSessionItem {
     Project {

@@ -55,6 +55,10 @@ pub struct ToolResult {
     pub name: String,
     pub output: String,
     pub is_error: bool,
+    /// Actual wall-clock execution time of this tool invocation in milliseconds (excluding
+    /// queue/sibling wait time in multi-tool batches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// An image attached to a user message (standard base64 payload + MIME media type).

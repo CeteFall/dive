@@ -112,6 +112,14 @@ impl SubagentRegistry {
         true
     }
 
+    /// Cancel all subagents registered on this turn (e.g. when the parent turn is stopped).
+    pub fn cancel_all(&self) {
+        for entry in self.list() {
+            entry.notified_done.store(true, Ordering::Release);
+            entry.cancel.cancel();
+        }
+    }
+
     fn alloc_id(&self) -> String {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         format!("sub-{seq}")

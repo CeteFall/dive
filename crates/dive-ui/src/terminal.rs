@@ -1,8 +1,8 @@
 use crate::appearance::ThemePalette;
 use gpui::{
     App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, ScrollDelta, ScrollEvent, SharedString, TextRun, UnderlineStyle,
-    Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    KeyBinding, KeyDownEvent, MouseButton, ScrollDelta, ScrollEvent, SharedString, TextRun,
+    UnderlineStyle, Window, actions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
@@ -15,6 +15,16 @@ use std::time::Duration;
 const SCROLLBACK_LINES: usize = 2000;
 const INITIAL_ROWS: u16 = 24;
 const INITIAL_COLS: u16 = 80;
+
+actions!(dive_terminal, [ClearTerminal, CopyTerminal, PasteTerminal]);
+
+pub fn bind_terminal_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-k", ClearTerminal, Some("DiveTerminal")),
+        KeyBinding::new("cmd-c", CopyTerminal, Some("DiveTerminal")),
+        KeyBinding::new("cmd-v", PasteTerminal, Some("DiveTerminal")),
+    ]);
+}
 
 pub struct TerminalView {
     focus_handle: FocusHandle,
@@ -121,13 +131,42 @@ impl TerminalView {
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        // Send Ctrl+L so the shell redraws its prompt cleanly, and reset scrollback.
-        self.write_bytes(b"\x0c");
+        // Reset screen & scrollback first, then send Ctrl+L so the shell redraws its prompt into the fresh screen.
         if let Ok(mut parser) = self.parser.lock() {
             let (rows, cols) = parser.screen().size();
             *parser = vt100::Parser::new(rows, cols, SCROLLBACK_LINES);
         }
+        self.dirty.store(true, Ordering::Release);
+        self.write_bytes(b"\x0c");
         cx.notify();
+    }
+
+    fn copy_screen(&self, cx: &mut Context<Self>) {
+        if let Ok(parser) = self.parser.lock() {
+            let contents = parser.screen().contents();
+            cx.write_to_clipboard(ClipboardItem::new_string(contents));
+        }
+    }
+
+    fn paste_clipboard(&self, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let bracketed = self
+                .parser
+                .lock()
+                .map(|p| p.screen().bracketed_paste())
+                .unwrap_or(false);
+            if bracketed {
+                let mut payload = Vec::with_capacity(text.len() + 12);
+                payload.extend_from_slice(b"\x1b[200~");
+                payload.extend_from_slice(text.as_bytes());
+                payload.extend_from_slice(b"\x1b[201~");
+                self.write_bytes(&payload);
+            } else {
+                self.write_bytes(text.as_bytes());
+            }
+        }
     }
 
     pub fn restart(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -281,32 +320,12 @@ impl TerminalView {
             match key {
                 "v" => {
                     cx.stop_propagation();
-                    if let Some(item) = cx.read_from_clipboard()
-                        && let Some(text) = item.text()
-                    {
-                        let bracketed = self
-                            .parser
-                            .lock()
-                            .map(|p| p.screen().bracketed_paste())
-                            .unwrap_or(false);
-                        if bracketed {
-                            let mut payload = Vec::with_capacity(text.len() + 12);
-                            payload.extend_from_slice(b"\x1b[200~");
-                            payload.extend_from_slice(text.as_bytes());
-                            payload.extend_from_slice(b"\x1b[201~");
-                            self.write_bytes(&payload);
-                        } else {
-                            self.write_bytes(text.as_bytes());
-                        }
-                    }
+                    self.paste_clipboard(cx);
                     return;
                 }
                 "c" => {
                     cx.stop_propagation();
-                    if let Ok(parser) = self.parser.lock() {
-                        let contents = parser.screen().contents();
-                        cx.write_to_clipboard(ClipboardItem::new_string(contents));
-                    }
+                    self.copy_screen(cx);
                     return;
                 }
                 "k" => {
@@ -405,9 +424,19 @@ impl Render for TerminalView {
 
         div()
             .id("pty-terminal-surface")
+            .key_context("DiveTerminal")
             .size_full()
             .bg(rgb(palette.terminal_bg))
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ClearTerminal, _, cx| {
+                this.clear(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyTerminal, _, cx| {
+                this.copy_screen(cx);
+            }))
+            .on_action(cx.listener(|this, _: &PasteTerminal, _, cx| {
+                this.paste_clipboard(cx);
+            }))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,

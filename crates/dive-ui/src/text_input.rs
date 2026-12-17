@@ -112,6 +112,7 @@ pub struct InputSubmitEvent {
 #[derive(Debug, Clone)]
 pub struct InputChangedEvent {
     pub text: String,
+    pub cursor: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,6 +474,12 @@ impl TextInput {
         self.content.to_string()
     }
 
+    pub fn rendered_height_px(&self) -> f32 {
+        self.last_bounds
+            .map(|b| f32::from(b.size.height))
+            .unwrap_or(22.0)
+    }
+
     /// Returns the wire-ready text with every inline mention substituted back to its raw token
     /// (e.g. `@session:df41f16e`).
     pub fn resolved_text(&self) -> String {
@@ -542,6 +549,7 @@ impl TextInput {
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(InputChangedEvent {
             text: self.content.to_string(),
+            cursor: self.cursor_offset(),
         });
         cx.notify();
     }
@@ -585,6 +593,7 @@ impl TextInput {
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(InputChangedEvent {
             text: self.content.to_string(),
+            cursor: self.cursor_offset(),
         });
         cx.notify();
     }
@@ -675,6 +684,7 @@ impl TextInput {
             window.notify_text_input_changed(&self.focus_handle);
             cx.emit(InputChangedEvent {
                 text: self.content.to_string(),
+                cursor: self.cursor_offset(),
             });
             cx.notify();
         }
@@ -695,6 +705,7 @@ impl TextInput {
             window.notify_text_input_changed(&self.focus_handle);
             cx.emit(InputChangedEvent {
                 text: self.content.to_string(),
+                cursor: self.cursor_offset(),
             });
             cx.notify();
         }
@@ -1139,7 +1150,7 @@ impl TextInput {
         cx.notify()
     }
 
-    fn cursor_offset(&self) -> usize {
+    pub fn cursor_offset(&self) -> usize {
         if self.selection_reversed {
             self.selected_range.start
         } else {
@@ -1399,6 +1410,7 @@ impl EntityInputHandler for TextInput {
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(InputChangedEvent {
             text: self.content.to_string(),
+            cursor: self.cursor_offset(),
         });
         cx.notify();
     }
@@ -1442,6 +1454,7 @@ impl EntityInputHandler for TextInput {
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(InputChangedEvent {
             text: self.content.to_string(),
+            cursor: self.cursor_offset(),
         });
         cx.notify();
     }

@@ -287,8 +287,10 @@ impl WhaleDaemon {
             )
             .await
             .map_err(|e| e.to_string());
-        if let Ok(mut map) = self.active_subagents.lock() {
-            map.remove(&thread_id);
+        if let Ok(mut map) = self.active_subagents.lock()
+            && let Some(subs) = map.remove(&thread_id)
+        {
+            subs.cancel_all();
         }
         self.set_local_activity(WhaleActivity::Idle, Some("Ready".into()));
 

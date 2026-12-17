@@ -232,7 +232,7 @@ impl FileIconKind {
         }
     }
 
-    fn color(self, is_dark: bool) -> u32 {
+    pub fn color(self, is_dark: bool) -> u32 {
         match (self, is_dark) {
             (Self::Rust, true) => 0xde7a42,
             (Self::Rust, false) => 0xb85623,
@@ -261,7 +261,7 @@ impl FileIconKind {
         }
     }
 
-    fn svg_bytes(self) -> (&'static str, &'static [u8]) {
+    pub fn svg_bytes(self) -> (&'static str, &'static [u8]) {
         match self {
             // Classic Material Icon Theme Rust gear + R mark
             Self::Rust => (

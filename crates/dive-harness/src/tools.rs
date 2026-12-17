@@ -2,7 +2,7 @@ use crate::{Tool, ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use dive_llm::{ModelProvider, ToolSchema};
 use dive_proto::{ThreadEvent, ThreadId};
-use dive_sandbox::{CommandSpec, ForegroundOutcome, JobRegistry, SandboxPolicy};
+use dive_sandbox::{CommandSpec, ForegroundOutcome, JobRegistry, PromotionReason, SandboxPolicy};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -145,6 +145,92 @@ fn shell_command_spec(cmd: String, cwd: std::path::PathBuf) -> CommandSpec {
     }
 }
 
+/// Builds a concise, 1-based line-numbered hint showing the closest matching region in `content`
+/// when `old_str` fails to match, helping the model fix stale indentation/text without an extra
+/// `read_file` round-trip.
+fn format_old_string_mismatch_hint(content: &str, old_str: &str) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return " (file is empty)".to_string();
+    }
+
+    let non_empty: Vec<&str> = old_str
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut anchors: Vec<&str> = Vec::new();
+    if let Some(&first_sig) = non_empty.iter().find(|l| l.len() >= 6) {
+        anchors.push(first_sig);
+    }
+    if let Some(&longest) = non_empty.iter().max_by_key(|l| l.len())
+        && !anchors.contains(&longest)
+    {
+        anchors.push(longest);
+    }
+    if let Some(&first) = non_empty.first()
+        && !anchors.contains(&first)
+    {
+        anchors.push(first);
+    }
+
+    let mut matched_indices: Vec<usize> = Vec::new();
+    for anchor in &anchors {
+        let exact: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.trim() == *anchor)
+            .map(|(idx, _)| idx)
+            .collect();
+        if !exact.is_empty() {
+            matched_indices = exact;
+            break;
+        }
+        if anchor.len() >= 6 {
+            let contains: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.contains(*anchor))
+                .map(|(idx, _)| idx)
+                .collect();
+            if !contains.is_empty() {
+                matched_indices = contains;
+                break;
+            }
+        }
+    }
+
+    let Some(&first_match) = matched_indices.first() else {
+        return format!(
+            " (file has {} lines; re-read the target region with `read_file`)",
+            lines.len()
+        );
+    };
+
+    let win_start = first_match.saturating_sub(1);
+    let win_end = (first_match + 4).min(lines.len());
+    let mut snippet_lines = Vec::with_capacity(win_end - win_start);
+    for (offset, line) in lines[win_start..win_end].iter().enumerate() {
+        let ln = win_start + offset + 1;
+        let clipped: String = line.chars().take(140).collect();
+        if line.chars().count() > 140 {
+            snippet_lines.push(format!("{ln}: {clipped}..."));
+        } else {
+            snippet_lines.push(format!("{ln}: {clipped}"));
+        }
+    }
+    let extra = if matched_indices.len() > 1 {
+        format!(" (+{} more similar line(s))", matched_indices.len() - 1)
+    } else {
+        String::new()
+    };
+    format!(
+        "; nearest match around line {}{extra}:\n{}",
+        first_match + 1,
+        snippet_lines.join("\n")
+    )
+}
+
 /// Applies `old_str -> new_str` to `content`. Tries exact substring matching first; when
 /// `replace_all` is false and exact matching finds 0 hits, falls back to a strictly unique
 /// trailing-whitespace/CRLF-normalized line-span match.
@@ -169,7 +255,8 @@ fn apply_string_replacement(
         };
     }
     if replace_all {
-        return Err(format!("`old_string` not found in {rel_label}"));
+        let hint = format_old_string_mismatch_hint(content, old_str);
+        return Err(format!("`old_string` not found in {rel_label}{hint}"));
     }
 
     // Trailing-whitespace & CRLF normalized unique line-window fallback.
@@ -181,7 +268,8 @@ fn apply_string_replacement(
         .map(|l| l.trim_end_matches([' ', '\t', '\r']))
         .collect();
     if needle_lines.is_empty() {
-        return Err(format!("`old_string` not found in {rel_label}"));
+        let hint = format_old_string_mismatch_hint(content, old_str);
+        return Err(format!("`old_string` not found in {rel_label}{hint}"));
     }
 
     let mut content_lines: Vec<(usize, usize, usize, &str)> = Vec::new();
@@ -196,7 +284,8 @@ fn apply_string_replacement(
     }
 
     if content_lines.len() < needle_lines.len() {
-        return Err(format!("`old_string` not found in {rel_label}"));
+        let hint = format_old_string_mismatch_hint(content, old_str);
+        return Err(format!("`old_string` not found in {rel_label}{hint}"));
     }
 
     let mut matched_spans: Vec<(usize, usize)> = Vec::new();
@@ -223,7 +312,10 @@ fn apply_string_replacement(
             updated.push_str(&content[*end..]);
             Ok((updated, 1))
         }
-        [] => Err(format!("`old_string` not found in {rel_label}")),
+        [] => {
+            let hint = format_old_string_mismatch_hint(content, old_str);
+            Err(format!("`old_string` not found in {rel_label}{hint}"))
+        }
         many => Err(format!(
             "`old_string` matched {} locations (whitespace-normalized) in {rel_label}; include more surrounding context",
             many.len()
@@ -412,18 +504,19 @@ impl Tool for MultiEditTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "path": { "type": "string", "description": "Optional default relative path inside worktree for edit items that omit `path`" },
                     "edits": {
                         "type": "array",
                         "description": "Ordered list of edits to apply atomically",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "path": { "type": "string", "description": "Relative path inside worktree" },
+                                "path": { "type": "string", "description": "Relative path inside worktree (optional if top-level `path` is provided)" },
                                 "old_string": { "type": "string", "description": "Exact existing text to replace" },
                                 "new_string": { "type": "string", "description": "Replacement text" },
                                 "replace_all": { "type": "boolean", "description": "Replace every occurrence (default false)" }
                             },
-                            "required": ["path", "old_string", "new_string"]
+                            "required": ["old_string", "new_string"]
                         }
                     }
                 },
@@ -441,6 +534,11 @@ impl Tool for MultiEditTool {
             .filter(|a| !a.is_empty())
             .ok_or_else(|| "missing non-empty array argument `edits`".to_string())?;
 
+        let default_path = args["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         // Phase 1: resolve, read, and apply every edit purely in memory.
         let mut buffers: BTreeMap<std::path::PathBuf, (String, String, usize)> = BTreeMap::new();
         let mut total_replacements = 0usize;
@@ -450,7 +548,12 @@ impl Tool for MultiEditTool {
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("edits[{idx}]: missing non-empty string `path`"))?;
+                .or(default_path)
+                .ok_or_else(|| {
+                    format!(
+                        "edits[{idx}]: missing non-empty string `path` (provide `edits[{idx}].path` or top-level `path`)"
+                    )
+                })?;
             let old_str = item["old_string"]
                 .as_str()
                 .ok_or_else(|| format!("edits[{idx}] ({rel}): missing string `old_string`"))?;
@@ -1016,7 +1119,7 @@ impl Tool for RunCommandTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "run_command".into(),
-            description: "Execute a shell command inside the active worktree via SandboxRunner (env scrubbed). Prefer passing `command` as a shell command string. Pass `run_in_background: true` for long-running servers, watchers, or slow builds; foreground commands still running after `timeout_secs` (default 30s) automatically move to a background job.".into(),
+            description: "Execute a shell command inside the active worktree via SandboxRunner (env scrubbed). Prefer passing `command` as a shell command string. Pass `run_in_background: true` for long-running servers, watchers, or slow builds; foreground commands still running after `timeout_secs` (default 30s) or silent with no output for 60s automatically move to a background job.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1123,8 +1226,12 @@ impl Tool for RunCommandTool {
         }
 
         if let Some(ref jobs) = self.jobs {
+            const DEFAULT_IDLE_PROMOTE_SECS: u64 = 60;
+            let idle_promote = (effective_policy.timeout
+                > Duration::from_secs(DEFAULT_IDLE_PROMOTE_SECS))
+            .then_some(Duration::from_secs(DEFAULT_IDLE_PROMOTE_SECS));
             match jobs
-                .run_or_promote(effective_policy, &spec, label)
+                .run_or_promote_with_idle(effective_policy, &spec, label, idle_promote)
                 .await
                 .map_err(|e| e.to_string())?
             {
@@ -1139,12 +1246,23 @@ impl Tool for RunCommandTool {
                 ForegroundOutcome::Promoted {
                     job_id,
                     elapsed,
+                    reason,
                     partial_stdout,
                     partial_stderr,
                 } => {
+                    let header = match reason {
+                        PromotionReason::Timeout => format!(
+                            "[command still running after {}s; automatically moved to background job `{job_id}`]",
+                            elapsed.as_secs()
+                        ),
+                        PromotionReason::IdleNoOutput(idle) => format!(
+                            "[command produced no new output for {}s (elapsed {}s); automatically moved to background job `{job_id}`]",
+                            idle.as_secs(),
+                            elapsed.as_secs()
+                        ),
+                    };
                     let mut msg = format!(
-                        "[command still running after {}s; automatically moved to background job `{job_id}`]\nYou can continue other work in parallel now — you will automatically receive a `[background notice]` when it finishes, or call `job_output` with job_id=\"{job_id}\" (`wait_secs`) / `job_kill`.",
-                        elapsed.as_secs()
+                        "{header}\nYou can continue other work in parallel now — you will automatically receive a `[background notice]` when it finishes, or call `job_output` with job_id=\"{job_id}\" (`wait_secs`) / `job_kill`."
                     );
                     if !partial_stdout.trim().is_empty() {
                         msg.push_str("\npartial stdout:\n");
@@ -2092,6 +2210,67 @@ mod tests {
             .await
             .unwrap();
         assert!(killed.contains("killed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_edit_supports_top_level_path_default_and_mismatch_line_hint() {
+        let dir = std::env::temp_dir().join(format!("dive-medit-path-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.rs"),
+            "fn one() -> i32 {\n    let a = 1;\n    a\n}\n\nfn two() -> i32 {\n    let b = 2;\n    b\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("extra.rs"), "pub const X: i32 = 10;\n").unwrap();
+
+        let policy = SandboxPolicy::strict(dir.clone());
+        let sandbox = LocalProcessSandbox;
+        let ctx = ToolContext {
+            policy: &policy,
+            sandbox: &sandbox,
+            thread_id: None,
+        };
+
+        // Top-level `path` defaults edit items that omit `path`, while per-item `path` overrides.
+        let out = MultiEditTool
+            .execute(
+                &ctx,
+                json!({
+                    "path": "main.rs",
+                    "edits": [
+                        { "old_string": "let a = 1;", "new_string": "let a = 100;" },
+                        { "old_string": "let b = 2;", "new_string": "let b = 200;" },
+                        { "path": "extra.rs", "old_string": "X: i32 = 10;", "new_string": "X: i32 = 20;" }
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("applied 3 replacement(s) across 2 file(s)"));
+        let main_txt = std::fs::read_to_string(dir.join("main.rs")).unwrap();
+        assert!(main_txt.contains("let a = 100;"));
+        assert!(main_txt.contains("let b = 200;"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("extra.rs")).unwrap(),
+            "pub const X: i32 = 20;\n"
+        );
+
+        // Mismatched `old_string` includes nearest matching line number & surrounding snippet.
+        let err = EditFileTool
+            .execute(
+                &ctx,
+                json!({
+                    "path": "main.rs",
+                    "old_string": "fn two() -> i32 {\n    let b = 999;\n}",
+                    "new_string": "fn two() -> i32 { 0 }"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("nearest match around line 6"), "err={err}");
+        assert!(err.contains("7:     let b = 200;"), "err={err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

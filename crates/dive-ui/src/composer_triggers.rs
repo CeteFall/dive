@@ -29,38 +29,58 @@ pub struct ActiveTrigger {
     pub token_start: usize,
 }
 
-/// Detect whether the trailing token of the composer input is an active `@`, `$`, or `/` trigger.
-pub fn parse_active_trigger(text: &str) -> Option<ActiveTrigger> {
-    if text.is_empty() || text.ends_with(char::is_whitespace) {
+/// Detect whether the token immediately preceding `cursor` (byte offset) is an active `@`, `$`, or `/` trigger.
+pub fn parse_active_trigger_at(text: &str, cursor: usize) -> Option<ActiveTrigger> {
+    let mut end = cursor.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &text[..end];
+    if before.is_empty() || before.ends_with(char::is_whitespace) {
         return None;
     }
-    let token_start = text
+    let token_start = before
         .rfind(char::is_whitespace)
-        .map(|i| i + text[i..].chars().next().map_or(1, char::len_utf8))
+        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
         .unwrap_or(0);
-    let token = &text[token_start..];
+    let token = &before[token_start..];
     let mut chars = token.chars();
     let prefix = chars.next()?;
     let query = chars.as_str().to_string();
 
     match prefix {
-        '@' => Some(ActiveTrigger {
+        '@' | '＠' => Some(ActiveTrigger {
             kind: TriggerKind::Mention,
             query,
             token_start,
         }),
-        '$' => Some(ActiveTrigger {
+        '$' | '＄' => Some(ActiveTrigger {
             kind: TriggerKind::Skill,
             query,
             token_start,
         }),
-        '/' if text[..token_start].trim().is_empty() => Some(ActiveTrigger {
-            kind: TriggerKind::Command,
-            query,
-            token_start,
-        }),
+        '/' | '／' => {
+            if before[..token_start].trim().is_empty()
+                || query.is_empty()
+                || SlashCommand::matches_any(&query)
+            {
+                Some(ActiveTrigger {
+                    kind: TriggerKind::Command,
+                    query,
+                    token_start,
+                })
+            } else {
+                None
+            }
+        }
         _ => None,
     }
+}
+
+/// Detect whether the trailing token of the composer input is an active `@`, `$`, or `/` trigger.
+#[cfg(test)]
+pub fn parse_active_trigger(text: &str) -> Option<ActiveTrigger> {
+    parse_active_trigger_at(text, text.len())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,9 +310,24 @@ impl SlashCommand {
         matches!(self, SlashCommand::Swarm)
     }
 
+    pub fn matches_any(query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        if query.contains('/') || query.contains('／') {
+            return false;
+        }
+        let q = query.to_lowercase();
+        Self::ALL
+            .into_iter()
+            .any(|c| c.name().contains(&q) || c.description().to_ascii_lowercase().contains(&q))
+    }
+
     pub fn parse_exact(text: &str) -> Option<Self> {
         let trimmed = text.trim();
-        let rest = trimmed.strip_prefix('/')?;
+        let rest = trimmed
+            .strip_prefix('/')
+            .or_else(|| trimmed.strip_prefix('／'))?;
         if rest.contains(char::is_whitespace) {
             return None;
         }
@@ -472,11 +507,11 @@ pub fn build_candidates(
             matched_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())));
 
             let session_limit = if sessions_only || matched_files.is_empty() {
-                10
+                12
             } else {
                 5
             };
-            let file_limit = if matched_sessions.is_empty() { 10 } else { 7 };
+            let file_limit = if matched_sessions.is_empty() { 20 } else { 15 };
 
             let mut out = Vec::with_capacity(session_limit + file_limit);
             for (_, _, s) in matched_sessions.into_iter().take(session_limit) {
@@ -588,10 +623,43 @@ mod tests {
         );
         assert_eq!(SlashCommand::parse_exact("/swarm build auth"), None);
 
-        // Mid-sentence slash is not a slash command trigger.
+        // Mid-sentence standalone `/` after whitespace triggers command autocomplete when empty or matching a command.
+        let trailing_slash = parse_active_trigger("你需要一直干活直到目标实现为止。 /").unwrap();
+        assert_eq!(trailing_slash.kind, TriggerKind::Command);
+        assert_eq!(trailing_slash.query, "");
+        let trailing_swarm = parse_active_trigger("你需要一直干活直到目标实现为止。 /sw").unwrap();
+        assert_eq!(trailing_swarm.kind, TriggerKind::Command);
+        assert_eq!(trailing_swarm.query, "sw");
+        // Mid-sentence filesystem paths do not trigger command autocomplete.
+        assert!(parse_active_trigger("check /etc/hosts").is_none());
+        assert!(parse_active_trigger("check /tmp").is_none());
+        // Mid-sentence slash inside a word is not a slash command trigger.
         assert!(parse_active_trigger("path a/b").is_none());
         // Trailing space closes trigger.
         assert!(parse_active_trigger("@Cargo.toml ").is_none());
+
+        // Cursor-aware trigger detection works even when text exists after the caret.
+        let mid_cmd = parse_active_trigger_at("/fix this bug", 1).unwrap();
+        assert_eq!(mid_cmd.kind, TriggerKind::Command);
+        assert_eq!(mid_cmd.query, "");
+        assert_eq!(mid_cmd.token_start, 0);
+
+        let mid_query = parse_active_trigger_at("/sw build auth", 3).unwrap();
+        assert_eq!(mid_query.kind, TriggerKind::Command);
+        assert_eq!(mid_query.query, "sw");
+        assert_eq!(mid_query.token_start, 0);
+
+        // Fullwidth IME slash/at/dollar triggers are recognized.
+        let fw_cmd = parse_active_trigger("／").unwrap();
+        assert_eq!(fw_cmd.kind, TriggerKind::Command);
+        assert_eq!(fw_cmd.query, "");
+        assert_eq!(
+            SlashCommand::parse_exact("／swarm"),
+            Some(SlashCommand::Swarm)
+        );
+        let fw_at = parse_active_trigger("看 ＠Cargo").unwrap();
+        assert_eq!(fw_at.kind, TriggerKind::Mention);
+        assert_eq!(fw_at.query, "Cargo");
 
         // Session candidates match by Chinese title or UUID prefix and carry inline badge metadata.
         let sessions = vec![SessionCandidateInput {

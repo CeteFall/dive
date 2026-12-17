@@ -147,7 +147,6 @@ impl DiveApp {
         let is_actively_working = active_stream_elapsed.is_some();
 
         let theme = self.theme();
-        let viewing_sub = self.viewing_subagent.clone();
         div()
             .relative()
             .flex()
@@ -171,26 +170,14 @@ impl DiveApp {
                 total_work_secs,
                 cx,
             ))
-            .when_some(viewing_sub.clone(), |el, sub| {
-                el.child(self.render_subagent_breadcrumb_bar(&sub, cx))
-            })
             .when_some(self.renaming_thread, |el, _| {
                 el.child(self.render_rename_bar(cx))
             })
             .child(self.render_conversation_column(cx))
-            .child(if let Some(sub) = viewing_sub {
-                self.render_subagent_readonly_footer(&sub, cx)
-                    .into_any_element()
-            } else {
-                self.render_composer(in_no_project, cx).into_any_element()
-            })
+            .child(self.render_composer(in_no_project, cx))
             .when(self.terminal_open, |el| {
                 el.child(self.render_bottom_terminal_panel(cx))
             })
-            .when(
-                self.subagent_switcher_open && self.viewing_subagent.is_some(),
-                |el| el.child(self.render_subagent_switcher_popover(cx)),
-            )
             .when_some(self.toast.clone(), |el, (msg, is_err)| {
                 el.child(self.render_toast_banner(msg, is_err, cx))
             })
@@ -328,87 +315,13 @@ impl DiveApp {
                         )
                     }),
             )
-            .child({
-                let subagents = self.active_session_subagents();
-                let running_subs = subagents
-                    .iter()
-                    .filter(|s| s.status == dive_proto::SubagentRunStatus::Running)
-                    .count();
-                let first_sub_target = subagents
-                    .iter()
-                    .find(|s| s.status == dive_proto::SubagentRunStatus::Running)
-                    .or_else(|| subagents.last())
-                    .cloned();
-                let spin_rad =
-                    (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
-
+            .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .flex_shrink_0()
                     .gap_1()
-                    .when_some(first_sub_target, |el, target_sub| {
-                        let count = subagents.len();
-                        let label = if running_subs > 0 {
-                            format!("{running_subs} active")
-                        } else if count == 1 {
-                            "1 subagent".to_string()
-                        } else {
-                            format!("{count} subagents")
-                        };
-                        let active_view = self.viewing_subagent.is_some();
-                        el.child(
-                            div()
-                                .id("topbar-subagents-pill")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(if running_subs > 0 || active_view {
-                                    rgb(theme.accent_surface)
-                                } else {
-                                    rgb(theme.surface)
-                                })
-                                .border_1()
-                                .border_color(if running_subs > 0 || active_view {
-                                    rgb(theme.border_strong)
-                                } else {
-                                    rgb(theme.border_subtle)
-                                })
-                                .hover(move |s| s.bg(rgb(theme.row_hover)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if this.viewing_subagent.is_some() {
-                                            this.subagent_switcher_open =
-                                                !this.subagent_switcher_open;
-                                            cx.notify();
-                                        } else {
-                                            this.open_subagent_view(target_sub.clone(), cx);
-                                        }
-                                    }),
-                                )
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if running_subs > 0 || active_view {
-                                    rgb(theme.accent)
-                                } else {
-                                    rgb(theme.text_muted)
-                                })
-                                .child(if running_subs > 0 {
-                                    icon_rotated(Icon::Loader, 11.0, theme.accent, spin_rad)
-                                        .into_any_element()
-                                } else {
-                                    icon(Icon::Sparkles, 11.0, theme.accent).into_any_element()
-                                })
-                                .child(label),
-                        )
-                    })
                     .when(is_actively_working || total_work_secs >= 1.0, |el| {
                         let work_label = if is_actively_working {
                             format!("Working {}", format_elapsed_compact(total_work_secs))
@@ -542,8 +455,8 @@ impl DiveApp {
                                     theme.text_muted
                                 },
                             )),
-                    )
-            })
+                    ),
+            )
     }
 
     fn render_rename_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -660,23 +573,92 @@ impl DiveApp {
             )
     }
 
-    fn render_subagent_breadcrumb_bar(
+    pub(super) fn execution_dock_offset_px(&self) -> f32 {
+        let tasks = self.active_session_tasks();
+        let subagents = self.active_session_subagents();
+        let done = tasks.iter().filter(|t| t.status == "completed").count();
+        let has_active_tasks = !tasks.is_empty() && done < tasks.len();
+        let thread_running = self.is_active_thread_running();
+        let has_running_sub = thread_running
+            && subagents
+                .iter()
+                .any(|s| s.status == dive_proto::SubagentRunStatus::Running);
+        let visible = self.execution_dock_tab.is_some()
+            || has_running_sub
+            || (thread_running && (!subagents.is_empty() || has_active_tasks));
+        if !visible {
+            return 0.0;
+        }
+        let header_h = 36.0;
+        match self.execution_dock_tab {
+            None => header_h,
+            Some(ExecutionDockTab::Plan) => {
+                let body_h = (tasks.len() as f32 * 24.0 + 24.0).min(210.0);
+                header_h + body_h
+            }
+            Some(ExecutionDockTab::Subagent(_)) => header_h + 276.0,
+        }
+    }
+
+    fn format_dock_tool_line(call: &dive_proto::ToolCall) -> (&'static str, String) {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&call.arguments_json).unwrap_or(serde_json::Value::Null);
+        let target = match call.name.as_str() {
+            "read_file" | "write_file" | "edit_file" | "multi_edit" | "list_dir" => {
+                parsed["path"].as_str().unwrap_or("").to_string()
+            }
+            "search_text" => parsed["pattern"]
+                .as_str()
+                .map(|p| format!("\"{p}\""))
+                .unwrap_or_default(),
+            "find_files" => parsed["glob"]
+                .as_str()
+                .or_else(|| parsed["pattern"].as_str())
+                .unwrap_or("")
+                .to_string(),
+            "run_command" => parsed["command"]
+                .as_str()
+                .map(|c| clip_one_line(c, 72))
+                .unwrap_or_default(),
+            "web_search" => parsed["query"].as_str().unwrap_or("").to_string(),
+            "web_fetch" => parsed["url"].as_str().unwrap_or("").to_string(),
+            _ => format_tool_input_preview(call)
+                .map(|s| clip_one_line(&s, 64))
+                .unwrap_or_default(),
+        };
+        let verb = match call.name.as_str() {
+            "read_file" => "Read",
+            "write_file" => "Write",
+            "edit_file" | "multi_edit" => "Edit",
+            "search_text" => "Search",
+            "find_files" => "Find",
+            "list_dir" => "List",
+            "run_command" => "Run",
+            "web_search" => "Web",
+            "web_fetch" => "Fetch",
+            "todo_write" => "Tasks",
+            _ => "Tool",
+        };
+        (verb, clip_one_line(&target, 76))
+    }
+
+    fn render_subagent_dock_body(
         &self,
         sub: &dive_proto::SubagentActivity,
+        spin_rad: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
-        let siblings = self.active_session_subagents();
-        let has_siblings = siblings.len() > 1;
-        let is_running = sub.status == dive_proto::SubagentRunStatus::Running;
-        let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
-        let (status_col, status_bg) = match sub.status {
-            dive_proto::SubagentRunStatus::Running => (theme.accent, theme.accent_surface),
-            dive_proto::SubagentRunStatus::Completed => (theme.success, theme.surface_raised),
-            dive_proto::SubagentRunStatus::Failed => (theme.error, theme.error_surface),
-            dive_proto::SubagentRunStatus::Cancelled => (theme.text_muted, theme.surface_raised),
-        };
+        let is_running =
+            self.is_active_thread_running() && sub.status == dive_proto::SubagentRunStatus::Running;
+        let cancel_id = sub.subagent_id.clone();
+
         let mut stats = Vec::new();
+        stats.push(if sub.mode == "workspace" {
+            "workspace".to_string()
+        } else {
+            "read-only".to_string()
+        });
         if sub.steps > 0 {
             stats.push(format!(
                 "{} {}",
@@ -693,367 +675,175 @@ impl DiveApp {
         if sub.elapsed_ms > 0 || !is_running {
             stats.push(format_subagent_elapsed_ms(sub.elapsed_ms));
         }
-        let stats_text = stats.join(" · ");
-        let cancel_id = sub.subagent_id.clone();
+        let stats_line = stats.join(" · ");
 
-        div()
-            .h(px(38.0))
-            .flex_shrink_0()
-            .w_full()
-            .px_4()
-            .bg(rgb(theme.surface))
-            .border_b_1()
-            .border_color(rgb(theme.border_subtle))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .min_w_0()
-                    .flex_1()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .id("subagent-bc-back")
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(theme.row_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.close_subagent_view(cx)),
-                            )
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme.text_muted))
-                            .child(icon(Icon::ArrowLeft, 12.0, theme.text_muted))
-                            .child("Main Session"),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgb(theme.text_faint))
-                            .child("/"),
-                    )
-                    .child(
-                        div()
-                            .id("subagent-bc-switcher")
-                            .min_w_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(if self.subagent_switcher_open {
-                                rgb(theme.row_active)
+        // Pair each ToolInvoked with its ToolCompleted result for clean status rendering.
+        let mut results_by_id: HashMap<&str, &dive_proto::ToolResult> = HashMap::new();
+        for ev in &self.subagent_events {
+            if let ThreadEvent::ToolCompleted { result, .. } = ev {
+                results_by_id.insert(result.tool_call_id.as_str(), result);
+            }
+        }
+
+        let mut body_items = div().w_full().min_w_0().pl_2().flex().flex_col().gap_1();
+
+        let mut rendered_any = false;
+        for ev in &self.subagent_events {
+            match ev {
+                ThreadEvent::ToolInvoked { call, .. } => {
+                    rendered_any = true;
+                    let (verb, target) = Self::format_dock_tool_line(call);
+                    let res = results_by_id.get(call.id.as_str()).copied();
+                    let (ic, err_line) = match res {
+                        Some(r) if r.is_error => (
+                            icon(Icon::AlertTriangle, 11.5, theme.error).into_any_element(),
+                            Some(clip_one_line(&r.output, 110)),
+                        ),
+                        Some(_) => (
+                            icon(Icon::Check, 11.5, theme.success).into_any_element(),
+                            None,
+                        ),
+                        None => (
+                            if is_running {
+                                icon_rotated(Icon::Loader, 11.5, theme.accent, spin_rad)
+                                    .into_any_element()
                             } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(move |s| s.bg(rgb(theme.row_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.subagent_switcher_open = !this.subagent_switcher_open;
-                                    cx.notify();
-                                }),
-                            )
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(icon(Icon::Sparkles, 12.0, theme.accent))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme.text))
-                                    .child(sub.subagent_id.clone()),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(theme.text_muted))
-                                    .child(format!("· {}", sub.task)),
-                            )
-                            .when(has_siblings, |el| {
-                                el.child(icon(Icon::ChevronDown, 11.0, theme.text_faint))
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .when(!stats_text.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(theme.text_faint))
-                                .child(stats_text),
-                        )
-                    })
-                    .child(
+                                icon(Icon::Square, 9.5, theme.text_faint).into_any_element()
+                            },
+                            None,
+                        ),
+                    };
+                    body_items = body_items.child(
                         div()
-                            .px_2()
-                            .py(px(1.5))
-                            .rounded_full()
-                            .bg(rgb(status_bg))
+                            .flex_shrink_0()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(status_col))
-                            .when(is_running, |el| {
-                                el.child(icon_rotated(Icon::Loader, 10.5, status_col, spin_rad))
-                            })
-                            .child(subagent_status_label(sub.status)),
-                    )
-                    .child(
-                        icon_btn_hover("subagent-bc-refresh", 24.0, theme.row_hover)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.refresh_subagent_events(cx)),
-                            )
-                            .child(icon(Icon::RefreshCw, 12.0, theme.text_muted)),
-                    )
-                    .when(is_running, |el| {
-                        el.child(
-                            div()
-                                .id("subagent-bc-stop")
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(rgb(theme.error_surface))
-                                .hover(move |s| s.opacity(0.85))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.cancel_subagent(cancel_id.clone(), cx);
-                                    }),
-                                )
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme.error))
-                                .child(icon(Icon::Square, 8.5, theme.error))
-                                .child("Stop"),
-                        )
-                    }),
-            )
-    }
-
-    fn render_subagent_switcher_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme();
-        let siblings = self.active_session_subagents();
-        let current_cid = self.viewing_subagent.as_ref().map(|s| s.child_thread_id);
-        let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
-
-        let mut list = div()
-            .id("subagent-switcher-card")
-            .occlude()
-            .w(px(340.0))
-            .max_h(px(320.0))
-            .overflow_y_scroll()
-            .p_1p5()
-            .rounded_xl()
-            .bg(rgb(theme.surface_overlay))
-            .border_1()
-            .border_color(rgb(theme.border_strong))
-            .shadow_xl()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .id("subagent-sw-main")
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(theme.row_hover)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.close_subagent_view(cx)),
-                    )
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme.text))
-                    .child(icon(Icon::ArrowLeft, 12.0, theme.text_muted))
-                    .child("Return to Main Session"),
-            )
-            .child(
-                div()
-                    .my_1()
-                    .h(px(1.0))
-                    .w_full()
-                    .bg(rgb(theme.border_subtle)),
-            );
-
-        for sub in siblings {
-            let sel = current_cid == Some(sub.child_thread_id);
-            let is_running = sub.status == dive_proto::SubagentRunStatus::Running;
-            let status_ic = match sub.status {
-                dive_proto::SubagentRunStatus::Running => {
-                    icon_rotated(Icon::Loader, 11.5, theme.accent, spin_rad).into_any_element()
-                }
-                dive_proto::SubagentRunStatus::Completed => {
-                    icon(Icon::CircleCheck, 11.5, theme.success).into_any_element()
-                }
-                dive_proto::SubagentRunStatus::Failed => {
-                    icon(Icon::AlertTriangle, 11.5, theme.error).into_any_element()
-                }
-                dive_proto::SubagentRunStatus::Cancelled => {
-                    icon(Icon::Square, 9.5, theme.text_faint).into_any_element()
-                }
-            };
-            let target = sub.clone();
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("sub-sw-{}", sub.subagent_id)))
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .bg(if sel {
-                        rgb(theme.row_active)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .hover(move |s| s.bg(rgb(theme.row_hover)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_subagent_view(target.clone(), cx);
-                        }),
-                    )
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                            .flex_col()
+                            .gap_0p5()
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_1p5()
-                                    .child(status_ic)
+                                    .min_w_0()
+                                    .gap_2()
+                                    .child(ic)
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .flex_shrink_0()
+                                            .w(px(46.0))
+                                            .text_size(px(12.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme.text))
-                                            .child(sub.subagent_id.clone()),
+                                            .text_color(rgb(theme.text_muted))
+                                            .child(verb),
                                     )
                                     .child(
                                         div()
-                                            .px_1()
-                                            .rounded_sm()
-                                            .bg(rgb(theme.surface_raised))
-                                            .text_size(px(9.5))
-                                            .text_color(rgb(theme.text_muted))
-                                            .child(sub.mode.clone()),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(SharedString::from(
+                                                self.appearance.code_font().to_string(),
+                                            ))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(theme.text_secondary))
+                                            .child(target),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(if is_running {
-                                        rgb(theme.accent)
-                                    } else {
-                                        rgb(theme.text_faint)
-                                    })
-                                    .child(format!(
-                                        "{} steps · {}",
-                                        sub.steps,
-                                        format_subagent_elapsed_ms(sub.elapsed_ms)
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.0))
-                            .text_color(rgb(theme.text_muted))
-                            .child(sub.task.clone()),
-                    ),
-            );
+                            .when_some(err_line, |el, err| {
+                                el.child(
+                                    div()
+                                        .pl(px(20.0))
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(theme.error))
+                                        .child(err),
+                                )
+                            }),
+                    );
+                }
+                ThreadEvent::AssistantMessage { content, .. } => {
+                    let trimmed = content.trim();
+                    if !trimmed.is_empty() {
+                        rendered_any = true;
+                        body_items = body_items.child(
+                            div()
+                                .flex_shrink_0()
+                                .py_1()
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(rgb(theme.text))
+                                .child(trimmed.to_string()),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !rendered_any {
+            if let Some(err) = sub.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                body_items = body_items.child(
+                    div()
+                        .flex_shrink_0()
+                        .py_1()
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.error))
+                        .child(err.to_string()),
+                );
+            } else if let Some(activity) = sub
+                .last_activity
+                .as_deref()
+                .filter(|s| !is_running && !s.trim().is_empty())
+            {
+                body_items = body_items.child(
+                    div()
+                        .flex_shrink_0()
+                        .py_1()
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(activity.to_string()),
+                );
+            } else {
+                body_items = body_items.child(
+                    div()
+                        .flex_shrink_0()
+                        .py_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.text_muted))
+                        .when(is_running || self.loading_subagent_events, |el| {
+                            el.child(icon_rotated(Icon::Loader, 12.0, theme.accent, spin_rad))
+                        })
+                        .child(if self.loading_subagent_events {
+                            "Loading transcript…".to_string()
+                        } else if is_running {
+                            sub.last_activity
+                                .clone()
+                                .unwrap_or_else(|| "Starting subagent…".to_string())
+                        } else {
+                            "No transcript events recorded.".to_string()
+                        }),
+                );
+            }
         }
 
         div()
-            .id("subagent-switcher-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.subagent_switcher_open = false;
-                    cx.notify();
-                }),
-            )
-            .child(div().absolute().top(px(86.0)).left(px(140.0)).child(list))
-    }
-
-    fn render_subagent_readonly_footer(
-        &self,
-        sub: &dive_proto::SubagentActivity,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = self.theme();
-        div()
-            .flex_shrink_0()
             .w_full()
-            .px_6()
-            .py_2p5()
+            .min_w_0()
             .border_t_1()
             .border_color(rgb(theme.border_subtle))
-            .bg(rgb(theme.canvas))
             .flex()
-            .items_center()
-            .justify_center()
+            .flex_col()
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(780.0))
-                    .px_3()
-                    .py_2()
-                    .rounded_xl()
-                    .bg(rgb(theme.surface))
-                    .border_1()
+                    .flex_shrink_0()
+                    .px_3p5()
+                    .py_1p5()
+                    .border_b_1()
                     .border_color(rgb(theme.border_subtle))
                     .flex()
                     .flex_row()
@@ -1062,65 +852,109 @@ impl DiveApp {
                     .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .min_w_0()
                             .gap_2()
-                            .child(icon(Icon::Sparkles, 13.0, theme.accent))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(theme.text_muted))
-                                    .child(format!(
-                                        "Inspecting subagent {} ({}) · read-only transcript",
-                                        sub.subagent_id, sub.mode
-                                    )),
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text))
+                                    .child(sub.task.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(theme.text_faint))
+                                    .child(stats_line),
                             ),
                     )
                     .child(
                         div()
-                            .id("subagent-footer-return")
                             .flex_shrink_0()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(rgb(theme.surface_raised))
-                            .border_1()
-                            .border_color(rgb(theme.border_subtle))
-                            .hover(move |s| s.bg(rgb(theme.row_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.close_subagent_view(cx)),
-                            )
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_1p5()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme.text))
-                            .child(icon(Icon::ArrowLeft, 11.5, theme.text_muted))
-                            .child("Back to session (Esc)"),
+                            .when(is_running, |el| {
+                                el.child(
+                                    div()
+                                        .id("dock-subagent-stop")
+                                        .px_2()
+                                        .py(px(1.5))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(rgb(theme.error_surface))
+                                        .hover(move |s| s.opacity(0.85))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.cancel_subagent(cancel_id.clone(), cx);
+                                            }),
+                                        )
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme.error))
+                                        .child(icon(Icon::Square, 8.0, theme.error))
+                                        .child("Stop"),
+                                )
+                            })
+                            .child(
+                                icon_btn_hover("dock-subagent-close", 22.0, theme.row_hover)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_execution_dock(cx);
+                                        }),
+                                    )
+                                    .child(icon(Icon::X, 11.5, theme.text_muted)),
+                            ),
                     ),
+            )
+            .child(
+                div()
+                    .id("execution-dock-subagent-scroll")
+                    .w_full()
+                    .h(px(236.0))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.execution_dock_scroll)
+                    .px_3p5()
+                    .py_2p5()
+                    .child(body_items),
             )
     }
 
-    fn render_docked_plan_strip(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if !self.is_active_thread_running() {
-            return None;
-        }
+    fn render_execution_dock(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let tasks = self.active_session_tasks();
-        if tasks.is_empty() {
-            return None;
-        }
+        let subagents = self.active_session_subagents();
         let done = tasks.iter().filter(|t| t.status == "completed").count();
         let total = tasks.len();
-        if done == total {
+        let has_active_tasks = total > 0 && done < total;
+        let thread_running = self.is_active_thread_running();
+        let has_running_sub = thread_running
+            && subagents
+                .iter()
+                .any(|s| s.status == dive_proto::SubagentRunStatus::Running);
+        let visible = self.execution_dock_tab.is_some()
+            || has_running_sub
+            || (thread_running && (!subagents.is_empty() || has_active_tasks));
+        if !visible {
             return None;
         }
+
         let theme = self.theme();
         let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 6.0) % std::f32::consts::TAU;
         let pct = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
@@ -1128,175 +962,397 @@ impl DiveApp {
             .iter()
             .find(|t| t.status == "in_progress")
             .or_else(|| tasks.iter().find(|t| t.status != "completed"));
-        let headline = if let Some(item) = active_item {
-            item.content.clone()
-        } else {
-            format!("All {total} tasks completed")
-        };
-        let is_active = active_item.is_some_and(|i| i.status == "in_progress");
-        let expanded = self.plan_strip_expanded;
+        let is_task_active =
+            thread_running && active_item.is_some_and(|i| i.status == "in_progress");
+        let plan_selected = self.execution_dock_tab == Some(ExecutionDockTab::Plan);
 
-        let mut strip = div()
-            .mx_auto()
-            .w_full()
-            .max_w(px(780.0))
-            .min_w_0()
-            .rounded_xl()
-            .bg(rgb(theme.surface))
-            .border_1()
-            .border_color(rgb(theme.border_subtle))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(
-                div()
-                    .id("composer-plan-strip-toggle")
-                    .px_3()
-                    .py_1p5()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(theme.row_hover)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.plan_strip_expanded = !this.plan_strip_expanded;
-                            cx.notify();
-                        }),
-                    )
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
+        let header = if subagents.is_empty() {
+            // Tasks-only mode: clean single-line Plan strip docked flush above composer.
+            let headline = active_item
+                .map(|i| i.content.clone())
+                .unwrap_or_else(|| format!("All {total} tasks completed"));
+            div()
+                .id("execution-dock-plan-only")
+                .w_full()
+                .px_3()
+                .py_1p5()
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(theme.row_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.toggle_execution_dock_plan(cx)),
+                )
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .min_w_0()
+                        .flex_1()
+                        .gap_2()
+                        .child(if done == total {
+                            icon(Icon::CircleCheck, 13.0, theme.success).into_any_element()
+                        } else if is_task_active {
+                            icon_rotated(Icon::Loader, 13.0, theme.accent, spin_rad)
+                                .into_any_element()
+                        } else {
+                            icon(Icon::CircleDashed, 13.0, theme.text_faint).into_any_element()
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(if is_task_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if done == total {
+                                    rgb(theme.text_muted)
+                                } else {
+                                    rgb(theme.text)
+                                })
+                                .child(headline),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(44.0))
+                                .h(px(3.0))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(rgb(theme.surface_raised))
+                                .child(div().h_full().w(gpui::relative(pct)).rounded_full().bg(
+                                    if done == total {
+                                        rgb(theme.success)
+                                    } else {
+                                        rgb(theme.accent)
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if done == total {
+                                    rgb(theme.success)
+                                } else {
+                                    rgb(theme.text_muted)
+                                })
+                                .child(format!("{done}/{total}")),
+                        )
+                        .child(icon(
+                            if plan_selected {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            12.0,
+                            theme.text_faint,
+                        )),
+                )
+                .into_any_element()
+        } else {
+            // Unified flat single-bar: [Plan 3/6] | [◌ Agent A 24s ■] [◌ Agent B 18s ■] [✓ Agent C]
+            let mut bar = div()
+                .w_full()
+                .px_2()
+                .py_1p5()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5();
+
+            if total > 0 {
+                bar = bar
                     .child(
                         div()
+                            .id("execution-dock-plan-pill")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(if plan_selected {
+                                rgb(theme.row_active)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .border_1()
+                            .border_color(if plan_selected {
+                                rgb(theme.border_strong)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(move |s| {
+                                s.bg(if plan_selected {
+                                    rgb(theme.row_active)
+                                } else {
+                                    rgb(theme.row_hover)
+                                })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.toggle_execution_dock_plan(cx)),
+                            )
                             .flex()
                             .flex_row()
                             .items_center()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_2()
+                            .gap_1p5()
                             .child(if done == total {
-                                icon(Icon::CircleCheck, 13.0, theme.success).into_any_element()
-                            } else if is_active {
-                                icon_rotated(Icon::Loader, 13.0, theme.accent, spin_rad)
+                                icon(Icon::CircleCheck, 12.0, theme.success).into_any_element()
+                            } else if is_task_active {
+                                icon_rotated(Icon::Loader, 12.0, theme.accent, spin_rad)
                                     .into_any_element()
                             } else {
-                                icon(Icon::CircleDashed, 13.0, theme.text_faint).into_any_element()
+                                icon(Icon::CircleDashed, 12.0, theme.text_faint).into_any_element()
                             })
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(if is_active {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if done == total {
-                                        rgb(theme.text_muted)
-                                    } else {
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if plan_selected {
                                         rgb(theme.text)
+                                    } else {
+                                        rgb(theme.text_secondary)
                                     })
-                                    .child(headline),
+                                    .child(format!("Plan {done}/{total}")),
                             ),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
                             .flex_shrink_0()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(44.0))
-                                    .h(px(3.0))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .bg(rgb(theme.surface_raised))
-                                    .child(
-                                        div().h_full().w(gpui::relative(pct)).rounded_full().bg(
-                                            if done == total {
-                                                rgb(theme.success)
-                                            } else {
-                                                rgb(theme.accent)
-                                            },
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if done == total {
-                                        rgb(theme.success)
-                                    } else {
-                                        rgb(theme.text_muted)
-                                    })
-                                    .child(format!("{done}/{total}")),
-                            )
-                            .child(icon(
-                                if expanded {
-                                    Icon::ChevronDown
-                                } else {
-                                    Icon::ChevronRight
-                                },
-                                12.0,
-                                theme.text_faint,
-                            )),
-                    ),
-            );
+                            .w(px(1.0))
+                            .h(px(14.0))
+                            .mx_0p5()
+                            .bg(rgb(theme.border)),
+                    );
+            }
 
-        if expanded {
-            let mut body = div()
-                .px_3()
-                .py_2()
-                .border_t_1()
-                .border_color(rgb(theme.border_subtle))
-                .flex()
-                .flex_col()
-                .gap_1();
-            for item in &tasks {
-                let (ic, col, weight) = match item.status.as_str() {
-                    "completed" => (
-                        icon(Icon::CircleCheck, 12.5, theme.success).into_any_element(),
-                        theme.text_faint,
-                        FontWeight::NORMAL,
-                    ),
-                    "in_progress" => (
-                        icon_rotated(Icon::Loader, 12.5, theme.accent, spin_rad).into_any_element(),
-                        theme.text,
-                        FontWeight::MEDIUM,
-                    ),
-                    _ => (
-                        icon(Icon::CircleDashed, 12.5, theme.text_faint).into_any_element(),
-                        theme.text_muted,
-                        FontWeight::NORMAL,
-                    ),
+            for sub in &subagents {
+                let cid = sub.child_thread_id;
+                let selected = self.execution_dock_tab == Some(ExecutionDockTab::Subagent(cid));
+                let is_running =
+                    thread_running && sub.status == dive_proto::SubagentRunStatus::Running;
+                let status_ic = match sub.status {
+                    dive_proto::SubagentRunStatus::Running if thread_running => {
+                        icon_rotated(Icon::Loader, 12.0, theme.accent, spin_rad).into_any_element()
+                    }
+                    dive_proto::SubagentRunStatus::Running => {
+                        icon(Icon::Square, 9.5, theme.text_faint).into_any_element()
+                    }
+                    dive_proto::SubagentRunStatus::Completed => {
+                        icon(Icon::CircleCheck, 12.0, theme.success).into_any_element()
+                    }
+                    dive_proto::SubagentRunStatus::Failed => {
+                        icon(Icon::AlertTriangle, 12.0, theme.error).into_any_element()
+                    }
+                    dive_proto::SubagentRunStatus::Cancelled => {
+                        icon(Icon::Square, 9.5, theme.text_faint).into_any_element()
+                    }
                 };
-                body = body.child(
+                let short_title = clip_one_line(&sub.task, 24);
+                let elapsed = (sub.elapsed_ms > 0 || !is_running)
+                    .then(|| format_subagent_elapsed_ms(sub.elapsed_ms));
+                let open_target = sub.clone();
+                let cancel_id = sub.subagent_id.clone();
+
+                bar = bar.child(
                     div()
+                        .id(SharedString::from(format!(
+                            "execution-dock-sub-{}",
+                            sub.subagent_id
+                        )))
+                        .max_w(px(230.0))
+                        .px_2()
+                        .py_1()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(if selected {
+                            rgb(theme.row_active)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            rgb(theme.border_strong)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| {
+                            s.bg(if selected {
+                                rgb(theme.row_active)
+                            } else {
+                                rgb(theme.row_hover)
+                            })
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.toggle_execution_dock_subagent(open_target.clone(), cx);
+                            }),
+                        )
                         .flex()
                         .flex_row()
-                        .items_start()
-                        .gap_2()
-                        .child(div().pt(px(1.5)).flex_shrink_0().child(ic))
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().flex_shrink_0().child(status_ic))
                         .child(
                             div()
-                                .flex_1()
                                 .min_w_0()
-                                .text_xs()
-                                .font_weight(weight)
-                                .text_color(rgb(col))
-                                .child(item.content.clone()),
-                        ),
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_weight(if selected || is_running {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if selected {
+                                    rgb(theme.text)
+                                } else if sub.status == dive_proto::SubagentRunStatus::Cancelled {
+                                    rgb(theme.text_faint)
+                                } else {
+                                    rgb(theme.text_secondary)
+                                })
+                                .child(short_title),
+                        )
+                        .when_some(elapsed, |el, dur| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(theme.text_faint))
+                                    .child(dur),
+                            )
+                        })
+                        .when(is_running, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "execution-dock-stop-{}",
+                                        sub.subagent_id
+                                    )))
+                                    .flex_shrink_0()
+                                    .size(px(16.0))
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(move |s| s.bg(rgb(theme.error_surface)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.cancel_subagent(cancel_id.clone(), cx);
+                                        }),
+                                    )
+                                    .child(icon(Icon::Square, 7.5, theme.text_muted)),
+                            )
+                        }),
                 );
             }
-            strip = strip.child(body);
+            bar.into_any_element()
+        };
+
+        let mut dock = div()
+            .id("execution-dock-sheet")
+            .w_full()
+            .rounded_t_xl()
+            .bg(rgb(theme.surface_overlay))
+            .border_t_1()
+            .border_l_1()
+            .border_r_1()
+            .border_color(rgb(theme.border_strong))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header);
+
+        match self.execution_dock_tab {
+            Some(ExecutionDockTab::Plan) if !tasks.is_empty() => {
+                let body_h = (tasks.len() as f32 * 24.0 + 18.0).min(210.0);
+                let mut body = div()
+                    .id("execution-dock-plan-scroll")
+                    .w_full()
+                    .h(px(body_h))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .px_3p5()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                for item in &tasks {
+                    let (ic, col, weight) = match item.status.as_str() {
+                        "completed" => (
+                            icon(Icon::CircleCheck, 12.5, theme.success).into_any_element(),
+                            theme.text_faint,
+                            FontWeight::NORMAL,
+                        ),
+                        "in_progress" if thread_running => (
+                            icon_rotated(Icon::Loader, 12.5, theme.accent, spin_rad)
+                                .into_any_element(),
+                            theme.text,
+                            FontWeight::MEDIUM,
+                        ),
+                        "in_progress" => (
+                            icon(Icon::CircleDashed, 12.5, theme.text_muted).into_any_element(),
+                            theme.text_secondary,
+                            FontWeight::MEDIUM,
+                        ),
+                        _ => (
+                            icon(Icon::CircleDashed, 12.5, theme.text_faint).into_any_element(),
+                            theme.text_muted,
+                            FontWeight::NORMAL,
+                        ),
+                    };
+                    body = body.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap_2()
+                            .child(div().pt(px(2.0)).flex_shrink_0().child(ic))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .line_height(px(18.0))
+                                    .font_weight(weight)
+                                    .text_color(rgb(col))
+                                    .child(item.content.clone()),
+                            ),
+                    );
+                }
+                dock = dock.child(body);
+            }
+            Some(ExecutionDockTab::Subagent(cid)) => {
+                if let Some(sub) = subagents.iter().find(|s| s.child_thread_id == cid) {
+                    dock = dock.child(self.render_subagent_dock_body(sub, spin_rad, cx));
+                }
+            }
+            _ => {}
         }
 
-        Some(strip.into_any_element())
+        Some(div().w_full().px_3p5().child(dock).into_any_element())
     }
 
     fn render_composer(&self, in_no_project: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1351,334 +1407,354 @@ impl DiveApp {
             .flex_col()
             .items_center()
             .gap_1p5()
-            .when_some(self.render_docked_plan_strip(cx), |el, strip| {
-                el.child(strip)
-            })
             .child(
                 div()
                     .mx_auto()
                     .w_full()
                     .max_w(px(780.0))
                     .min_w_0()
-                    .overflow_hidden()
-                    .rounded_xl()
-                    .bg(rgb(theme.surface))
-                    .border_1()
-                    .border_color(rgb(theme.border))
-                    .px_4()
-                    .py_3()
                     .flex()
                     .flex_col()
-                    .gap_2p5()
-                    .when(
-                        !self.pending_images.is_empty() || !self.pending_files.is_empty(),
-                        |el| {
-                            let mut tray =
-                                div().flex().flex_row().flex_wrap().items_center().gap_2();
-                            for p in &self.pending_images {
-                                let pid = p.id;
-                                let preview = p.preview.clone();
-                                let p_zoom = p.preview.clone();
-                                let l_zoom = p.attachment.filename.clone();
-                                let label = l_zoom.clone().unwrap_or_else(|| "image".into());
-                                tray = tray.child(
-                                    div()
-                                        .relative()
-                                        .size(px(62.0))
-                                        .rounded_lg()
-                                        .overflow_hidden()
-                                        .bg(rgb(theme.input_bg))
-                                        .border_1()
-                                        .border_color(rgb(theme.border_strong))
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "pending-img-zoom-{pid}"
-                                                )))
-                                                .size_full()
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.lightbox_image =
-                                                            Some((p_zoom.clone(), l_zoom.clone()));
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(
-                                                    img(preview)
-                                                        .size_full()
-                                                        .object_fit(ObjectFit::Cover),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "pending-img-rm-{pid}"
-                                                )))
-                                                .absolute()
-                                                .top(px(3.0))
-                                                .right(px(3.0))
-                                                .size(px(18.0))
-                                                .rounded_full()
-                                                .bg(rgba(0x0b0d12d8))
-                                                .hover(move |s| s.bg(rgb(theme.error)))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.remove_pending_image(pid, cx);
-                                                    }),
-                                                )
-                                                .child(icon(Icon::X, 10.5, 0xffffff)),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .bottom_0()
-                                                .left_0()
-                                                .right_0()
-                                                .px_1()
-                                                .py_0p5()
-                                                .bg(rgba(0x090b10c8))
-                                                .truncate()
-                                                .text_size(px(9.0))
-                                                .text_color(rgb(0xf3f4f6))
-                                                .child(label),
-                                        ),
-                                );
-                            }
-                            for f in &self.pending_files {
-                                let fid = f.id;
-                                let name = f.attachment.filename.clone();
-                                let meta = format_file_size(f.attachment.size_bytes);
-                                tray = tray.child(
-                                    div()
-                                        .max_w(px(220.0))
-                                        .h(px(40.0))
-                                        .px_2p5()
-                                        .rounded_lg()
-                                        .bg(rgb(theme.input_bg))
-                                        .border_1()
-                                        .border_color(rgb(theme.border_strong))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(icon(Icon::FileText, 15.0, theme.accent))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(theme.text))
-                                                        .child(name),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.0))
-                                                        .text_color(rgb(theme.text_faint))
-                                                        .child(meta),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "pending-file-rm-{fid}"
-                                                )))
-                                                .size(px(18.0))
-                                                .rounded_full()
-                                                .hover(move |s| s.bg(rgb(theme.error)))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.remove_pending_file(fid, cx);
-                                                    }),
-                                                )
-                                                .child(icon(Icon::X, 10.5, theme.text_muted)),
-                                        ),
-                                );
-                            }
-                            el.child(tray)
-                        },
-                    )
-                    .child(self.prompt_input.clone())
+                    .when_some(self.render_execution_dock(cx), |el, dock| el.child(dock))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .rounded_xl()
+                            .bg(rgb(theme.surface))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .px_4()
+                            .py_3()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                            .flex_col()
+                            .gap_2p5()
+                            .when(
+                                !self.pending_images.is_empty() || !self.pending_files.is_empty(),
+                                |el| {
+                                    let mut tray =
+                                        div().flex().flex_row().flex_wrap().items_center().gap_2();
+                                    for p in &self.pending_images {
+                                        let pid = p.id;
+                                        let preview = p.preview.clone();
+                                        let p_zoom = p.preview.clone();
+                                        let l_zoom = p.attachment.filename.clone();
+                                        let label =
+                                            l_zoom.clone().unwrap_or_else(|| "image".into());
+                                        tray = tray.child(
+                                            div()
+                                                .relative()
+                                                .size(px(62.0))
+                                                .rounded_lg()
+                                                .overflow_hidden()
+                                                .bg(rgb(theme.input_bg))
+                                                .border_1()
+                                                .border_color(rgb(theme.border_strong))
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "pending-img-zoom-{pid}"
+                                                        )))
+                                                        .size_full()
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.lightbox_image = Some((
+                                                                    p_zoom.clone(),
+                                                                    l_zoom.clone(),
+                                                                ));
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            img(preview)
+                                                                .size_full()
+                                                                .object_fit(ObjectFit::Cover),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "pending-img-rm-{pid}"
+                                                        )))
+                                                        .absolute()
+                                                        .top(px(3.0))
+                                                        .right(px(3.0))
+                                                        .size(px(18.0))
+                                                        .rounded_full()
+                                                        .bg(rgba(0x0b0d12d8))
+                                                        .hover(move |s| s.bg(rgb(theme.error)))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.remove_pending_image(pid, cx);
+                                                            }),
+                                                        )
+                                                        .child(icon(Icon::X, 10.5, 0xffffff)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom_0()
+                                                        .left_0()
+                                                        .right_0()
+                                                        .px_1()
+                                                        .py_0p5()
+                                                        .bg(rgba(0x090b10c8))
+                                                        .truncate()
+                                                        .text_size(px(9.0))
+                                                        .text_color(rgb(0xf3f4f6))
+                                                        .child(label),
+                                                ),
+                                        );
+                                    }
+                                    for f in &self.pending_files {
+                                        let fid = f.id;
+                                        let name = f.attachment.filename.clone();
+                                        let meta = format_file_size(f.attachment.size_bytes);
+                                        tray = tray.child(
+                                            div()
+                                                .max_w(px(220.0))
+                                                .h(px(40.0))
+                                                .px_2p5()
+                                                .rounded_lg()
+                                                .bg(rgb(theme.input_bg))
+                                                .border_1()
+                                                .border_color(rgb(theme.border_strong))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(icon(Icon::FileText, 15.0, theme.accent))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(theme.text))
+                                                                .child(name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .text_color(rgb(theme.text_faint))
+                                                                .child(meta),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "pending-file-rm-{fid}"
+                                                        )))
+                                                        .size(px(18.0))
+                                                        .rounded_full()
+                                                        .hover(move |s| s.bg(rgb(theme.error)))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.remove_pending_file(fid, cx);
+                                                            }),
+                                                        )
+                                                        .child(icon(
+                                                            Icon::X,
+                                                            10.5,
+                                                            theme.text_muted,
+                                                        )),
+                                                ),
+                                        );
+                                    }
+                                    el.child(tray)
+                                },
+                            )
+                            .child(self.prompt_input.clone())
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .gap_1p5()
-                                    .child({
-                                        let attach_count =
-                                            self.pending_images.len() + self.pending_files.len();
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
                                         div()
-                                            .id("composer-attach-image-btn")
-                                            .flex_shrink_0()
-                                            .h(px(28.0))
-                                            .px_2()
-                                            .rounded_lg()
-                                            .bg(if attach_count > 0 {
-                                                rgb(theme.accent_surface)
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .hover(move |s| s.bg(rgb(theme.row_hover)))
-                                            .cursor_pointer()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .justify_center()
-                                            .gap_1()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.open_image_picker(cx)
-                                                }),
-                                            )
-                                            .child(icon(
-                                                Icon::Paperclip,
-                                                15.0,
-                                                if attach_count > 0 {
-                                                    theme.accent
-                                                } else {
-                                                    theme.text_muted
-                                                },
-                                            ))
-                                            .when(attach_count > 0, |el| {
-                                                el.child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(theme.accent))
-                                                        .child(format!("{attach_count}")),
-                                                )
-                                            })
-                                    })
-                                    .child(if in_no_project {
-                                        div()
-                                            .id("composer-no-project-pill")
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .hover(move |s| s.bg(rgb(theme.row_hover)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .gap_1p5()
-                                            .text_xs()
-                                            .text_color(rgb(theme.text_muted))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.toggle_project_menu(cx)
-                                                }),
-                                            )
-                                            .child(icon(
-                                                Icon::MessageSquare,
-                                                12.5,
-                                                theme.text_muted,
-                                            ))
-                                            .child("No Project")
-                                            .into_any_element()
-                                    } else {
-                                        let full = sandbox == SandboxMode::FullAccess;
-                                        div()
-                                            .id("composer-sandbox-picker")
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(if full {
-                                                rgb(if theme.is_dark { 0x2b1d0e } else { 0xfef3c7 })
-                                            } else if self.composer_popover
-                                                == Some(ComposerPopover::Sandbox)
-                                            {
-                                                rgb(theme.row_active)
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .hover(move |s| {
-                                                s.bg(if full {
-                                                    rgb(if theme.is_dark {
-                                                        0x362411
+                                            .child({
+                                                let attach_count = self.pending_images.len()
+                                                    + self.pending_files.len();
+                                                div()
+                                                    .id("composer-attach-image-btn")
+                                                    .flex_shrink_0()
+                                                    .h(px(28.0))
+                                                    .px_2()
+                                                    .rounded_lg()
+                                                    .bg(if attach_count > 0 {
+                                                        rgb(theme.accent_surface)
                                                     } else {
-                                                        0xfde68a
+                                                        rgba(0x00000000)
                                                     })
-                                                } else {
-                                                    rgb(theme.row_hover)
-                                                })
-                                            })
-                                            .cursor_pointer()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .text_xs()
-                                            .font_weight(if full {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(rgb(sb_text_col))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, w, cx| {
-                                                    this.toggle_composer_popover(
-                                                        ComposerPopover::Sandbox,
-                                                        w,
-                                                        cx,
+                                                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_1()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.open_image_picker(cx)
+                                                        }),
                                                     )
-                                                }),
-                                            )
-                                            .child(icon(sb_icon, 13.0, sb_icon_col))
-                                            .child(sandbox.label())
-                                            .into_any_element()
-                                    })
-                                    .when(!in_no_project, |el| {
-                                        let active_t = self.active_thread_summary();
-                                        let (is_wt, pill_label, is_draft) = if let Some(t) =
-                                            active_t
-                                        {
-                                            let wt = t.is_isolated_worktree();
-                                            let lbl = if wt {
-                                                t.worktree_branch
-                                                    .clone()
-                                                    .or_else(|| self.workspace_info.branch.clone())
-                                                    .unwrap_or_else(|| "Worktree".into())
+                                                    .child(icon(
+                                                        Icon::Paperclip,
+                                                        15.0,
+                                                        if attach_count > 0 {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.text_muted
+                                                        },
+                                                    ))
+                                                    .when(attach_count > 0, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(theme.accent))
+                                                                .child(format!("{attach_count}")),
+                                                        )
+                                                    })
+                                            })
+                                            .child(if in_no_project {
+                                                div()
+                                                    .id("composer-no-project-pill")
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .text_xs()
+                                                    .text_color(rgb(theme.text_muted))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.toggle_project_menu(cx)
+                                                        }),
+                                                    )
+                                                    .child(icon(
+                                                        Icon::MessageSquare,
+                                                        12.5,
+                                                        theme.text_muted,
+                                                    ))
+                                                    .child("No Project")
+                                                    .into_any_element()
                                             } else {
-                                                "Local".into()
-                                            };
-                                            (wt, lbl, false)
-                                        } else {
-                                            match &self.draft_worktree_target {
+                                                let full = sandbox == SandboxMode::FullAccess;
+                                                div()
+                                                    .id("composer-sandbox-picker")
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(if full {
+                                                        rgb(if theme.is_dark {
+                                                            0x2b1d0e
+                                                        } else {
+                                                            0xfef3c7
+                                                        })
+                                                    } else if self.composer_popover
+                                                        == Some(ComposerPopover::Sandbox)
+                                                    {
+                                                        rgb(theme.row_active)
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .hover(move |s| {
+                                                        s.bg(if full {
+                                                            rgb(if theme.is_dark {
+                                                                0x362411
+                                                            } else {
+                                                                0xfde68a
+                                                            })
+                                                        } else {
+                                                            rgb(theme.row_hover)
+                                                        })
+                                                    })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .text_xs()
+                                                    .font_weight(if full {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(rgb(sb_text_col))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, w, cx| {
+                                                            this.toggle_composer_popover(
+                                                                ComposerPopover::Sandbox,
+                                                                w,
+                                                                cx,
+                                                            )
+                                                        }),
+                                                    )
+                                                    .child(icon(sb_icon, 13.0, sb_icon_col))
+                                                    .child(sandbox.label())
+                                                    .into_any_element()
+                                            })
+                                            .when(!in_no_project, |el| {
+                                                let active_t = self.active_thread_summary();
+                                                let (is_wt, pill_label, is_draft) =
+                                                    if let Some(t) = active_t {
+                                                        let wt = t.is_isolated_worktree();
+                                                        let lbl = if wt {
+                                                            t.worktree_branch
+                                                                .clone()
+                                                                .or_else(|| {
+                                                                    self.workspace_info
+                                                                        .branch
+                                                                        .clone()
+                                                                })
+                                                                .unwrap_or_else(|| {
+                                                                    "Worktree".into()
+                                                                })
+                                                        } else {
+                                                            "Local".into()
+                                                        };
+                                                        (wt, lbl, false)
+                                                    } else {
+                                                        match &self.draft_worktree_target {
                                                 DraftWorktreeTarget::Local => {
                                                     (false, "Local".into(), true)
                                                 }
@@ -1716,10 +1792,10 @@ impl DiveApp {
                                                     (true, format!("Worktree · {b}"), true)
                                                 }
                                             }
-                                        };
-                                        let wt_pop_open = self.composer_popover
-                                            == Some(ComposerPopover::Worktree);
-                                        el.child(
+                                                    };
+                                                let wt_pop_open = self.composer_popover
+                                                    == Some(ComposerPopover::Worktree);
+                                                el.child(
                                             div()
                                                 .id("composer-worktree-picker")
                                                 .max_w(px(200.0))
@@ -1800,107 +1876,112 @@ impl DiveApp {
                                                     ))
                                                 }),
                                         )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id("composer-model-picker")
-                                            .flex_shrink_0()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_lg()
-                                            .bg(
-                                                if self.composer_popover
-                                                    == Some(ComposerPopover::ProviderModel)
-                                                {
-                                                    rgb(theme.row_active)
-                                                } else {
-                                                    rgba(0x00000000)
-                                                },
-                                            )
-                                            .hover(move |s| s.bg(rgb(theme.row_hover)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, w, cx| {
-                                                    this.toggle_composer_popover(
-                                                        ComposerPopover::ProviderModel,
-                                                        w,
-                                                        cx,
-                                                    )
-                                                }),
-                                            )
-                                            .child(icon(Icon::DiveMark, 14.5, brand_color))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(theme.text))
-                                                    .child(active_model),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(if effort == ReasoningEffort::Off {
-                                                        rgb(theme.text_faint)
-                                                    } else {
-                                                        rgb(theme.text_muted)
-                                                    })
-                                                    .child(effort.label()),
-                                            ),
+                                            }),
                                     )
                                     .child(
                                         div()
-                                            .id("composer-send-btn")
-                                            .flex_shrink_0()
-                                            .size(px(30.0))
-                                            .rounded_full()
-                                            .bg(if is_running {
-                                                rgb(0xef4444)
-                                            } else {
-                                                rgb(0x2563eb)
-                                            })
-                                            .hover(move |s| {
-                                                s.bg(if is_running {
-                                                    rgb(0xdc2626)
-                                                } else {
-                                                    rgb(0x3b82f6)
-                                                })
-                                            })
-                                            .cursor_pointer()
                                             .flex()
+                                            .flex_row()
                                             .items_center()
-                                            .justify_center()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, w, cx| {
-                                                    if this.is_active_thread_running() {
-                                                        this.cancel_active_turn(cx);
-                                                    } else {
-                                                        let text = this
-                                                            .prompt_input
-                                                            .read(cx)
-                                                            .resolved_text();
-                                                        this.handle_prompt_submit(text, w, cx);
-                                                    }
-                                                }),
+                                            .flex_shrink_0()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("composer-model-picker")
+                                                    .flex_shrink_0()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_lg()
+                                                    .bg(
+                                                        if self.composer_popover
+                                                            == Some(ComposerPopover::ProviderModel)
+                                                        {
+                                                            rgb(theme.row_active)
+                                                        } else {
+                                                            rgba(0x00000000)
+                                                        },
+                                                    )
+                                                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, w, cx| {
+                                                            this.toggle_composer_popover(
+                                                                ComposerPopover::ProviderModel,
+                                                                w,
+                                                                cx,
+                                                            )
+                                                        }),
+                                                    )
+                                                    .child(icon(Icon::DiveMark, 14.5, brand_color))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(theme.text))
+                                                            .child(active_model),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(
+                                                                if effort == ReasoningEffort::Off {
+                                                                    rgb(theme.text_faint)
+                                                                } else {
+                                                                    rgb(theme.text_muted)
+                                                                },
+                                                            )
+                                                            .child(effort.label()),
+                                                    ),
                                             )
-                                            .child(if is_running {
-                                                icon(Icon::Square, 11.0, 0xffffff)
-                                            } else {
-                                                icon(Icon::ArrowUp, 15.0, 0xffffff)
-                                            }),
+                                            .child(
+                                                div()
+                                                    .id("composer-send-btn")
+                                                    .flex_shrink_0()
+                                                    .size(px(30.0))
+                                                    .rounded_full()
+                                                    .bg(if is_running {
+                                                        rgb(0xef4444)
+                                                    } else {
+                                                        rgb(0x2563eb)
+                                                    })
+                                                    .hover(move |s| {
+                                                        s.bg(if is_running {
+                                                            rgb(0xdc2626)
+                                                        } else {
+                                                            rgb(0x3b82f6)
+                                                        })
+                                                    })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, w, cx| {
+                                                            if this.is_active_thread_running() {
+                                                                this.cancel_active_turn(cx);
+                                                            } else {
+                                                                let text = this
+                                                                    .prompt_input
+                                                                    .read(cx)
+                                                                    .resolved_text();
+                                                                this.handle_prompt_submit(
+                                                                    text, w, cx,
+                                                                );
+                                                            }
+                                                        }),
+                                                    )
+                                                    .child(if is_running {
+                                                        icon(Icon::Square, 11.0, 0xffffff)
+                                                    } else {
+                                                        icon(Icon::ArrowUp, 15.0, 0xffffff)
+                                                    }),
+                                            ),
                                     ),
                             ),
                     ),
@@ -2022,7 +2103,6 @@ impl DiveApp {
         // consumes it in the same frame — eliminating the async-timer race that snapped user scrolls back.
         let should_follow_bottom = std::mem::take(&mut self.pending_scroll_to_bottom)
             || (self.auto_scroll_pinned
-                && self.viewing_subagent.is_none()
                 && self.is_active_thread_running()
                 && !self.is_user_actively_scrolling());
         if should_follow_bottom {
@@ -2109,17 +2189,8 @@ impl DiveApp {
             .items_center()
             .gap(row_gap);
 
-        let inspecting_sub = self.viewing_subagent.is_some();
-        let active_events: &[ThreadEvent] = if inspecting_sub {
-            &self.subagent_events
-        } else {
-            &self.events
-        };
-        let is_loading = if inspecting_sub {
-            self.loading_subagent_events
-        } else {
-            self.active_thread.is_some() && self.loading_thread == self.active_thread
-        };
+        let active_events: &[ThreadEvent] = &self.events;
+        let is_loading = self.active_thread.is_some() && self.loading_thread == self.active_thread;
         let mut nav_turns: Vec<(usize, usize, String)> = Vec::new();
         let mut rendered_count = 0usize;
 
@@ -2195,31 +2266,8 @@ impl DiveApp {
                             ),
                     ),
             );
-        } else if active_events.is_empty() && (inspecting_sub || !self.is_active_thread_running()) {
-            if inspecting_sub {
-                let sub_running = self
-                    .viewing_subagent
-                    .as_ref()
-                    .is_some_and(|s| s.status == dive_proto::SubagentRunStatus::Running);
-                scroll_col = scroll_col.child(
-                    div()
-                        .mt_20()
-                        .w_full()
-                        .max_w(px(780.0))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(Icon::Sparkles, 18.0, theme.accent))
-                        .child(div().text_sm().text_color(rgb(theme.text_muted)).child(
-                            if sub_running {
-                                "Subagent is starting up…"
-                            } else {
-                                "No persisted transcript events for this subagent."
-                            },
-                        )),
-                );
-            } else if self.active_thread.is_none() {
+        } else if active_events.is_empty() && !self.is_active_thread_running() {
+            if self.active_thread.is_none() {
                 let proj_label = self.active_project().map(|p| p.name.clone());
                 let is_no_proj = proj_label.is_none();
                 scroll_col = scroll_col.child(
@@ -2319,7 +2367,7 @@ impl DiveApp {
                 },
             }
 
-            let is_streaming_here = !inspecting_sub && self.is_active_thread_running();
+            let is_streaming_here = self.is_active_thread_running();
             let skip_in_flight_tools_from =
                 compute_active_turn_skip_from(active_events, is_streaming_here);
             let mut turn_started_ts: Option<DateTime<Utc>> = None;
@@ -2505,7 +2553,7 @@ impl DiveApp {
                     }
                 }
             }
-            if !inspecting_sub && let Some(stream) = self.active_stream() {
+            if let Some(stream) = self.active_stream() {
                 scroll_col = scroll_col.child(
                     div()
                         .w_full()
@@ -2828,12 +2876,9 @@ impl DiveApp {
         let mut body = div()
             .w_full()
             .min_w_0()
-            .ml(px(11.0))
-            .pl_3()
+            .pl(px(24.0))
             .pr_2()
             .py_1()
-            .border_l_2()
-            .border_color(rgb(theme.border_subtle))
             .flex()
             .flex_col()
             .gap_1p5()
@@ -2890,7 +2935,7 @@ impl DiveApp {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap_2p5()
                 .text_xs()
                 .whitespace_nowrap()
                 .text_color(if expanded {
@@ -2900,7 +2945,7 @@ impl DiveApp {
                 })
                 .child(icon(
                     Icon::Brain,
-                    12.5,
+                    13.5,
                     if expanded {
                         theme.accent
                     } else {
@@ -2915,15 +2960,9 @@ impl DiveApp {
                         .whitespace_nowrap()
                         .child(headline),
                 )
-                .child(icon(
-                    if expanded {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    },
-                    11.0,
-                    theme.text_faint,
-                )),
+                .when(expanded, |el| {
+                    el.child(icon(Icon::ChevronDown, 11.0, theme.text_faint))
+                }),
         );
         if expanded {
             let full_key = format!("full-think:{row_id}");
@@ -2984,10 +3023,10 @@ impl DiveApp {
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
+            .gap_2p5()
             .text_xs()
             .whitespace_nowrap()
-            .child(icon(act_icon, 12.5, act_col));
+            .child(icon(act_icon, 13.5, act_col));
 
         if is_cmd && !target.is_empty() {
             // T3 style: `>_ ls -la ~/.dive ...` directly on the row.
@@ -3057,15 +3096,9 @@ impl DiveApp {
                 );
             }
         }
-        hdr = hdr.child(icon(
-            if expanded {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            },
-            11.0,
-            theme.text_faint,
-        ));
+        if expanded {
+            hdr = hdr.child(icon(Icon::ChevronDown, 11.0, theme.text_faint));
+        }
         row = row.child(hdr);
 
         if expanded {
@@ -3074,12 +3107,9 @@ impl DiveApp {
             let mut detail_body = div()
                 .w_full()
                 .min_w_0()
-                .ml(px(11.0))
-                .pl_3()
+                .pl(px(24.0))
                 .pr_1()
                 .py_1()
-                .border_l_2()
-                .border_color(rgb(theme.border_subtle))
                 .flex()
                 .flex_col()
                 .gap_2();
@@ -3353,37 +3383,40 @@ impl DiveApp {
                     if let Some(sub) = matched_sub {
                         let open_sub = sub.clone();
                         let sub_running = sub.status == dive_proto::SubagentRunStatus::Running;
-                        let (st_col, st_bg) = match sub.status {
-                            dive_proto::SubagentRunStatus::Running => {
-                                (theme.accent, theme.accent_surface)
-                            }
-                            dive_proto::SubagentRunStatus::Completed => {
-                                (theme.success, theme.surface_raised)
-                            }
-                            dive_proto::SubagentRunStatus::Failed => {
-                                (theme.error, theme.error_surface)
-                            }
-                            dive_proto::SubagentRunStatus::Cancelled => {
-                                (theme.text_muted, theme.surface_raised)
-                            }
+                        let st_col = match sub.status {
+                            dive_proto::SubagentRunStatus::Running => theme.accent,
+                            dive_proto::SubagentRunStatus::Completed => theme.success,
+                            dive_proto::SubagentRunStatus::Failed => theme.error,
+                            dive_proto::SubagentRunStatus::Cancelled => theme.text_muted,
                         };
                         let meta = format!(
-                            "{} · {} steps · {} tok · {}",
-                            sub.mode,
+                            "{} · {} steps · {}",
+                            if sub_running {
+                                "Running"
+                            } else {
+                                subagent_status_label(sub.status)
+                            },
                             sub.steps,
-                            format_compact_tokens(sub.completion_tokens),
                             format_subagent_elapsed_ms(sub.elapsed_ms)
                         );
                         detail_body = detail_body.child(
                             div()
+                                .id(SharedString::from(format!("{row_id}-open-dock-sub")))
                                 .w_full()
                                 .min_w_0()
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded_md()
+                                .cursor_pointer()
                                 .bg(rgb(theme.surface))
-                                .border_1()
-                                .border_color(rgb(theme.border_subtle))
+                                .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_execution_dock_subagent(open_sub.clone(), cx);
+                                    }),
+                                )
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -3391,70 +3424,41 @@ impl DiveApp {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .min_w_0()
-                                        .gap_1p5()
-                                        .child(icon(Icon::Sparkles, 12.0, theme.accent))
+                                        .gap_2()
+                                        .child(icon(Icon::Sparkles, 12.0, st_col))
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(theme.text))
-                                                .child(sub.subagent_id.clone()),
+                                                .child(sub.task.clone()),
                                         )
                                         .child(
                                             div()
-                                                .px_1p5()
-                                                .py(px(0.5))
-                                                .rounded_full()
-                                                .bg(rgb(st_bg))
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(st_col))
-                                                .child(if sub_running {
-                                                    "Running"
-                                                } else {
-                                                    subagent_status_label(sub.status)
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(10.5))
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
                                                 .text_color(rgb(theme.text_faint))
                                                 .child(meta),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!("{row_id}-inspect-sub")))
                                         .flex_shrink_0()
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(rgb(theme.surface_raised))
-                                        .border_1()
-                                        .border_color(rgb(theme.border_subtle))
-                                        .hover(move |s| s.bg(rgb(theme.row_hover)))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.open_subagent_view(open_sub.clone(), cx);
-                                            }),
-                                        )
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap_1()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(theme.text))
-                                        .child("Inspect")
-                                        .child(icon(Icon::ArrowRight, 10.5, theme.accent)),
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(theme.text_muted))
+                                        .child("Open")
+                                        .child(icon(Icon::ArrowRight, 10.5, theme.text_muted)),
                                 ),
                         );
                     }
@@ -3759,11 +3763,7 @@ impl DiveApp {
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
-                .when(expanded, |el| {
-                    el.pb_1p5()
-                        .border_b_1()
-                        .border_color(rgb(theme.border_subtle))
-                })
+                .py_0p5()
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3834,10 +3834,7 @@ impl DiveApp {
             let mut list = div()
                 .w_full()
                 .min_w_0()
-                .ml(px(6.0))
-                .pl_3()
-                .border_l_2()
-                .border_color(rgb(theme.border_subtle))
+                .pl(px(18.0))
                 .flex()
                 .flex_col()
                 .gap_1();
@@ -3951,11 +3948,7 @@ impl DiveApp {
                 div()
                     .id("live-working-header")
                     .w_full()
-                    .when(work_open, |el| {
-                        el.pb_1p5()
-                            .border_b_1()
-                            .border_color(rgb(theme.border_subtle))
-                    })
+                    .py_0p5()
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -4006,10 +3999,7 @@ impl DiveApp {
                 let mut entries_list = div()
                     .w_full()
                     .min_w_0()
-                    .ml(px(6.0))
-                    .pl_3()
-                    .border_l_2()
-                    .border_color(rgb(theme.border_subtle))
+                    .pl(px(18.0))
                     .flex()
                     .flex_col()
                     .gap_1();
@@ -5082,6 +5072,7 @@ mod tests {
                     name: "run_command".into(),
                     output: "ok".into(),
                     is_error: false,
+                    duration_ms: None,
                 },
                 timestamp: t0 + Duration::seconds(30),
             },
@@ -5179,6 +5170,7 @@ mod tests {
                     name: "todo_write".into(),
                     output: "invalid".into(),
                     is_error: true,
+                    duration_ms: None,
                 },
                 timestamp: now,
             },

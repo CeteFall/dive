@@ -485,31 +485,54 @@ impl HarnessEngine {
             let adjusted_soft_cap = self
                 .soft_compaction_tokens
                 .map(|cap| calibrator.adjusted_budget(cap));
+            let hard_override_tokens =
+                (step_budget.saturating_mul(context::HARD_COMPACTION_OVERRIDE_PCT) / 100) as u64;
             if step > 0
-                && last_mid_turn_compact_step.is_none_or(|prev| step >= prev + 8)
+                && last_mid_turn_compact_step.is_none_or(|prev| step >= prev + 4)
                 && let Some((compacted_events, before_tokens)) = should_persist_mid_turn_compaction(
                     &history,
                     turn_id,
                     step_budget,
                     adjusted_soft_cap,
                 )
+                && (last_mid_turn_compact_step.is_none_or(|prev| step >= prev + 10)
+                    || before_tokens >= hard_override_tokens)
             {
                 let summary = self
                     .summarize_history_for_compaction(&history, cancel)
                     .await?;
-                let after_tokens = estimate_text_tokens(&summary) as u64 + 16;
-                let compact_ev = ThreadEvent::Compacted {
+                let provisional_after = estimate_text_tokens(&summary) as u64 + 16;
+                let mut compact_ev = ThreadEvent::Compacted {
                     thread_id,
                     turn_id,
                     summary,
                     compacted_events,
                     estimated_tokens_before: before_tokens,
-                    estimated_tokens_after: after_tokens,
+                    estimated_tokens_after: provisional_after,
                     timestamp: Utc::now(),
                 };
-                self.append_event_async(thread_id, compact_ev.clone())
-                    .await?;
-                history.push(compact_ev);
+                history.push(compact_ev.clone());
+                let after_tokens = estimate_messages_tokens(&events_to_messages_with_refs(
+                    &history,
+                    turn_id,
+                    &referenced_sessions,
+                    step_budget,
+                )) as u64;
+                if let ThreadEvent::Compacted {
+                    estimated_tokens_after,
+                    ..
+                } = &mut compact_ev
+                {
+                    *estimated_tokens_after = after_tokens;
+                }
+                if let Some(ThreadEvent::Compacted {
+                    estimated_tokens_after,
+                    ..
+                }) = history.last_mut()
+                {
+                    *estimated_tokens_after = after_tokens;
+                }
+                self.append_event_async(thread_id, compact_ev).await?;
                 last_mid_turn_compact_step = Some(step);
                 tracing::info!(
                     thread_id = %thread_id.0,
@@ -803,6 +826,7 @@ impl HarnessEngine {
                         let cid = call.id.clone();
                         let cname = call.name.clone();
                         let handle = tokio::spawn(async move {
+                            let started = Instant::now();
                             let ctx = ToolContext {
                                 sandbox: sandbox.as_ref(),
                                 policy: &pol,
@@ -814,12 +838,14 @@ impl HarnessEngine {
                                     name: cname,
                                     output,
                                     is_error: false,
+                                    duration_ms: Some(started.elapsed().as_millis() as u64),
                                 },
                                 Err(err) => ToolResult {
                                     tool_call_id: cid,
                                     name: cname,
                                     output: err,
                                     is_error: true,
+                                    duration_ms: Some(started.elapsed().as_millis() as u64),
                                 },
                             };
                             (res, Utc::now())
@@ -1109,6 +1135,7 @@ impl HarnessEngine {
                             output: "tool execution failed unexpectedly (prefetched task panicked)"
                                 .into(),
                             is_error: true,
+                            duration_ms: None,
                         },
                         Utc::now(),
                     ),
@@ -1177,6 +1204,7 @@ impl HarnessEngine {
                         name: call.name.clone(),
                         output: reason,
                         is_error: true,
+                        duration_ms: None,
                     };
                     let completed_at = Utc::now();
                     on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
@@ -1232,19 +1260,24 @@ impl HarnessEngine {
             });
             if let Some(handle) = existing_handle {
                 set.spawn(async move {
-                    let outcome = match handle.await {
+                    let (outcome, duration_ms) = match handle.await {
                         Ok((res, _)) => {
+                            let d = res.duration_ms;
                             if res.is_error {
-                                Err(res.output)
+                                (Err(res.output), d)
                             } else {
-                                Ok(res.output)
+                                (Ok(res.output), d)
                             }
                         }
-                        Err(_) => Err(
-                            "tool execution failed unexpectedly (prefetched task panicked)".into(),
+                        Err(_) => (
+                            Err(
+                                "tool execution failed unexpectedly (prefetched task panicked)"
+                                    .into(),
+                            ),
+                            None,
                         ),
                     };
-                    (member_indices, outcome)
+                    (member_indices, outcome, duration_ms)
                 });
                 continue;
             }
@@ -1255,13 +1288,15 @@ impl HarnessEngine {
             let sem_clone = sem.clone();
             set.spawn(async move {
                 let _permit = sem_clone.acquire_owned().await;
+                let started = Instant::now();
                 let ctx = ToolContext {
                     sandbox: sandbox.as_ref(),
                     policy: &pol,
                     thread_id,
                 };
                 let outcome = tool.execute(&ctx, args).await;
-                (member_indices, outcome)
+                let duration_ms = Some(started.elapsed().as_millis() as u64);
+                (member_indices, outcome, duration_ms)
             });
         }
 
@@ -1282,7 +1317,7 @@ impl HarnessEngine {
             };
             let Some(joined) = next else { break };
             match joined {
-                Ok((member_indices, outcome)) => {
+                Ok((member_indices, outcome, duration_ms)) => {
                     let completed_at = Utc::now();
                     for idx in member_indices {
                         let call = &calls[idx];
@@ -1292,12 +1327,14 @@ impl HarnessEngine {
                                 name: call.name.clone(),
                                 output: output.clone(),
                                 is_error: false,
+                                duration_ms,
                             },
                             Err(err) => ToolResult {
                                 tool_call_id: call.id.clone(),
                                 name: call.name.clone(),
                                 output: err.clone(),
                                 is_error: true,
+                                duration_ms,
                             },
                         };
                         on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
@@ -1321,6 +1358,7 @@ impl HarnessEngine {
                         name: call.name.clone(),
                         output: "tool execution failed unexpectedly (task panicked)".into(),
                         is_error: true,
+                        duration_ms: None,
                     };
                     let completed_at = Utc::now();
                     on_chunk(TurnStreamChunk::ToolCompleted(res.clone()));
@@ -1347,6 +1385,7 @@ impl HarnessEngine {
                 name: call.name.clone(),
                 output: format!("unknown tool: {}", call.name),
                 is_error: true,
+                duration_ms: None,
             };
         };
 
@@ -1358,9 +1397,11 @@ impl HarnessEngine {
                 name: call.name.clone(),
                 output: reason,
                 is_error: true,
+                duration_ms: None,
             };
         }
 
+        let started = Instant::now();
         let ctx = ToolContext {
             sandbox: self.sandbox.as_ref(),
             policy,
@@ -1372,12 +1413,14 @@ impl HarnessEngine {
                 name: call.name.clone(),
                 output,
                 is_error: false,
+                duration_ms: Some(started.elapsed().as_millis() as u64),
             },
             Err(err) => ToolResult {
                 tool_call_id: call.id.clone(),
                 name: call.name.clone(),
                 output: err,
                 is_error: true,
+                duration_ms: Some(started.elapsed().as_millis() as u64),
             },
         }
     }
@@ -1735,6 +1778,7 @@ mod tests {
                 name: "read_file".into(),
                 output: "old_file_body\n".repeat(400),
                 is_error: false,
+                duration_ms: None,
             },
             timestamp: Utc::now(),
         });
@@ -1761,6 +1805,7 @@ mod tests {
                 name: "edit_file".into(),
                 output: "replaced 1 occurrence in src/lib.rs".into(),
                 is_error: false,
+                duration_ms: None,
             },
             timestamp: Utc::now(),
         });
@@ -1792,6 +1837,7 @@ mod tests {
                         "log_line\n".repeat(300)
                     ),
                     is_error: i == 8,
+                    duration_ms: None,
                 },
                 timestamp: Utc::now(),
             });
@@ -2278,6 +2324,7 @@ mod tests {
                     name: "write_file".into(),
                     output: format!("wrote 1200 bytes to src/mod_{i}.rs"),
                     is_error: false,
+                    duration_ms: None,
                 },
                 timestamp: Utc::now(),
             });
@@ -2309,6 +2356,7 @@ mod tests {
                 name: "read_file".into(),
                 output: fresh_body.clone(),
                 is_error: false,
+                duration_ms: None,
             },
             timestamp: Utc::now(),
         });
@@ -2510,6 +2558,7 @@ mod tests {
                     name: "run_command".into(),
                     output: body.clone(),
                     is_error: false,
+                    duration_ms: None,
                 },
                 timestamp: Utc::now(),
             });
@@ -2692,6 +2741,7 @@ mod tests {
             name: "run_command".into(),
             output: "error[E0425]: cannot find value `foo`".into(),
             is_error: true,
+            duration_ms: None,
         };
 
         let now = Utc::now();
@@ -2721,6 +2771,7 @@ mod tests {
             name: "edit_file".into(),
             output: "ok".into(),
             is_error: false,
+            duration_ms: None,
         };
         assert!(tracker.observe(&[edit_call], &[(ok_res, now)]).is_none());
         assert!(tracker.observe(&[call], &[err_pair]).is_none());
@@ -3013,6 +3064,89 @@ mod tests {
         assert!(sys.contains("Assigned File Ownership"));
         assert!(sys.contains("- `src/api/mod.rs`"));
         assert!(sys.contains("- `src/api/routes.rs`"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_records_independent_per_tool_duration_ms() {
+        struct SlowWriteTool;
+        #[async_trait]
+        impl Tool for SlowWriteTool {
+            fn schema(&self) -> dive_llm::ToolSchema {
+                dive_llm::ToolSchema {
+                    name: "slow_op".into(),
+                    description: "Sleeps 120ms".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+            async fn execute(
+                &self,
+                _ctx: &ToolContext<'_>,
+                _args: Value,
+            ) -> Result<String, String> {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                Ok("slow-done".into())
+            }
+        }
+
+        struct FastWriteTool;
+        #[async_trait]
+        impl Tool for FastWriteTool {
+            fn schema(&self) -> dive_llm::ToolSchema {
+                dive_llm::ToolSchema {
+                    name: "fast_op".into(),
+                    description: "Returns immediately".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+            async fn execute(
+                &self,
+                _ctx: &ToolContext<'_>,
+                _args: Value,
+            ) -> Result<String, String> {
+                Ok("fast-done".into())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dive-dur-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let provider: Arc<dyn ModelProvider> = Arc::new(MockDeepSeek {
+            calls: AtomicUsize::new(0),
+        });
+        let sandbox: Arc<dyn SandboxRunner> = Arc::new(LocalProcessSandbox);
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(SlowWriteTool));
+        reg.register(Arc::new(FastWriteTool));
+        let engine = HarnessEngine::new(provider, sandbox, store, reg, "sys", "deepseek-chat");
+
+        let policy = SandboxPolicy::strict(dir.clone());
+        let calls = vec![
+            ToolCall {
+                id: "c-slow".into(),
+                name: "slow_op".into(),
+                arguments_json: "{}".into(),
+            },
+            ToolCall {
+                id: "c-fast".into(),
+                name: "fast_op".into(),
+                arguments_json: "{}".into(),
+            },
+        ];
+        let (results, cancelled) = engine
+            .execute_tool_batch(&calls, &policy, None, None, &|_| {})
+            .await;
+        assert!(!cancelled);
+        assert_eq!(results.len(), 2);
+
+        let slow_ms = results[0].0.duration_ms.expect("slow_op duration_ms");
+        let fast_ms = results[1].0.duration_ms.expect("fast_op duration_ms");
+        assert!(slow_ms >= 90, "expected slow_op >= 90ms, got {slow_ms}ms");
+        assert!(
+            fast_ms < 50,
+            "fast_op duration_ms must exclude sibling wait time, got {fast_ms}ms"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

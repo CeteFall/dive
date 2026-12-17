@@ -11,13 +11,24 @@ const RECENT_TOOL_RESULTS_VERBATIM: usize = 4;
 /// of the effective message budget.
 pub const COMPACTION_TRIGGER_PCT: usize = 82;
 
+/// Hard-limit % of effective budget at which low-yield/cooldown guards are bypassed so
+/// compaction always runs before hitting per-step truncation or context overflow.
+pub const HARD_COMPACTION_OVERRIDE_PCT: usize = 92;
+
 /// Maximum number of recent completed tool-step batches carried verbatim across a mid-turn
 /// `ThreadEvent::Compacted` boundary so the model keeps exact working context immediately
-/// after compaction.
-const MID_TURN_HOT_TAIL_MAX_BATCHES: usize = 6;
+/// after compaction without bloating the post-compaction baseline.
+const MID_TURN_HOT_TAIL_MAX_BATCHES: usize = 3;
 
 /// Token ceiling for the carried mid-turn hot tail window.
-const MID_TURN_HOT_TAIL_MAX_TOKENS: usize = 24_000;
+const MID_TURN_HOT_TAIL_MAX_TOKENS: usize = 10_000;
+
+/// Character cap for individual tool outputs carried inside a mid-turn hot tail.
+const HOT_TAIL_MAX_TOOL_OUTPUT_CHARS: usize = 3_000;
+
+/// Character cap for large file-write/edit payloads inside carried hot-tail or older compacted
+/// assistant tool-call arguments (the file edits are already on disk).
+const HOT_TAIL_MAX_WRITE_ARG_CHARS: usize = 1_500;
 
 pub const COMPACTION_SYSTEM_PROMPT: &str = "\
 You are compacting an ongoing software-engineering conversation so the assistant can continue seamlessly without losing critical context.
@@ -75,8 +86,8 @@ impl TokenCalibrator {
         if estimated_prompt_tokens < 64 || actual_prompt_tokens == 0 {
             return;
         }
-        let sample = (actual_prompt_tokens as f64 / estimated_prompt_tokens as f64).clamp(0.5, 3.0);
-        self.ratio = (self.ratio * 0.4 + sample * 0.6).clamp(0.6, 2.5);
+        let sample = (actual_prompt_tokens as f64 / estimated_prompt_tokens as f64).clamp(0.6, 2.2);
+        self.ratio = (self.ratio * 0.65 + sample * 0.35).clamp(0.7, 1.8);
     }
 
     pub fn ratio(&self) -> f64 {
@@ -218,7 +229,26 @@ pub fn should_persist_mid_turn_compaction(
         Some(cap) => pct_threshold.min(cap),
         None => pct_threshold,
     };
-    (estimated >= threshold).then_some((compactable_count, estimated as u64))
+    if estimated < threshold {
+        return None;
+    }
+
+    // Prevent back-to-back low-yield compactions right after an earlier checkpoint: unless we
+    // are approaching the hard context ceiling, require substantial new history beyond the
+    // previous summary + carried hot tail before invalidating the KV cache again.
+    let hard_override = step_budget.saturating_mul(HARD_COMPACTION_OVERRIDE_PCT) / 100;
+    if estimated < hard_override
+        && matches!(window.first(), Some(ThreadEvent::Compacted { .. }))
+        && window.len() > 1
+    {
+        let new_only_msgs = map_events_to_raw_messages(&window[1..], current_turn_id);
+        let new_tokens = estimate_messages_tokens(&new_only_msgs);
+        if new_tokens < threshold / 3 {
+            return None;
+        }
+    }
+
+    Some((compactable_count, estimated as u64))
 }
 
 /// Builds a compact transcript of events to feed into the tool-less compaction summarizer.
@@ -509,6 +539,85 @@ fn build_active_messages(events: &[ThreadEvent], current_turn_id: TurnId) -> Vec
     post_msgs
 }
 
+/// Deterministically folds oversized file-body arguments on already-executed `write_file`,
+/// `edit_file`, and `multi_edit` tool calls while preserving valid JSON and exact file paths.
+/// Only called at compaction boundaries (hot tail) or during over-budget Pass 2 pruning so
+/// normal in-budget KV-cache prefixes are never mutated.
+fn compact_oversized_tool_call_args(call: &mut ToolCall, max_field_chars: usize) {
+    if call.arguments_json.len() <= max_field_chars + 256 {
+        return;
+    }
+    match call.name.as_str() {
+        "write_file" => {
+            let Ok(mut v) = serde_json::from_str::<Value>(&call.arguments_json) else {
+                return;
+            };
+            if let Some(content) = v.get("content").and_then(Value::as_str)
+                && content.chars().count() > max_field_chars
+            {
+                let folded = truncate_head_tail(
+                    content,
+                    max_field_chars,
+                    "omitted written file body already on disk",
+                );
+                v["content"] = Value::String(folded);
+                if let Ok(serialized) = serde_json::to_string(&v) {
+                    call.arguments_json = serialized;
+                }
+            }
+        }
+        "edit_file" => {
+            let Ok(mut v) = serde_json::from_str::<Value>(&call.arguments_json) else {
+                return;
+            };
+            let half = (max_field_chars / 2).max(256);
+            let mut changed = false;
+            for key in ["old_string", "new_string"] {
+                if let Some(s) = v.get(key).and_then(Value::as_str)
+                    && s.chars().count() > half
+                {
+                    v[key] = Value::String(truncate_head_tail(
+                        s,
+                        half,
+                        "omitted edit payload already applied",
+                    ));
+                    changed = true;
+                }
+            }
+            if changed && let Ok(serialized) = serde_json::to_string(&v) {
+                call.arguments_json = serialized;
+            }
+        }
+        "multi_edit" => {
+            let Ok(mut v) = serde_json::from_str::<Value>(&call.arguments_json) else {
+                return;
+            };
+            let half = (max_field_chars / 2).max(256);
+            let mut changed = false;
+            if let Some(edits) = v.get_mut("edits").and_then(Value::as_array_mut) {
+                for item in edits {
+                    for key in ["old_string", "new_string"] {
+                        if let Some(s) = item.get(key).and_then(Value::as_str)
+                            && s.chars().count() > half
+                        {
+                            item[key] = Value::String(truncate_head_tail(
+                                s,
+                                half,
+                                "omitted edit payload already applied",
+                            ));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed && let Ok(serialized) = serde_json::to_string(&v) {
+                call.arguments_json = serialized;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Extracts up to `MID_TURN_HOT_TAIL_MAX_BATCHES` complete tool-call/result batches immediately
 /// preceding a mid-turn `ThreadEvent::Compacted` event (bounded by `MID_TURN_HOT_TAIL_MAX_TOKENS`).
 fn extract_mid_turn_hot_tail(
@@ -559,11 +668,27 @@ fn extract_mid_turn_hot_tail(
     // is no `UserMessage` in the slice.
     pre_msgs.retain(|m| m.role != ModelRole::User);
 
-    // Strip verbose pre-compaction reasoning text to save tokens while preserving empty
-    // `reasoning_content: Some("")` on active-turn assistant tool calls for DeepSeek compliance.
+    // Deterministically normalize carried hot-tail messages so a single giant write_file payload
+    // or verbose tool output cannot bloat the post-compaction baseline:
+    // - Strip verbose pre-compaction reasoning text (keeping empty `Some("")` for DeepSeek).
+    // - Fold oversized write_file/edit_file/multi_edit payloads already applied on disk.
+    // - Cap individual hot-tail tool outputs.
     for msg in &mut pre_msgs {
-        if msg.role == ModelRole::Assistant && msg.reasoning_content.is_some() {
-            msg.reasoning_content = Some(String::new());
+        if msg.role == ModelRole::Assistant {
+            if msg.reasoning_content.is_some() {
+                msg.reasoning_content = Some(String::new());
+            }
+            for tc in &mut msg.tool_calls {
+                compact_oversized_tool_call_args(tc, HOT_TAIL_MAX_WRITE_ARG_CHARS);
+            }
+        } else if msg.role == ModelRole::Tool
+            && msg.content.chars().count() > HOT_TAIL_MAX_TOOL_OUTPUT_CHARS
+        {
+            msg.content = truncate_head_tail(
+                &msg.content,
+                HOT_TAIL_MAX_TOOL_OUTPUT_CHARS,
+                "trimmed hot-tail tool output",
+            );
         }
     }
 
@@ -574,6 +699,7 @@ fn extract_mid_turn_hot_tail(
 
     let mut selected_ranges: Vec<(usize, usize)> = Vec::new();
     let mut used_tokens = 0usize;
+    let mut out = Vec::new();
     for &(s, e) in ranges.iter().rev().take(MID_TURN_HOT_TAIL_MAX_BATCHES) {
         let step_tokens = estimate_messages_tokens(&pre_msgs[s..e]);
         if !selected_ranges.is_empty() && used_tokens + step_tokens > MID_TURN_HOT_TAIL_MAX_TOKENS {
@@ -582,25 +708,69 @@ fn extract_mid_turn_hot_tail(
         if selected_ranges.is_empty() && step_tokens > MID_TURN_HOT_TAIL_MAX_TOKENS {
             // Still preserve the single most recent step with bounded tool outputs so the model
             // always sees the immediate result it was acting on.
-            let mut single = pre_msgs[s..e].to_vec();
-            for m in &mut single {
-                if m.role == ModelRole::Tool && m.content.chars().count() > 4_000 {
-                    m.content =
-                        truncate_head_tail(&m.content, 4_000, "trimmed hot-tail tool output");
-                }
-            }
-            return single;
+            out.extend_from_slice(&pre_msgs[s..e]);
+            break;
         }
         used_tokens += step_tokens;
         selected_ranges.push((s, e));
     }
-    selected_ranges.reverse();
-
-    let mut out = Vec::new();
-    for (s, e) in selected_ranges {
-        out.extend_from_slice(&pre_msgs[s..e]);
+    if out.is_empty() {
+        selected_ranges.reverse();
+        for (s, e) in selected_ranges {
+            out.extend_from_slice(&pre_msgs[s..e]);
+        }
     }
+    remap_hot_tail_tool_call_ids(&mut out, compacted_idx);
     out
+}
+
+/// Deterministically remaps `tool_call_id`s inside a carried mid-turn hot tail so both
+/// `Assistant.tool_calls[].id` and matching `Tool.tool_call_id` use fresh, collision-free IDs
+/// (`<= 40` ASCII `[a-zA-Z0-9_-]` chars, valid for both Anthropic and OpenAI APIs).
+///
+/// This prevents stateful reasoning gateways/proxies that cache `thinking` blocks by `tool_use_id`
+/// from silently re-injecting stripped pre-compaction reasoning tokens back into the compacted
+/// prompt, while remaining 100% deterministic across subsequent steps for KV-cache prefix hits.
+fn remap_hot_tail_tool_call_ids(msgs: &mut [InferenceMessage], compacted_idx: usize) {
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    let mut seq = 0usize;
+    for msg in msgs.iter_mut() {
+        if msg.role == ModelRole::Assistant {
+            for tc in &mut msg.tool_calls {
+                let remapped = id_map
+                    .entry(tc.id.clone())
+                    .or_insert_with(|| {
+                        let prefix = format!("c{compacted_idx}_{seq}_");
+                        seq += 1;
+                        let sanitized: String = tc
+                            .id
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let max_tail = 40usize.saturating_sub(prefix.len());
+                        let tail = if sanitized.len() > max_tail {
+                            &sanitized[sanitized.len() - max_tail..]
+                        } else {
+                            &sanitized
+                        };
+                        format!("{prefix}{tail}")
+                    })
+                    .clone();
+                tc.id = remapped;
+            }
+        } else if msg.role == ModelRole::Tool
+            && let Some(orig) = msg.tool_call_id.as_deref()
+            && let Some(remapped) = id_map.get(orig)
+        {
+            msg.tool_call_id = Some(remapped.clone());
+        }
+    }
 }
 
 const SWARM_COORDINATOR_REMINDER: &str = "\
@@ -611,28 +781,46 @@ Swarm mode is active for this request. Coordinate parallel `subagent` workers wh
 - Give each worker a self-contained brief with clear scope, interface expectations, and verification criteria, then integrate and verify end-to-end before replying.\n\
 </system-reminder>";
 
-/// Expands a leading `/swarm` slash command in a user message into a swarm coordinator directive
-/// for inference while leaving the stored `ThreadEvent::UserMessage` clean for UI display.
+/// Expands a leading or trailing standalone `/swarm` slash command in a user message into a swarm
+/// coordinator directive for inference while leaving the stored `ThreadEvent::UserMessage` clean for UI display.
 pub fn expand_swarm_command(content: &str) -> Cow<'_, str> {
-    let trimmed = content.trim_start();
-    let Some(rest) = trimmed
-        .get(..6)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("/swarm"))
-        .and_then(|_| trimmed.get(6..))
-    else {
-        return Cow::Borrowed(content);
-    };
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+    fn is_swarm_token(tok: &str) -> bool {
+        tok.strip_prefix('/')
+            .or_else(|| tok.strip_prefix('／'))
+            .is_some_and(|rest| rest.eq_ignore_ascii_case("swarm"))
+    }
+
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
         return Cow::Borrowed(content);
     }
-    let task = rest.trim();
-    if task.is_empty() {
-        Cow::Owned(format!(
-            "Switch to Swarm Coordinator mode for this thread and parallelize the remaining work using `subagent` workers.\n\n{SWARM_COORDINATOR_REMINDER}"
-        ))
-    } else {
-        Cow::Owned(format!("{task}\n\n{SWARM_COORDINATOR_REMINDER}"))
+
+    // Check leading standalone `/swarm` token.
+    let first_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let first_tok = &trimmed[..first_end];
+    if is_swarm_token(first_tok) {
+        let task = trimmed[first_end..].trim();
+        return if task.is_empty() {
+            Cow::Owned(format!(
+                "Switch to Swarm Coordinator mode for this thread and parallelize the remaining work using `subagent` workers.\n\n{SWARM_COORDINATOR_REMINDER}"
+            ))
+        } else {
+            Cow::Owned(format!("{task}\n\n{SWARM_COORDINATOR_REMINDER}"))
+        };
     }
+
+    // Check trailing standalone `/swarm` token (e.g. "<task> /swarm").
+    let last_start = trimmed
+        .rfind(char::is_whitespace)
+        .map(|i| i + trimmed[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let last_tok = &trimmed[last_start..];
+    if last_start > 0 && is_swarm_token(last_tok) {
+        let task = trimmed[..last_start].trim_end();
+        return Cow::Owned(format!("{task}\n\n{SWARM_COORDINATOR_REMINDER}"));
+    }
+
+    Cow::Borrowed(content)
 }
 
 fn map_events_to_raw_messages(
@@ -1014,8 +1202,9 @@ pub fn fit_messages_to_budget(
         return msgs;
     }
 
-    // Pass 2: head+tail compact verbose tool outputs older than the latest K verbatim tool results
-    // (this also compacts earlier steps inside a long active turn!).
+    // Pass 2: head+tail compact verbose tool outputs and oversized file-write arguments older
+    // than the latest K verbatim tool results (this also compacts earlier steps inside a long
+    // active turn without touching the newest working steps).
     let tool_indices: Vec<usize> = msgs
         .iter()
         .enumerate()
@@ -1024,10 +1213,18 @@ pub fn fit_messages_to_budget(
         .collect();
     let protect_count = tool_indices.len().min(RECENT_TOOL_RESULTS_VERBATIM);
     let prune_upto = tool_indices.len().saturating_sub(protect_count);
+    let protected_from = tool_indices.get(prune_upto).copied().unwrap_or(msgs.len());
     for &idx in &tool_indices[..prune_upto] {
         if msgs[idx].content.chars().count() > 420 {
             msgs[idx].content =
                 truncate_head_tail(&msgs[idx].content, 320, "compacted earlier tool output");
+        }
+    }
+    for msg in &mut msgs[..protected_from] {
+        if msg.role == ModelRole::Assistant {
+            for tc in &mut msg.tool_calls {
+                compact_oversized_tool_call_args(tc, HOT_TAIL_MAX_WRITE_ARG_CHARS);
+            }
         }
     }
     if estimate_messages_tokens(&msgs) <= budget_tokens {
@@ -1282,6 +1479,7 @@ mod tests {
                     name: name.into(),
                     output: out.into(),
                     is_error: false,
+                    duration_ms: None,
                 },
                 timestamp: Utc::now(),
             },
@@ -1353,17 +1551,28 @@ mod tests {
         });
 
         let msgs_step0 = events_to_messages(&history, turn_id, 200_000);
-        // Should contain: System(Compacted), User(Continue...), plus last 6 tool batches (pre-4..pre-9)
+        // Should contain: System(Compacted), User(Continue...), plus last 3 tool batches (pre-7..pre-9)
+        // with deterministically remapped tool_call_ids (so gateways never re-inject stripped thinking).
         assert_eq!(msgs_step0[0].role, ModelRole::System);
         assert_eq!(msgs_step0[1].role, ModelRole::User);
+        let asst_call_ids: Vec<&str> = msgs_step0
+            .iter()
+            .filter(|m| m.role == ModelRole::Assistant)
+            .flat_map(|m| m.tool_calls.iter().map(|tc| tc.id.as_str()))
+            .collect();
         let tool_ids: Vec<&str> = msgs_step0
             .iter()
             .filter_map(|m| m.tool_call_id.as_deref())
             .collect();
-        assert_eq!(
-            tool_ids,
-            vec!["pre-4", "pre-5", "pre-6", "pre-7", "pre-8", "pre-9"]
-        );
+        assert_eq!(asst_call_ids, tool_ids);
+        assert_eq!(tool_ids, vec!["c21_0_pre-7", "c21_1_pre-8", "c21_2_pre-9"]);
+        for id in &tool_ids {
+            assert!(id.len() <= 40);
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            );
+        }
         // Carried hot-tail assistant messages strip verbose reasoning to save tokens.
         for m in &msgs_step0 {
             if m.role == ModelRole::Assistant {
@@ -1435,6 +1644,11 @@ mod tests {
         assert!(with_task.contains("<system-reminder>"));
         assert!(with_task.contains("`subagent`"));
 
+        let trailing_task = expand_swarm_command("Implement auth and billing in parallel /swarm");
+        assert!(trailing_task.starts_with("Implement auth and billing in parallel\n\n"));
+        assert!(!trailing_task.contains("/swarm"));
+        assert!(trailing_task.contains("<system-reminder>"));
+
         let bare = expand_swarm_command("  /SWARM  ");
         assert!(bare.contains("Swarm Coordinator mode"));
         assert!(bare.contains("<system-reminder>"));
@@ -1443,6 +1657,10 @@ mod tests {
         assert_eq!(
             expand_swarm_command("/swarm/config.toml"),
             "/swarm/config.toml"
+        );
+        assert_eq!(
+            expand_swarm_command("check /swarm/config.toml"),
+            "check /swarm/config.toml"
         );
         assert_eq!(expand_swarm_command("hello world"), "hello world");
 
@@ -1454,5 +1672,83 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].content.starts_with("Build parser and lexer"));
         assert!(msgs[0].content.contains("<system-reminder>"));
+    }
+
+    #[test]
+    fn mid_turn_hot_tail_folds_oversized_write_file_and_guards_low_yield_recompaction() {
+        let tid = ThreadId::new();
+        let turn_id = TurnId::new();
+        let mut history = vec![dummy_user(tid, turn_id, "Write a large module")];
+
+        let big_body = "pub fn line_item() -> usize { 42 }\n".repeat(600); // ~21KB
+        let write_args = serde_json::json!({
+            "path": "src/big_mod.rs",
+            "content": big_body,
+        })
+        .to_string();
+        history.extend(dummy_tool_pair(
+            tid,
+            turn_id,
+            "big-write",
+            "write_file",
+            &write_args,
+            "wrote 21000 bytes to src/big_mod.rs",
+        ));
+        history.push(ThreadEvent::Compacted {
+            thread_id: tid,
+            turn_id,
+            summary: "Summary of work so far.\n".repeat(600),
+            compacted_events: 3,
+            estimated_tokens_before: 60_000,
+            estimated_tokens_after: 4_000,
+            timestamp: Utc::now(),
+        });
+
+        let msgs = events_to_messages(&history, turn_id, 100_000);
+        let asst = msgs
+            .iter()
+            .find(|m| m.role == ModelRole::Assistant)
+            .expect("carried hot-tail write_file assistant message");
+        assert_eq!(asst.tool_calls.len(), 1);
+        let parsed: Value = serde_json::from_str(&asst.tool_calls[0].arguments_json)
+            .expect("folded write_file arguments must remain valid JSON");
+        assert_eq!(parsed["path"], "src/big_mod.rs");
+        assert!(
+            parsed["content"]
+                .as_str()
+                .unwrap()
+                .contains("omitted written file body already on disk")
+        );
+        assert!(
+            estimate_message_tokens(asst) < 600,
+            "folded hot-tail write_file must not bloat post-compaction baseline"
+        );
+
+        // Low-yield guard: adding 4 tiny tool pairs after a large summary (total >= 82% soft
+        // cap, but new content < threshold/3 and total < 92% hard ceiling) must NOT trigger
+        // an immediate low-yield compaction.
+        for i in 0..4 {
+            history.extend(dummy_tool_pair(
+                tid,
+                turn_id,
+                &format!("tiny-{i}"),
+                "run_command",
+                r#"{"command":"echo ok"}"#,
+                "ok",
+            ));
+        }
+        let active_tokens = estimate_messages_tokens(&build_active_messages(&history, turn_id));
+        // Choose budget so active_tokens is ~85% of step_budget (>= 82% trigger, < 92% hard cap).
+        let step_budget = (active_tokens * 100) / 85;
+        assert!(
+            should_persist_mid_turn_compaction(&history, turn_id, step_budget, None).is_none(),
+            "low-yield compaction right after prior checkpoint should be suppressed"
+        );
+        // Once approaching the 92% hard ceiling, compaction MUST still proceed.
+        let tight_budget = (active_tokens * 100) / 94;
+        assert!(
+            should_persist_mid_turn_compaction(&history, turn_id, tight_budget, None).is_some(),
+            "hard ceiling override must still allow compaction"
+        );
     }
 }

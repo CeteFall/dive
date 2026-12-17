@@ -1,6 +1,8 @@
 pub mod jobs;
 
-pub use jobs::{ForegroundOutcome, JobOutputSnapshot, JobRegistry, JobStatus, JobSummary};
+pub use jobs::{
+    ForegroundOutcome, JobOutputSnapshot, JobRegistry, JobStatus, JobSummary, PromotionReason,
+};
 
 use async_trait::async_trait;
 use std::collections::BTreeMap;

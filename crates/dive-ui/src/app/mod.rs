@@ -275,22 +275,22 @@ pub struct DiveApp {
     workspace_card_pinned: bool,
     workspace_card_popover_open: bool,
     workspace_scripts_expanded: bool,
-    workspace_tasks_collapsed: bool,
-    workspace_subagents_collapsed: bool,
-    plan_strip_expanded: bool,
     workspace_info: WorkspaceInfo,
 
-    // Subagent transcript drill-down & sibling switcher (DSH-inspired, sidebar stays clean)
-    viewing_subagent: Option<SubagentActivity>,
+    // Unified Execution Dock (Plan + Subagents, docked directly above composer)
+    execution_dock_tab: Option<ExecutionDockTab>,
+    execution_dock_scroll: ScrollHandle,
+    subagent_events_thread: Option<ThreadId>,
+    subagent_last_status: Option<SubagentRunStatus>,
     subagent_events: Vec<ThreadEvent>,
     loading_subagent_events: bool,
-    subagent_switcher_open: bool,
     last_subagent_poll_at: Option<Instant>,
 
     // Composer autocomplete (@ files, $ skills, / commands)
     composer_trigger: Option<ActiveTrigger>,
     composer_candidates: Vec<CompletionCandidate>,
     composer_selected_idx: usize,
+    composer_ac_scroll: ScrollHandle,
     project_files_cache: Vec<String>,
     project_files_root: Option<PathBuf>,
     skills_cache: Vec<SkillEntry>,
@@ -382,7 +382,7 @@ impl DiveApp {
             &prompt_input,
             window,
             |this, _, ev: &InputChangedEvent, _, cx| {
-                this.update_composer_autocomplete(&ev.text, cx);
+                this.update_composer_autocomplete(&ev.text, ev.cursor, cx);
             },
         )
         .detach();
@@ -707,18 +707,18 @@ impl DiveApp {
             workspace_card_pinned: true,
             workspace_card_popover_open: false,
             workspace_scripts_expanded: false,
-            workspace_tasks_collapsed: false,
-            workspace_subagents_collapsed: false,
-            plan_strip_expanded: false,
             workspace_info: WorkspaceInfo::initial(),
-            viewing_subagent: None,
+            execution_dock_tab: None,
+            execution_dock_scroll: ScrollHandle::new(),
+            subagent_events_thread: None,
+            subagent_last_status: None,
             subagent_events: Vec::new(),
             loading_subagent_events: false,
-            subagent_switcher_open: false,
             last_subagent_poll_at: None,
             composer_trigger: None,
             composer_candidates: Vec::new(),
             composer_selected_idx: 0,
+            composer_ac_scroll: ScrollHandle::new(),
             project_files_cache: Vec::new(),
             project_files_root: None,
             skills_cache: discover_skills(None),

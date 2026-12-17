@@ -54,12 +54,21 @@ pub struct JobOutputSnapshot {
     pub total_stderr_bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromotionReason {
+    /// Foreground wall-clock timeout (`policy.timeout`) was reached while still running.
+    Timeout,
+    /// Process produced no new stdout/stderr for the configured idle threshold while still running.
+    IdleNoOutput(Duration),
+}
+
 #[derive(Debug, Clone)]
 pub enum ForegroundOutcome {
     Completed(CommandOutput),
     Promoted {
         job_id: String,
         elapsed: Duration,
+        reason: PromotionReason,
         partial_stdout: String,
         partial_stderr: String,
     },
@@ -129,6 +138,7 @@ struct JobState {
     status: JobStatus,
     stdout: RollingStream,
     stderr: RollingStream,
+    last_output_at: Instant,
     notified_done: bool,
 }
 
@@ -250,6 +260,7 @@ impl JobRegistry {
                 status: JobStatus::Running,
                 stdout: RollingStream::default(),
                 stderr: RollingStream::default(),
+                last_output_at: now,
                 notified_done: false,
             }),
             notify: Notify::new(),
@@ -313,32 +324,65 @@ impl JobRegistry {
         spec: &CommandSpec,
         label: String,
     ) -> Result<ForegroundOutcome, SandboxError> {
+        self.run_or_promote_with_idle(policy, spec, label, None)
+            .await
+    }
+
+    /// Execute a command in the foreground up to `policy.timeout`, with an optional
+    /// `idle_promote_after` watchdog that promotes the command early to a background job if it
+    /// produces zero new stdout/stderr bytes for that duration while still running.
+    pub async fn run_or_promote_with_idle(
+        &self,
+        policy: &SandboxPolicy,
+        spec: &CommandSpec,
+        label: String,
+        idle_promote_after: Option<Duration>,
+    ) -> Result<ForegroundOutcome, SandboxError> {
         let entry = self.spawn_entry(policy, spec, label)?;
         let mut cancel_guard = PendingForegroundGuard {
             entry: Some(entry.clone()),
         };
 
-        let deadline = Instant::now() + policy.timeout;
-        let timed_out = loop {
+        let hard_deadline = Instant::now() + policy.timeout;
+        let idle_limit = idle_promote_after.filter(|d| !d.is_zero() && *d < policy.timeout);
+        let promotion_reason = loop {
             let notified = entry.notify.notified();
             let now = Instant::now();
-            let remaining = {
+            let wait_for = {
                 let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !st.status.is_running() {
-                    break false;
+                    break None;
                 }
-                let rem = deadline.saturating_duration_since(now);
-                if rem.is_zero() {
-                    break true;
+                let hard_rem = hard_deadline.saturating_duration_since(now);
+                if hard_rem.is_zero() {
+                    break Some(PromotionReason::Timeout);
                 }
-                rem
+                if let Some(limit) = idle_limit {
+                    let idle_deadline = st.last_output_at + limit;
+                    let idle_rem = idle_deadline.saturating_duration_since(now);
+                    if idle_rem.is_zero() {
+                        break Some(PromotionReason::IdleNoOutput(limit));
+                    }
+                    hard_rem.min(idle_rem)
+                } else {
+                    hard_rem
+                }
             };
-            let _ = tokio::time::timeout(remaining, notified).await;
+            let _ = tokio::time::timeout(wait_for, notified).await;
         };
 
         cancel_guard.disarm();
 
-        if !timed_out {
+        if let Some(reason) = promotion_reason {
+            let snap = entry.snapshot_unread();
+            Ok(ForegroundOutcome::Promoted {
+                job_id: entry.id.clone(),
+                elapsed: entry.started_at.elapsed(),
+                reason,
+                partial_stdout: snap.stdout_delta,
+                partial_stderr: snap.stderr_delta,
+            })
+        } else {
             wait_for_pipes_eof(&entry, Duration::from_millis(400)).await;
             let (pipes_closed, exit_code, stdout, stderr) = {
                 let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -366,14 +410,6 @@ impl JobRegistry {
                 stdout,
                 stderr,
             }))
-        } else {
-            let snap = entry.snapshot_unread();
-            Ok(ForegroundOutcome::Promoted {
-                job_id: entry.id.clone(),
-                elapsed: entry.started_at.elapsed(),
-                partial_stdout: snap.stdout_delta,
-                partial_stderr: snap.stderr_delta,
-            })
         }
     }
 
@@ -577,6 +613,7 @@ async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
             Ok(n) => {
                 {
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_output_at = Instant::now();
                     if is_stdout {
                         st.stdout.push(&chunk[..n]);
                     } else {
@@ -669,6 +706,85 @@ mod tests {
 
         // Second call must not repeat the already-delivered notice.
         assert!(registry.take_completed_notices().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_or_promote_with_idle_promotes_silent_command_early_and_lets_active_command_finish()
+    {
+        let dir = std::env::temp_dir().join(format!("dive-jobs-idle-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut policy = SandboxPolicy::strict(dir.clone());
+        policy.timeout = Duration::from_secs(4);
+        let registry = JobRegistry::new();
+
+        // 1. Silent/hanging command with a long timeout promotes early once idle window expires.
+        let silent_spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo boot-msg; sleep 5".into()],
+            cwd: dir.clone(),
+            extra_env: std::collections::BTreeMap::new(),
+        };
+        let t0 = Instant::now();
+        let outcome = registry
+            .run_or_promote_with_idle(
+                &policy,
+                &silent_spec,
+                "silent".into(),
+                Some(Duration::from_millis(250)),
+            )
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        match outcome {
+            ForegroundOutcome::Promoted {
+                job_id,
+                reason,
+                partial_stdout,
+                ..
+            } => {
+                assert_eq!(
+                    reason,
+                    PromotionReason::IdleNoOutput(Duration::from_millis(250))
+                );
+                assert!(partial_stdout.contains("boot-msg"));
+                assert!(
+                    elapsed < Duration::from_secs(2),
+                    "expected early idle promotion, took {elapsed:?}"
+                );
+                let _ = registry.kill(&job_id).await;
+            }
+            other => panic!("expected early idle promotion, got {other:?}"),
+        }
+
+        // 2. Actively streaming command running longer than idle window completes normally.
+        let active_spec = CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "for i in 1 2 3 4; do echo tick-$i; sleep 0.12; done".into(),
+            ],
+            cwd: dir.clone(),
+            extra_env: std::collections::BTreeMap::new(),
+        };
+        let active_out = registry
+            .run_or_promote_with_idle(
+                &policy,
+                &active_spec,
+                "active".into(),
+                Some(Duration::from_millis(300)),
+            )
+            .await
+            .unwrap();
+        match active_out {
+            ForegroundOutcome::Completed(out) => {
+                assert_eq!(out.exit_code, 0);
+                assert!(out.stdout.contains("tick-1"));
+                assert!(out.stdout.contains("tick-4"));
+            }
+            other => panic!("expected active streaming command to complete, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

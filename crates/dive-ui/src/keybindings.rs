@@ -174,6 +174,7 @@ impl KeybindingStore {
             KeyBinding::new("cmd-h", crate::HideApp, None),
         ]);
         crate::app::bind_workspace_keys(cx, self);
+        crate::terminal::bind_terminal_keys(cx);
     }
 }
 
