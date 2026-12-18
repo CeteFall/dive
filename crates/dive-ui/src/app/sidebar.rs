@@ -439,7 +439,9 @@ impl DiveApp {
             // Line 3: [GitBranch] worktree-branch (for isolated worktrees) OR [Server/Laptop] Hostname
             .child({
                 let is_wt = t.is_isolated_worktree();
-                let is_remote = self.is_remote_active();
+                let owner_env_id = self.thread_env_id(tid);
+                let is_remote = owner_env_id != LOCAL_ENVIRONMENT_ID;
+                let owner_name = self.env_display_name(&owner_env_id);
                 let wt_label = if is_wt {
                     t.worktree_branch
                         .clone()
@@ -451,7 +453,7 @@ impl DiveApp {
                         })
                         .unwrap_or_else(|| "worktree".into())
                 } else if is_remote {
-                    self.active_env().name.clone()
+                    owner_name
                 } else {
                     self.workspace_info.host_name.clone()
                 };
@@ -1376,46 +1378,13 @@ impl DiveApp {
             }
         }
 
-        let status_color = if self.daemon_online {
+        let any_online = self.daemon_online
+            || self
+                .env_states
+                .values()
+                .any(|s| s.status.is_connected());
+        let status_color = if any_online {
             theme.success
-        } else {
-            theme.warning
-        };
-
-        let active_env = self.active_env();
-        let env_name = active_env.name.clone();
-        let env_is_remote = !active_env.is_local;
-        let route_badge = self.active_route_summary(&self.active_env_id).map(|(lbl, rtt)| {
-            match rtt {
-                Some(ms) if env_is_remote => format!("{lbl} · {ms}ms"),
-                _ if env_is_remote => lbl,
-                _ => {
-                    let remote_online = self
-                        .env_store
-                        .environments
-                        .iter()
-                        .filter(|e| !e.is_local)
-                        .filter(|e| {
-                            self.env_states
-                                .get(&e.id)
-                                .is_some_and(|s| s.status.is_connected())
-                        })
-                        .count();
-                    if remote_online > 0 {
-                        format!("+{remote_online} remote")
-                    } else {
-                        "Local".into()
-                    }
-                }
-            }
-        });
-        let env_dot_color = if self.daemon_online {
-            theme.success
-        } else if matches!(
-            self.active_env_state().map(|s| &s.status),
-            Some(EnvConnectionStatus::Error(_))
-        ) {
-            theme.error
         } else {
             theme.warning
         };
@@ -1453,7 +1422,7 @@ impl DiveApp {
                 div()
                     .flex_shrink_0()
                     .px_3p5()
-                    .pb_1p5()
+                    .pb_2()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1472,103 +1441,6 @@ impl DiveApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme.text))
                                     .child("Dive"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px_2p5()
-                    .pb_2()
-                    .child(
-                        div()
-                            .id("sidebar-env-switcher")
-                            .w_full()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .bg(if self.env_switcher_open {
-                                rgb(theme.row_active)
-                            } else if env_is_remote {
-                                rgb(theme.accent_surface)
-                            } else {
-                                rgb(theme.surface)
-                            })
-                            .border_1()
-                            .border_color(if self.env_switcher_open || env_is_remote {
-                                rgb(theme.accent)
-                            } else {
-                                rgb(theme.border_subtle)
-                            })
-                            .hover(move |s| s.bg(rgb(theme.row_hover)))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_1p5()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.toggle_env_switcher(cx)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .size(px(6.5))
-                                            .rounded_full()
-                                            .bg(rgb(env_dot_color)),
-                                    )
-                                    .child(icon(
-                                        if env_is_remote {
-                                            Icon::Server
-                                        } else {
-                                            Icon::Laptop
-                                        },
-                                        12.5,
-                                        if env_is_remote {
-                                            theme.accent
-                                        } else {
-                                            theme.text_muted
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme.text))
-                                            .child(env_name),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .when_some(route_badge, |el, badge_txt| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(if env_is_remote {
-                                                    rgb(theme.accent)
-                                                } else {
-                                                    rgb(theme.text_faint)
-                                                })
-                                                .child(badge_txt),
-                                        )
-                                    })
-                                    .child(icon(Icon::ChevronDown, 12.0, theme.text_faint)),
                             ),
                     ),
             )

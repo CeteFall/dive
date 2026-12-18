@@ -2,7 +2,7 @@ use crate::ipc_client::RouteProbeResult;
 use dive_proto::{
     ApprovalDecision, ApprovalRequest, CapabilityGrant, EnvironmentConfig,
     EnvironmentPairingBundle, EnvironmentRoute, IslandEndpoint, LOCAL_ENVIRONMENT_ID,
-    PresenceEvent, RuntimeSettingsSnapshot, WhaleProfile,
+    PresenceEvent, RuntimeSettingsSnapshot, ThreadSummary, WhaleProfile,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -57,7 +57,7 @@ pub struct EnvironmentLiveState {
     pub peers: Vec<CapabilityGrant>,
     pub approvals: Vec<(ApprovalRequest, ApprovalDecision)>,
     pub presence: Vec<PresenceEvent>,
-    pub threads_count: usize,
+    pub threads: Vec<ThreadSummary>,
     pub last_synced_at: Option<Instant>,
 }
 

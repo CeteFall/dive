@@ -140,11 +140,10 @@ pub struct DiveApp {
     ssh_tunnels: Arc<SshTunnelManager>,
     env_store: EnvironmentStore,
     env_states: HashMap<String, EnvironmentLiveState>,
+    thread_envs: HashMap<ThreadId, String>,
     active_env_id: String,
     settings_target_env_id: String,
     selected_env_in_settings: String,
-    env_switcher_open: bool,
-    env_switcher_opened_at: Option<Instant>,
     connect_server_mode: ConnectServerMode,
     env_dialog_open: bool,
     adding_route_for_env_id: Option<String>,
@@ -712,11 +711,10 @@ impl DiveApp {
             ssh_tunnels,
             env_store,
             env_states,
+            thread_envs: HashMap::new(),
             active_env_id: active_env_id.clone(),
             settings_target_env_id: active_env_id.clone(),
             selected_env_in_settings: active_env_id,
-            env_switcher_open: false,
-            env_switcher_opened_at: None,
             connect_server_mode: ConnectServerMode::SshAutoSetup,
             env_dialog_open: false,
             adding_route_for_env_id: None,
@@ -1016,9 +1014,6 @@ impl Render for DiveApp {
             )
             .when(self.project_menu_open, |el| {
                 el.child(self.render_project_menu_overlay(cx))
-            })
-            .when(self.env_switcher_open, |el| {
-                el.child(self.render_env_switcher_overlay(cx))
             })
             .when(self.remote_project_modal_open, |el| {
                 el.child(self.render_remote_project_modal(cx))

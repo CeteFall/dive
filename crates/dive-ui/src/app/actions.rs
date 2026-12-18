@@ -105,22 +105,100 @@ impl DiveApp {
         cx.notify();
     }
 
+    /// Collect `(env_id, env_label, is_remote, projects)` across all enabled/connected environments.
+    pub(super) fn all_environment_projects(&self) -> Vec<(String, String, bool, ProjectEntry)> {
+        let mut out = Vec::new();
+        for env in &self.env_store.environments {
+            if !env.is_local && !env.auto_connect {
+                continue;
+            }
+            let projects = if env.id == self.active_env_id {
+                self.runtime_settings.projects.clone()
+            } else {
+                self.env_states
+                    .get(&env.id)
+                    .and_then(|s| s.runtime_settings.as_ref())
+                    .map(|rt| rt.projects.clone())
+                    .unwrap_or_default()
+            };
+            let label = if env.is_local {
+                "Local".to_string()
+            } else {
+                env.name.clone()
+            };
+            for p in projects {
+                out.push((env.id.clone(), label.clone(), !env.is_local, p));
+            }
+        }
+        out
+    }
+
     pub(super) fn build_new_session_items(&self) -> Vec<NewSessionItem> {
-        let active_id = self.runtime_settings.active_project_id.as_deref();
-        let ordered = self
-            .appearance
-            .ordered_projects(&self.runtime_settings.projects, active_id);
+        let active_env_id = self.active_env_id.as_str();
+        let active_proj_id = self.runtime_settings.active_project_id.as_deref();
         let q = self.new_session_search_query.trim().to_ascii_lowercase();
 
-        let no_project_item = NewSessionItem::NoProject {
-            is_current: active_id.is_none(),
+        // Collect projects across all connected environments, preserving pin/MRU ordering.
+        let mut all_ordered: Vec<(String, String, bool, ProjectEntry, bool)> = Vec::new();
+        for env in &self.env_store.environments {
+            if !env.is_local && !env.auto_connect {
+                continue;
+            }
+            let rt_opt = if env.id == active_env_id {
+                Some(&self.runtime_settings)
+            } else {
+                self.env_states
+                    .get(&env.id)
+                    .and_then(|s| s.runtime_settings.as_ref())
+            };
+            let Some(rt) = rt_opt else {
+                continue;
+            };
+            let cur_id = (env.id == active_env_id)
+                .then_some(active_proj_id)
+                .flatten();
+            let env_label = if env.is_local {
+                "Local".to_string()
+            } else {
+                env.name.clone()
+            };
+            for (proj, pinned) in self.appearance.ordered_projects(&rt.projects, cur_id) {
+                all_ordered.push((
+                    env.id.clone(),
+                    env_label.clone(),
+                    !env.is_local,
+                    proj.clone(),
+                    pinned,
+                ));
+            }
+        }
+        // Keep pinned projects first across all environments.
+        all_ordered.sort_by_key(|(_, _, _, _, pinned)| !*pinned);
+
+        let local_no_project = NewSessionItem::NoProject {
+            env_id: LOCAL_ENVIRONMENT_ID.to_string(),
+            env_label: "Local".to_string(),
+            is_remote: false,
+            is_current: active_env_id == LOCAL_ENVIRONMENT_ID && active_proj_id.is_none(),
         };
 
+        let remote_envs: Vec<(String, String)> = self
+            .env_store
+            .environments
+            .iter()
+            .filter(|e| !e.is_local && e.auto_connect)
+            .filter(|e| {
+                self.env_states
+                    .get(&e.id)
+                    .is_some_and(|s| s.status.is_connected())
+                    || (e.id == active_env_id && self.daemon_online)
+            })
+            .map(|e| (e.id.clone(), e.name.clone()))
+            .collect();
+
         if q.is_empty() {
-            let pinned_count = ordered.iter().filter(|(_, pinned)| *pinned).count();
-            // Place `No project` right after pinned projects (or after the #1 MRU project when
-            // nothing is pinned) so index 0 is always the top project for `⌘N` + `Enter`.
-            let no_proj_slot = if ordered.is_empty() {
+            let pinned_count = all_ordered.iter().filter(|(_, _, _, _, p)| *p).count();
+            let no_proj_slot = if all_ordered.is_empty() {
                 0
             } else if pinned_count > 0 {
                 pinned_count
@@ -128,43 +206,99 @@ impl DiveApp {
                 1
             };
 
-            let mut items = Vec::with_capacity(ordered.len() + 2);
-            for (idx, (proj, pinned)) in ordered.into_iter().enumerate() {
+            let mut items = Vec::with_capacity(all_ordered.len() + remote_envs.len() + 3);
+            for (idx, (env_id, env_label, _is_remote, proj, pinned)) in
+                all_ordered.into_iter().enumerate()
+            {
                 if idx == no_proj_slot {
-                    items.push(no_project_item.clone());
+                    items.push(local_no_project.clone());
                 }
+                let is_current =
+                    env_id == active_env_id && active_proj_id == Some(proj.id.as_str());
                 items.push(NewSessionItem::Project {
-                    is_current: active_id == Some(proj.id.as_str()),
-                    project: proj.clone(),
+                    env_id,
+                    env_label,
+                    project: proj,
                     pinned,
+                    is_current,
                     shortcut_digit: (idx < 9).then_some((idx + 1) as u8),
                 });
             }
             if no_proj_slot >= items.len() {
-                items.push(no_project_item);
+                items.push(local_no_project);
             }
-            items.push(NewSessionItem::AddFolder);
+            for (rid, rname) in &remote_envs {
+                items.push(NewSessionItem::NoProject {
+                    env_id: rid.clone(),
+                    env_label: rname.clone(),
+                    is_remote: true,
+                    is_current: active_env_id == rid && active_proj_id.is_none(),
+                });
+            }
+            items.push(NewSessionItem::AddFolder {
+                env_id: LOCAL_ENVIRONMENT_ID.to_string(),
+                env_label: "Local".to_string(),
+                is_remote: false,
+            });
+            for (rid, rname) in remote_envs {
+                items.push(NewSessionItem::AddFolder {
+                    env_id: rid,
+                    env_label: rname,
+                    is_remote: true,
+                });
+            }
             return items;
         }
 
         let mut items = Vec::new();
-        for (idx, (proj, pinned)) in ordered.into_iter().enumerate() {
+        for (idx, (env_id, env_label, _is_remote, proj, pinned)) in
+            all_ordered.into_iter().enumerate()
+        {
             if proj.name.to_ascii_lowercase().contains(&q)
                 || proj.path.to_ascii_lowercase().contains(&q)
+                || env_label.to_ascii_lowercase().contains(&q)
             {
+                let is_current =
+                    env_id == active_env_id && active_proj_id == Some(proj.id.as_str());
                 items.push(NewSessionItem::Project {
-                    is_current: active_id == Some(proj.id.as_str()),
-                    project: proj.clone(),
+                    env_id,
+                    env_label,
+                    project: proj,
                     pinned,
+                    is_current,
                     shortcut_digit: (idx < 9).then_some((idx + 1) as u8),
                 });
             }
         }
-        if "no project".contains(&q) || "scratch".contains(&q) {
-            items.push(no_project_item);
+        if "no project".contains(&q) || "scratch".contains(&q) || "local".contains(&q) {
+            items.push(local_no_project);
+        }
+        for (rid, rname) in &remote_envs {
+            if "no project".contains(&q)
+                || "scratch".contains(&q)
+                || rname.to_ascii_lowercase().contains(&q)
+            {
+                items.push(NewSessionItem::NoProject {
+                    env_id: rid.clone(),
+                    env_label: rname.clone(),
+                    is_remote: true,
+                    is_current: active_env_id == rid && active_proj_id.is_none(),
+                });
+            }
         }
         if "add project folder".contains(&q) || items.is_empty() {
-            items.push(NewSessionItem::AddFolder);
+            items.push(NewSessionItem::AddFolder {
+                env_id: LOCAL_ENVIRONMENT_ID.to_string(),
+                env_label: "Local".to_string(),
+                is_remote: false,
+            });
+            for (rid, rname) in remote_envs {
+                items.push(NewSessionItem::AddFolder {
+                    env_id: rid,
+                    env_label: rname,
+                    is_remote: true,
+                });
+            }
         }
         items
     }
@@ -208,26 +342,37 @@ impl DiveApp {
             return;
         };
         match item {
-            NewSessionItem::Project { project, .. } => {
-                self.start_new_session_in_project(project.id, w, cx);
+            NewSessionItem::Project {
+                env_id, project, ..
+            } => {
+                self.start_new_session_in_project_on(env_id, project.id, w, cx);
             }
-            NewSessionItem::NoProject { .. } => {
-                self.start_new_session_no_project(w, cx);
+            NewSessionItem::NoProject { env_id, .. } => {
+                self.start_new_session_no_project_on(env_id, w, cx);
             }
-            NewSessionItem::AddFolder => {
+            NewSessionItem::AddFolder {
+                env_id, is_remote, ..
+            } => {
                 self.close_new_session_modal(w, cx);
-                self.open_add_project_picker(cx);
+                if is_remote {
+                    self.open_remote_project_modal(env_id, cx);
+                } else {
+                    self.switch_workspace_env_context(LOCAL_ENVIRONMENT_ID.to_string(), cx);
+                    self.open_add_project_picker(cx);
+                }
             }
         }
     }
 
-    pub(super) fn start_new_session_in_project(
+    pub(super) fn start_new_session_in_project_on(
         &mut self,
+        env_id: String,
         project_id: String,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_new_session_modal(w, cx);
+        self.switch_workspace_env_context(env_id, cx);
         self.appearance
             .touch_project_used(&project_id, Utc::now().timestamp_millis());
         if self.runtime_settings.active_project_id.as_deref() == Some(project_id.as_str()) {
@@ -238,8 +383,14 @@ impl DiveApp {
         self.focus_prompt(w, cx);
     }
 
-    pub(super) fn start_new_session_no_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_new_session_no_project_on(
+        &mut self,
+        env_id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_new_session_modal(w, cx);
+        self.switch_workspace_env_context(env_id, cx);
         if self.runtime_settings.active_project_id.is_none() {
             self.create_new_thread(cx);
         } else {
@@ -248,21 +399,30 @@ impl DiveApp {
         self.focus_prompt(w, cx);
     }
 
+    pub(super) fn start_new_session_no_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.start_new_session_no_project_on(self.active_env_id.clone(), w, cx);
+    }
+
     pub(super) fn select_new_session_project_slot(
         &mut self,
         slot_idx: usize,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let active_id = self.runtime_settings.active_project_id.as_deref();
-        let ordered = self
-            .appearance
-            .ordered_projects(&self.runtime_settings.projects, active_id);
-        let Some((proj, _)) = ordered.get(slot_idx) else {
+        let items = self.build_new_session_items();
+        let proj_items: Vec<(String, String)> = items
+            .into_iter()
+            .filter_map(|item| match item {
+                NewSessionItem::Project {
+                    env_id, project, ..
+                } => Some((env_id, project.id)),
+                _ => None,
+            })
+            .collect();
+        let Some((env_id, pid)) = proj_items.get(slot_idx).cloned() else {
             return false;
         };
-        let pid = proj.id.clone();
-        self.start_new_session_in_project(pid, w, cx);
+        self.start_new_session_in_project_on(env_id, pid, w, cx);
         true
     }
 
@@ -408,7 +568,6 @@ impl DiveApp {
             || recent(self.new_session_opened_at, 160)
             || recent(self.popover_opened_at, 160)
             || recent(self.project_menu_opened_at, 160)
-            || recent(self.env_switcher_opened_at, 160)
             || recent(self.snooze_menu_opened_at, 160)
             || recent(self.menu_opened_at, 160)
             || matches!((&self.toast, self.toast_shown_at), (Some((_, is_err)), Some(t)) if !is_err || t.elapsed() < Duration::from_millis(180))
@@ -985,9 +1144,6 @@ impl DiveApp {
             || self.thread_menu.take().is_some()
             || self.toast.take().is_some()
         {
-        } else if self.env_switcher_open {
-            self.env_switcher_open = false;
-            self.env_switcher_opened_at = None;
         } else if self.project_menu_open {
             self.project_menu_open = false;
             self.project_menu_opened_at = None;
@@ -1154,7 +1310,7 @@ impl DiveApp {
                     if !app.is_active_thread_running() {
                         app.refresh_from_daemon(cx);
                     }
-                    if app.bg_env_sync_tick.is_multiple_of(4) {
+                    if app.bg_env_sync_tick.is_multiple_of(2) {
                         app.sync_all_other_environments(cx);
                     }
                 });
@@ -1256,7 +1412,7 @@ impl DiveApp {
                                 st.remote_listen_addr = remote_listen_addr.clone();
                             }
                             if let Some(LocalIpcResponse::Threads(ref list)) = threads {
-                                st.threads_count = list.len();
+                                st.threads = list.clone();
                             }
                             if let Some(LocalIpcResponse::Presence(ref p)) = presence {
                                 st.presence = p.clone();
@@ -1314,7 +1470,10 @@ impl DiveApp {
                                     app.start_title_animation(item.id, prev, &item.title, cx);
                                 }
                             }
-                            app.threads = list;
+                            if let Some(st) = app.env_states.get_mut(&req_env_id) {
+                                st.threads = list;
+                            }
+                            app.rebuild_unified_threads();
                         }
                         if let Some(LocalIpcResponse::Presence(l)) = presence {
                             app.presence = l;
@@ -1366,10 +1525,21 @@ impl DiveApp {
         .detach();
     }
 
-    fn start_local_daemon(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_local_daemon(&mut self, cx: &mut Context<Self>) {
+        // Avoid spawning a duplicate if our managed daemon child is still running.
+        if let Some(child) = self.managed_daemon.as_mut()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            return;
+        }
         match self.ipc.spawn_local_daemon("mac-whale") {
             Ok(child) => {
                 self.managed_daemon = Some(child);
+                let st = self
+                    .env_states
+                    .entry(LOCAL_ENVIRONMENT_ID.to_string())
+                    .or_default();
+                st.status = EnvConnectionStatus::Connecting;
                 let ipc = self.ipc.clone();
                 cx.spawn(async move |this, cx| {
                     for _ in 0..80 {
@@ -1380,11 +1550,20 @@ impl DiveApp {
                             break;
                         }
                     }
-                    let _ = this.update(cx, |app, cx| app.refresh_from_daemon(cx));
+                    let _ = this.update(cx, |app, cx| {
+                        app.sync_environment(LOCAL_ENVIRONMENT_ID.to_string(), cx);
+                    });
                 })
                 .detach();
             }
-            Err(err) => self.show_toast(err, true, cx),
+            Err(err) => {
+                let st = self
+                    .env_states
+                    .entry(LOCAL_ENVIRONMENT_ID.to_string())
+                    .or_default();
+                st.status = EnvConnectionStatus::Error(err.clone());
+                self.show_toast(err, true, cx);
+            }
         }
     }
 
@@ -1416,13 +1595,18 @@ impl DiveApp {
 
     pub(super) fn select_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         let was_unread = self.unread_threads.remove(&thread_id);
-        if self.active_thread == Some(thread_id) && self.loading_thread.is_none() {
+        let owner_env = self.thread_env_id(thread_id);
+        if self.active_thread == Some(thread_id)
+            && self.active_env_id == owner_env
+            && self.loading_thread.is_none()
+        {
             self.settings_open = None;
             if was_unread {
                 cx.notify();
             }
             return;
         }
+        self.switch_workspace_env_context(owner_env, cx);
         self.settings_open = None;
         self.project_menu_open = false;
         self.thread_menu = None;
@@ -1452,6 +1636,13 @@ impl DiveApp {
         let wt = worktree.map(str::trim).filter(|s| !s.is_empty())?;
         if let Some(p) = self.runtime_settings.projects.iter().find(|p| p.path == wt) {
             return Some(p.name.clone());
+        }
+        for st in self.env_states.values() {
+            if let Some(rt) = st.runtime_settings.as_ref()
+                && let Some(p) = rt.projects.iter().find(|p| p.path == wt)
+            {
+                return Some(p.name.clone());
+            }
         }
         std::path::Path::new(wt)
             .file_name()
@@ -1571,10 +1762,6 @@ impl DiveApp {
             });
         })
         .detach();
-    }
-
-    pub(super) fn remove_project(&mut self, id: String, cx: &mut Context<Self>) {
-        self.remove_project_for_env(self.active_env_id.clone(), id, cx);
     }
 
     pub(super) fn remove_project_for_env(
@@ -3342,7 +3529,10 @@ impl DiveApp {
         };
         self.show_toast(toast_msg, false, cx);
 
-        self.spawn_ipc(
+        let owner_env = self.thread_env_id(thread_id);
+        let owner_env_cb = owner_env.clone();
+        self.spawn_env_ipc(
+            owner_env,
             LocalIpcRequest::SetThreadSnoozed {
                 thread_id,
                 snoozed_until,
@@ -3350,15 +3540,15 @@ impl DiveApp {
             move |app, res, cx| match res {
                 Ok(LocalIpcResponse::ThreadUpdated(u)) => {
                     app.replace_thread_summary(u);
-                    app.refresh_from_daemon(cx);
+                    app.sync_environment(owner_env_cb, cx);
                 }
                 Ok(LocalIpcResponse::Error(e)) => {
                     app.show_toast(e.message, true, cx);
-                    app.refresh_from_daemon(cx);
+                    app.sync_environment(owner_env_cb, cx);
                 }
                 Err(e) => {
                     app.show_toast(e, true, cx);
-                    app.refresh_from_daemon(cx);
+                    app.sync_environment(owner_env_cb, cx);
                 }
                 _ => {}
             },
@@ -3412,7 +3602,9 @@ impl DiveApp {
             cx.notify();
             return;
         }
-        self.spawn_ipc(
+        let owner_env = self.thread_env_id(tid);
+        self.spawn_env_ipc(
+            owner_env,
             LocalIpcRequest::RenameThread {
                 thread_id: tid,
                 title: cleaned,
@@ -3435,7 +3627,9 @@ impl DiveApp {
         self.generating_titles.insert(thread_id);
         self.ensure_anim_loop(cx);
         cx.notify();
-        self.spawn_ipc(
+        let owner_env = self.thread_env_id(thread_id);
+        self.spawn_env_ipc(
+            owner_env,
             LocalIpcRequest::GenerateThreadTitle { thread_id },
             move |app, res, cx| {
                 app.generating_titles.remove(&thread_id);
@@ -3467,11 +3661,14 @@ impl DiveApp {
             }
             cx.notify();
         }
-        self.spawn_ipc(
+        let owner_env = self.thread_env_id(thread_id);
+        let owner_env_cb = owner_env.clone();
+        self.spawn_env_ipc(
+            owner_env,
             LocalIpcRequest::SetThreadPinned { thread_id, pinned },
-            |app, res, cx| {
+            move |app, res, cx| {
                 if matches!(res, Ok(LocalIpcResponse::ThreadUpdated(_))) {
-                    app.refresh_from_daemon(cx);
+                    app.sync_environment(owner_env_cb, cx);
                 }
             },
             cx,
@@ -3528,7 +3725,10 @@ impl DiveApp {
             cx.notify();
         }
 
-        self.spawn_ipc(
+        let owner_env = self.thread_env_id(thread_id);
+        let owner_env_cb = owner_env.clone();
+        self.spawn_env_ipc(
+            owner_env,
             LocalIpcRequest::SetThreadArchived {
                 thread_id,
                 archived,
@@ -3536,15 +3736,15 @@ impl DiveApp {
             move |app, res, cx| match res {
                 Ok(LocalIpcResponse::ThreadUpdated(u)) => {
                     app.replace_thread_summary(u);
-                    app.refresh_from_daemon(cx);
+                    app.sync_environment(owner_env_cb, cx);
                 }
                 Ok(LocalIpcResponse::Error(e)) => {
                     app.show_toast(e.message, true, cx);
-                    app.refresh_from_daemon(cx);
+                    app.sync_environment(owner_env_cb, cx);
                 }
                 Err(e) => {
                     app.show_toast(e, true, cx);
-                    app.refresh_from_daemon(cx);
+                    app.sync_environment(owner_env_cb, cx);
                 }
                 _ => {}
             },
@@ -3559,7 +3759,9 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         self.thread_menu = None;
-        self.spawn_ipc(
+        let owner_env = self.thread_env_id(thread_id);
+        self.spawn_env_ipc(
+            owner_env,
             LocalIpcRequest::SetThreadShared {
                 thread_id,
                 shared_in_ocean: shared,
@@ -3702,7 +3904,10 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         self.thread_menu = None;
-        self.spawn_ipc(
+        let owner_env = self.thread_env_id(thread_id);
+        let owner_env_cb = owner_env.clone();
+        self.spawn_env_ipc(
+            owner_env,
             LocalIpcRequest::DeleteThread {
                 thread_id,
                 remove_worktree,
@@ -3715,7 +3920,10 @@ impl DiveApp {
                     app.active_streams.remove(&thread_id);
                     app.generating_titles.remove(&thread_id);
                     app.unread_threads.remove(&thread_id);
-                    app.threads.retain(|t| t.id != thread_id);
+                    if let Some(st) = app.env_states.get_mut(&owner_env_cb) {
+                        st.threads.retain(|t| t.id != thread_id);
+                    }
+                    app.rebuild_unified_threads();
                     if app.active_thread == Some(thread_id) {
                         app.active_thread = app.threads.iter().find(|t| !t.archived).map(|t| t.id);
                         app.events.clear();
@@ -3725,7 +3933,7 @@ impl DiveApp {
                         app.show_toast("Deleted session and removed its Git worktree.", false, cx);
                         app.refresh_worktrees(cx);
                     }
-                    app.refresh_from_daemon(cx);
+                    app.sync_environment(owner_env_cb, cx);
                 }
                 Ok(LocalIpcResponse::Error(err)) => {
                     app.show_toast(err.message, true, cx);
@@ -3738,6 +3946,14 @@ impl DiveApp {
     }
 
     pub(super) fn replace_thread_summary(&mut self, updated: ThreadSummary) {
+        let owner_env = self.thread_env_id(updated.id);
+        if let Some(st) = self.env_states.get_mut(&owner_env) {
+            if let Some(existing) = st.threads.iter_mut().find(|t| t.id == updated.id) {
+                *existing = updated.clone();
+            } else {
+                st.threads.insert(0, updated.clone());
+            }
+        }
         if let Some(existing) = self.threads.iter_mut().find(|t| t.id == updated.id) {
             *existing = updated;
         } else {

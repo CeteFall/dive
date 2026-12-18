@@ -2004,7 +2004,8 @@ impl DiveApp {
             .flex()
             .flex_col()
             .gap_0p5();
-        if self.runtime_settings.projects.is_empty() {
+        let all_projects = self.all_environment_projects();
+        if all_projects.is_empty() {
             project_rows = project_rows.child(
                 div()
                     .px_2p5()
@@ -2014,13 +2015,25 @@ impl DiveApp {
                     .child("No project folders added yet"),
             );
         } else {
-            for proj in &self.runtime_settings.projects {
-                let sel = active_id.as_deref() == Some(proj.id.as_str());
-                let (pid_sel, pid_rm) = (proj.id.clone(), proj.id.clone());
+            for (p_env_id, p_env_label, p_is_remote, proj) in all_projects {
+                let sel = p_env_id == self.active_env_id
+                    && active_id.as_deref() == Some(proj.id.as_str());
+                let eid_sel = p_env_id.clone();
+                let pid_sel = proj.id.clone();
+                let pid_rm = proj.id.clone();
+                let eid_rm = p_env_id.clone();
                 let count = self.thread_count_for_scope(Some(&proj.path));
+                let path_sub = if p_is_remote {
+                    format!("{p_env_label} · {}", shorten_home_path(&proj.path))
+                } else {
+                    shorten_home_path(&proj.path)
+                };
                 project_rows = project_rows.child(
                     div()
-                        .id(SharedString::from(format!("proj-row-{}", proj.id)))
+                        .id(SharedString::from(format!(
+                            "proj-row-{}-{}",
+                            p_env_id, proj.id
+                        )))
                         .w_full()
                         .px_2p5()
                         .py_1p5()
@@ -2040,7 +2053,8 @@ impl DiveApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                this.select_project(Some(pid_sel.clone()), cx)
+                                this.switch_workspace_env_context(eid_sel.clone(), cx);
+                                this.select_project(Some(pid_sel.clone()), cx);
                             }),
                         )
                         .child(
@@ -2052,7 +2066,11 @@ impl DiveApp {
                                 .items_center()
                                 .gap_2()
                                 .child(icon(
-                                    Icon::Folder,
+                                    if p_is_remote {
+                                        Icon::Server
+                                    } else {
+                                        Icon::Folder
+                                    },
                                     13.5,
                                     if sel { theme.accent } else { theme.text_muted },
                                 ))
@@ -2079,7 +2097,7 @@ impl DiveApp {
                                                 .truncate()
                                                 .text_size(px(10.0))
                                                 .text_color(rgb(theme.text_muted))
-                                                .child(shorten_home_path(&proj.path)),
+                                                .child(path_sub),
                                         ),
                                 ),
                         )
@@ -2101,7 +2119,7 @@ impl DiveApp {
                                 .when(sel, |el| el.child(icon(Icon::Check, 12.5, theme.accent)))
                                 .child(
                                     icon_btn_hover(
-                                        format!("proj-rm-{}", proj.id),
+                                        format!("proj-rm-{}-{}", p_env_id, proj.id),
                                         20.0,
                                         theme.row_hover,
                                     )
@@ -2109,14 +2127,14 @@ impl DiveApp {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.remove_project(pid_rm.clone(), cx);
+                                            this.remove_project_for_env(
+                                                eid_rm.clone(),
+                                                pid_rm.clone(),
+                                                cx,
+                                            );
                                         }),
                                     )
-                                    .child(icon(
-                                        Icon::X,
-                                        11.0,
-                                        theme.text_muted,
-                                    )),
+                                    .child(icon(Icon::X, 11.0, theme.text_muted)),
                                 ),
                         ),
                 );
@@ -2413,19 +2431,22 @@ impl DiveApp {
             };
             match item {
                 NewSessionItem::Project {
+                    env_id,
+                    env_label,
                     project,
                     pinned,
                     is_current,
                     shortcut_digit,
                 } => {
+                    let eid = env_id.clone();
                     let pid = project.id.clone();
                     let pid_pin = project.id.clone();
                     let (badge_bg, badge_fg) = project_badge_palette(Some(&project.name));
                     let mono = project_monogram(Some(&project.name));
                     let subtitle = if is_current {
-                        format!("Current · Local · {}", project.path)
+                        format!("Current · {env_label} · {}", project.path)
                     } else {
-                        format!("Local · {}", project.path)
+                        format!("{env_label} · {}", project.path)
                     };
 
                     list = list.child(
@@ -2443,7 +2464,12 @@ impl DiveApp {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, w, cx| {
                                     cx.stop_propagation();
-                                    this.start_new_session_in_project(pid.clone(), w, cx);
+                                    this.start_new_session_in_project_on(
+                                        eid.clone(),
+                                        pid.clone(),
+                                        w,
+                                        cx,
+                                    );
                                 }),
                             )
                             .flex()
@@ -2550,7 +2576,18 @@ impl DiveApp {
                             ),
                     );
                 }
-                NewSessionItem::NoProject { is_current } => {
+                NewSessionItem::NoProject {
+                    env_id,
+                    env_label,
+                    is_remote,
+                    is_current,
+                } => {
+                    let eid = env_id.clone();
+                    let label = if is_remote {
+                        format!("No project · {env_label}")
+                    } else {
+                        "No project".to_string()
+                    };
                     list = list.child(
                         div()
                             .id(SharedString::from(format!("new-sess-noproj-{idx}")))
@@ -2564,9 +2601,9 @@ impl DiveApp {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, w, cx| {
+                                cx.listener(move |this, _, w, cx| {
                                     cx.stop_propagation();
-                                    this.start_new_session_no_project(w, cx);
+                                    this.start_new_session_no_project_on(eid.clone(), w, cx);
                                 }),
                             )
                             .flex()
@@ -2591,8 +2628,12 @@ impl DiveApp {
                                             .items_center()
                                             .justify_center()
                                             .child(icon(
-                                                Icon::DashedSquare,
-                                                16.0,
+                                                if is_remote {
+                                                    Icon::Server
+                                                } else {
+                                                    Icon::DashedSquare
+                                                },
+                                                if is_remote { 14.5 } else { 16.0 },
                                                 theme.text_muted,
                                             )),
                                     )
@@ -2607,7 +2648,7 @@ impl DiveApp {
                                                     .text_sm()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(theme.text))
-                                                    .child("No project"),
+                                                    .child(label),
                                             )
                                             .when(is_current, |el| {
                                                 el.child(
@@ -2619,27 +2660,41 @@ impl DiveApp {
                                             }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(keycap("⌥"))
-                                    .child(keycap("⌘"))
-                                    .child(keycap("N")),
-                            ),
+                            .when(!is_remote, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(keycap("⌥"))
+                                        .child(keycap("⌘"))
+                                        .child(keycap("N")),
+                                )
+                            }),
                     );
                 }
-                NewSessionItem::AddFolder => {
+                NewSessionItem::AddFolder {
+                    env_id,
+                    env_label,
+                    is_remote,
+                } => {
+                    let eid = env_id.clone();
+                    let label = if is_remote {
+                        format!("Add folder on {env_label}…")
+                    } else {
+                        "Add project folder…".to_string()
+                    };
                     list = list.child(
                         div()
                             .id(SharedString::from(format!("new-sess-add-{idx}")))
-                            .mt_1()
-                            .pt_1p5()
-                            .border_t_1()
-                            .border_color(rgb(theme.border_subtle))
+                            .when(!is_remote, |el| {
+                                el.mt_1()
+                                    .pt_1p5()
+                                    .border_t_1()
+                                    .border_color(rgb(theme.border_subtle))
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -2652,10 +2707,18 @@ impl DiveApp {
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, w, cx| {
+                                        cx.listener(move |this, _, w, cx| {
                                             cx.stop_propagation();
                                             this.close_new_session_modal(w, cx);
-                                            this.open_add_project_picker(cx);
+                                            if is_remote {
+                                                this.open_remote_project_modal(eid.clone(), cx);
+                                            } else {
+                                                this.switch_workspace_env_context(
+                                                    LOCAL_ENVIRONMENT_ID.to_string(),
+                                                    cx,
+                                                );
+                                                this.open_add_project_picker(cx);
+                                            }
                                         }),
                                     )
                                     .flex()
@@ -2676,7 +2739,7 @@ impl DiveApp {
                                         div()
                                             .text_sm()
                                             .text_color(rgb(theme.text_secondary))
-                                            .child("Add project folder..."),
+                                            .child(label),
                                     ),
                             ),
                     );
@@ -2833,224 +2896,6 @@ impl DiveApp {
                                     .child("Close"),
                             ),
                     ),
-            )
-    }
-
-    pub(super) fn render_env_switcher_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme();
-        let pop_p = anim_progress(self.env_switcher_opened_at, 130.0);
-        let mut rows = div().flex().flex_col().gap_0p5();
-
-        for env in &self.env_store.environments {
-            let is_active = env.id == self.active_env_id;
-            let st = self.env_states.get(&env.id);
-            let online = st.is_some_and(|s| s.status.is_connected())
-                || (is_active && self.daemon_online);
-            let is_err = st.is_some_and(|s| matches!(s.status, EnvConnectionStatus::Error(_)));
-            let dot_col = if online {
-                theme.success
-            } else if is_err {
-                theme.error
-            } else {
-                theme.warning
-            };
-            let route_info = self
-                .active_route_summary(&env.id)
-                .map(|(lbl, rtt)| match rtt {
-                    Some(ms) if !env.is_local => format!("{lbl} · {ms}ms"),
-                    _ if !env.is_local => lbl,
-                    _ => "Unix socket".into(),
-                })
-                .unwrap_or_else(|| {
-                    if env.is_local {
-                        "Local daemon".into()
-                    } else {
-                        format!(
-                            "{} route{}",
-                            env.routes.len(),
-                            if env.routes.len() == 1 { "" } else { "s" }
-                        )
-                    }
-                });
-            let active_model_hint = st
-                .and_then(|s| s.runtime_settings.as_ref())
-                .map(|rt| rt.active_model.clone())
-                .or_else(|| is_active.then(|| self.runtime_settings.active_model.clone()));
-            let eid_switch = env.id.clone();
-            let eid_manage = env.id.clone();
-
-            rows = rows.child(
-                div()
-                    .id(SharedString::from(format!("env-pick-{}", env.id)))
-                    .px_2p5()
-                    .py_2()
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .bg(if is_active {
-                        rgb(theme.row_active)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .hover(move |s| s.bg(rgb(theme.row_hover)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.switch_active_environment(eid_switch.clone(), cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .size(px(6.5))
-                                            .rounded_full()
-                                            .bg(rgb(dot_col)),
-                                    )
-                                    .child(icon(
-                                        if env.is_local {
-                                            Icon::Laptop
-                                        } else {
-                                            Icon::Server
-                                        },
-                                        12.5,
-                                        if is_active {
-                                            theme.accent
-                                        } else {
-                                            theme.text_muted
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme.text))
-                                            .child(env.name.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .pl_3p5()
-                                    .truncate()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(theme.text_muted))
-                                    .child(match active_model_hint {
-                                        Some(m) => format!("{route_info} · {m}"),
-                                        None => route_info,
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .when(is_active, |el| {
-                                el.child(icon(Icon::Check, 13.0, theme.accent))
-                            })
-                            .child(
-                                icon_btn_hover(
-                                    format!("env-pick-settings-{}", env.id),
-                                    22.0,
-                                    theme.row_active,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.env_switcher_open = false;
-                                        this.env_switcher_opened_at = None;
-                                        this.set_settings_open(
-                                            Some(SettingsTab::Providers),
-                                            cx,
-                                        );
-                                        this.select_settings_target_env(eid_manage.clone(), cx);
-                                    }),
-                                )
-                                .child(icon(Icon::Sliders, 11.5, theme.text_muted)),
-                            ),
-                    ),
-            );
-        }
-
-        div()
-            .id("env-switcher-backdrop")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.env_switcher_open = false;
-                    this.env_switcher_opened_at = None;
-                    cx.notify();
-                }),
-            )
-            .child(
-                anchored().position(point(px(10.0), px(108.0))).child(
-                    popover_card("env-switcher-popover", 292.0, theme)
-                        .opacity(pop_p)
-                        .mt(px((1.0 - pop_p) * 4.0))
-                        .child(section_heading("Environments", theme))
-                        .child(rows)
-                        .child(divider(theme))
-                        .child(
-                            menu_row(
-                                "env-switcher-add-remote",
-                                Icon::Plus,
-                                "Connect Remote Server…",
-                                false,
-                                theme,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, w, cx| {
-                                    this.env_switcher_open = false;
-                                    this.env_switcher_opened_at = None;
-                                    this.set_settings_open(Some(SettingsTab::Environments), cx);
-                                    this.start_add_remote_env_form(w, cx);
-                                }),
-                            ),
-                        )
-                        .child(
-                            menu_row(
-                                "env-switcher-manage-all",
-                                Icon::Server,
-                                "Manage Environments & Routes…",
-                                false,
-                                theme,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.env_switcher_open = false;
-                                    this.env_switcher_opened_at = None;
-                                    this.set_settings_open(Some(SettingsTab::Environments), cx);
-                                }),
-                            ),
-                        ),
-                ),
             )
     }
 

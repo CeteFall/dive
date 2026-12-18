@@ -24,10 +24,6 @@ impl DiveApp {
         self.env_states.get(env_id)
     }
 
-    pub(super) fn active_env_state(&self) -> Option<&EnvironmentLiveState> {
-        self.env_states.get(&self.active_env_id)
-    }
-
     pub(super) fn settings_target_runtime(&self) -> RuntimeSettingsSnapshot {
         if self.settings_target_env_id == self.active_env_id {
             return self.runtime_settings.clone();
@@ -179,24 +175,40 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn toggle_env_switcher(&mut self, cx: &mut Context<Self>) {
-        self.thread_menu = None;
-        self.composer_popover = None;
-        self.project_menu_open = false;
-        self.env_switcher_open = !self.env_switcher_open;
-        self.env_switcher_opened_at = self.env_switcher_open.then(Instant::now);
-        if self.env_switcher_open {
-            self.sync_all_other_environments(cx);
-            self.ensure_anim_loop(cx);
-        }
-        cx.notify();
+    pub(super) fn thread_env_id(&self, tid: ThreadId) -> String {
+        self.thread_envs
+            .get(&tid)
+            .cloned()
+            .unwrap_or_else(|| self.active_env_id.clone())
     }
 
-    pub(super) fn switch_active_environment(&mut self, env_id: String, cx: &mut Context<Self>) {
-        self.env_switcher_open = false;
-        self.env_switcher_opened_at = None;
+    /// Merge thread lists from ALL enabled/connected environments into the unified sidebar list.
+    pub(super) fn rebuild_unified_threads(&mut self) {
+        let mut merged: Vec<ThreadSummary> = Vec::new();
+        let mut owner_map: HashMap<ThreadId, String> = HashMap::new();
+        for env in &self.env_store.environments {
+            let enabled = env.is_local || env.auto_connect;
+            if !enabled {
+                continue;
+            }
+            let Some(st) = self.env_states.get(&env.id) else {
+                continue;
+            };
+            for t in &st.threads {
+                if owner_map.insert(t.id, env.id.clone()).is_none() {
+                    merged.push(t.clone());
+                }
+            }
+        }
+        merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        self.thread_envs = owner_map;
+        self.threads = merged;
+    }
+
+    /// Transparently focus the workspace execution context (composer, runtime settings, worktrees)
+    /// onto `env_id` without clearing the unified multi-environment sidebar thread list.
+    pub(super) fn switch_workspace_env_context(&mut self, env_id: String, cx: &mut Context<Self>) {
         if self.active_env_id == env_id {
-            cx.notify();
             return;
         }
         if !self.env_store.set_active(&env_id) {
@@ -205,16 +217,6 @@ impl DiveApp {
         self.active_env_id = env_id.clone();
         self.settings_target_env_id = env_id.clone();
         self.selected_env_in_settings = env_id.clone();
-
-        // Reset active workspace conversation/project view for the newly selected environment.
-        self.active_thread = None;
-        self.loading_thread = None;
-        self.pending_draft_stream_id = None;
-        self.threads.clear();
-        self.events.clear();
-        self.unread_threads.clear();
-        self.expanded_items.clear();
-        self.expanded_full_items.clear();
         self.draft_worktree_target = DraftWorktreeTarget::Local;
         self.worktrees_snapshot = None;
         self.worktrees_snapshot_root = None;
@@ -224,10 +226,8 @@ impl DiveApp {
         self.git_changes.clear();
         self.selected_diff_file = None;
         self.selected_diff_text.clear();
-        self.reset_execution_dock();
         self.llm_synced_once = false;
 
-        // Immediately hydrate from cached live state if we already synced this server.
         if let Some(st) = self.env_states.get(&env_id).cloned() {
             self.daemon_online = st.status.is_connected();
             self.profile = st.profile;
@@ -250,11 +250,6 @@ impl DiveApp {
         if let Some(active) = self.active_provider().cloned() {
             self.load_provider_into_form_silent(&active, cx);
         }
-
-        let name = self.env_display_name(&env_id);
-        self.show_toast(format!("Switched workspace to {name}."), false, cx);
-        self.refresh_from_daemon(cx);
-        self.refresh_workspace_info(cx);
     }
 
     pub(super) fn select_settings_target_env(&mut self, env_id: String, cx: &mut Context<Self>) {
@@ -352,8 +347,10 @@ impl DiveApp {
                             st.direct_addrs = direct_addrs;
                             st.remote_listen_addr = remote_listen_addr;
                         }
+                        let mut threads_updated = false;
                         if let Some(LocalIpcResponse::Threads(list)) = threads_r {
-                            st.threads_count = list.len();
+                            st.threads = list;
+                            threads_updated = true;
                         }
                         if let Some(LocalIpcResponse::Presence(p)) = presence_r {
                             st.presence = p;
@@ -373,10 +370,18 @@ impl DiveApp {
                                 app.load_provider_into_form_silent(&active, cx);
                             }
                         }
+                        if threads_updated {
+                            app.rebuild_unified_threads();
+                        }
                     }
                     Err(err) => {
-                        let st = app.env_states.entry(env_id.clone()).or_default();
-                        st.status = EnvConnectionStatus::Error(err);
+                        if env_id == LOCAL_ENVIRONMENT_ID && !app.auto_start_attempted {
+                            app.auto_start_attempted = true;
+                            app.start_local_daemon(cx);
+                        } else {
+                            let st = app.env_states.entry(env_id.clone()).or_default();
+                            st.status = EnvConnectionStatus::Error(err);
+                        }
                     }
                 }
                 cx.notify();
@@ -390,7 +395,7 @@ impl DiveApp {
             .env_store
             .environments
             .iter()
-            .filter(|e| e.id != self.active_env_id && e.auto_connect)
+            .filter(|e| e.id != self.active_env_id && (e.is_local || e.auto_connect))
             .map(|e| e.id.clone())
             .collect();
         for id in ids {
@@ -399,6 +404,11 @@ impl DiveApp {
     }
 
     pub(super) fn connect_environment(&mut self, env_id: String, cx: &mut Context<Self>) {
+        if env_id == LOCAL_ENVIRONMENT_ID {
+            self.auto_start_attempted = false;
+            self.start_local_daemon(cx);
+            return;
+        }
         if let Some(env) = self.env_store.get_mut(&env_id) {
             env.auto_connect = true;
             self.env_store.save();
@@ -420,9 +430,15 @@ impl DiveApp {
             st.status = EnvConnectionStatus::Disconnected;
             st.active_route_id = None;
             st.active_route_rtt_ms = None;
+            st.threads.clear();
         }
+        self.rebuild_unified_threads();
         if self.active_env_id == env_id {
-            self.switch_active_environment(LOCAL_ENVIRONMENT_ID.to_string(), cx);
+            self.active_thread = None;
+            self.events.clear();
+            self.switch_workspace_env_context(LOCAL_ENVIRONMENT_ID.to_string(), cx);
+            self.refresh_from_daemon(cx);
+            self.refresh_workspace_info(cx);
         } else {
             cx.notify();
         }
@@ -431,6 +447,11 @@ impl DiveApp {
     /// Concurrently probe all enabled routes of `env_id`, record RTT latency or error per route,
     /// and automatically promote the highest-priority reachable route when in Auto mode.
     pub(super) fn probe_env_routes(&mut self, env_id: String, cx: &mut Context<Self>) {
+        if env_id == LOCAL_ENVIRONMENT_ID && !self.ipc.is_socket_ready() {
+            self.auto_start_attempted = true;
+            self.start_local_daemon(cx);
+            return;
+        }
         let Some(env_cfg) = self.env_store.get(&env_id).cloned() else {
             return;
         };
@@ -929,8 +950,13 @@ impl DiveApp {
                 self.editing_remote_env_id = None;
             }
             if self.active_env_id == env_id {
-                self.switch_active_environment(LOCAL_ENVIRONMENT_ID.to_string(), cx);
+                self.active_thread = None;
+                self.events.clear();
+                self.switch_workspace_env_context(LOCAL_ENVIRONMENT_ID.to_string(), cx);
+                self.refresh_from_daemon(cx);
+                self.refresh_workspace_info(cx);
             }
+            self.rebuild_unified_threads();
             self.show_toast(format!("Removed server \"{name}\"."), false, cx);
         }
     }

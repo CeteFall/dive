@@ -40,6 +40,9 @@ impl DiveApp {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.env_store.environments.len() <= 1 {
+            return div().into_any_element();
+        }
         let theme = self.theme();
         let target_id = self.settings_target_env_id.clone();
         let target_st = self.env_live_state(&target_id);
@@ -247,6 +250,7 @@ impl DiveApp {
                         ),
                 )
             })
+            .into_any_element()
     }
 
     /// Clean, T3-inspired Environments management view:
@@ -315,7 +319,6 @@ impl DiveApp {
                 format!("{route_count} routes")
             };
 
-            let eid_use = env.id.clone();
             let eid_toggle_routes = env.id.clone();
             let eid_switch = env.id.clone();
             let eid_menu = env.id.clone();
@@ -690,20 +693,7 @@ impl DiveApp {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(theme.text))
                                                     .child(env.name.clone()),
-                                            )
-                                            .when(is_workspace, |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(rgb(theme.row_active))
-                                                        .text_size(px(10.0))
-                                                        .text_color(rgb(theme.text_secondary))
-                                                        .child("Active"),
-                                                )
-                                            }),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -789,35 +779,6 @@ impl DiveApp {
                                     .flex_row()
                                     .items_center()
                                     .gap_1p5()
-                                    .when(!is_workspace && online, |el| {
-                                        el.child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "env-use-{}",
-                                                    env.id
-                                                )))
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .hover(move |s| {
-                                                    s.bg(rgb(theme.row_hover))
-                                                        .text_color(rgb(theme.text))
-                                                })
-                                                .text_xs()
-                                                .text_color(rgb(theme.text_muted))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.switch_active_environment(
-                                                            eid_use.clone(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child("Use"),
-                                        )
-                                    })
                                     .when(!is_local, |el| {
                                         el.child(
                                             pill_switch(
@@ -976,7 +937,6 @@ impl DiveApp {
                 .child(label)
         };
 
-        let eid_use = env.id.clone();
         let eid_prov = env.id.clone();
         let eid_test = env.id.clone();
         let eid_route = env.id.clone();
@@ -1013,15 +973,6 @@ impl DiveApp {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(!is_workspace, |el| {
-                        el.child(item("env-menu-use", "Use in workspace", false).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.env_row_menu = None;
-                                this.switch_active_environment(eid_use.clone(), cx);
-                            }),
-                        ))
-                    })
                     .child(
                         item("env-menu-providers", "Manage providers", false).on_mouse_down(
                             MouseButton::Left,

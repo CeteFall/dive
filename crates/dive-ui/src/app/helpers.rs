@@ -143,15 +143,24 @@ pub enum ExecutionDockTab {
 #[derive(Debug, Clone)]
 pub enum NewSessionItem {
     Project {
+        env_id: String,
+        env_label: String,
         project: ProjectEntry,
         pinned: bool,
         is_current: bool,
         shortcut_digit: Option<u8>,
     },
     NoProject {
+        env_id: String,
+        env_label: String,
+        is_remote: bool,
         is_current: bool,
     },
-    AddFolder,
+    AddFolder {
+        env_id: String,
+        env_label: String,
+        is_remote: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
