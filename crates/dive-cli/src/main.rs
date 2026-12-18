@@ -1,16 +1,18 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use dive_acp::{AcpAgentSpec, AcpClient, AcpTurnTranslator, schema as acp};
-use dive_auth::{WhaleKeypair, verify_invite};
+use dive_auth::{WhaleKeypair, load_or_generate_remote_token, verify_invite};
 use dive_harness::SandboxAcpClientHandler;
 use dive_island::{IslandConfig, IslandServer};
 use dive_proto::{
-    IslandEndpoint, LocalIpcRequest, LocalIpcResponse, OceanId, OceanInvite, ProviderProtocol,
-    ReasoningEffort, RolePreset, RpcRequest, SandboxMode, ThreadId, TurnId, TurnStreamChunk,
-    WhaleId, builtin_provider_presets, find_provider_preset,
+    DEFAULT_REMOTE_PORT, IslandEndpoint, LocalIpcRequest, LocalIpcResponse, OceanId, OceanInvite,
+    ProviderProtocol, ReasoningEffort, RolePreset, RpcRequest, SandboxMode, ThreadId, TurnId,
+    TurnStreamChunk, WhaleId, builtin_provider_presets, find_provider_preset,
 };
 use dive_sandbox::SandboxPolicy;
-use dive_server::ipc::{call_local_ipc, spawn_ipc_server_with_shared_network};
+use dive_server::ipc::{
+    call_local_ipc, spawn_ipc_server_with_shared_network, spawn_tcp_ipc_server,
+};
 use dive_server::{DeepSeekConfig, WhaleDaemon, WhaleServerConfig, open_default_store};
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -141,6 +143,20 @@ enum Commands {
         deepseek_base_url: String,
         #[arg(long, default_value = "deepseek-reasoner")]
         model: String,
+        /// Enable token-authenticated remote desktop access on `0.0.0.0:7420` (unless `--listen` is given).
+        #[arg(long, default_value_t = false)]
+        remote: bool,
+        /// Bind address for token-authenticated remote control-plane TCP listener (e.g. `0.0.0.0:7420` or `127.0.0.1:7420`).
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        /// Explicit auth token for remote TCP access (defaults to `DIVE_REMOTE_TOKEN` or persisted `<data-dir>/remote.token`).
+        #[arg(long)]
+        remote_token: Option<String>,
+    },
+    /// Inspect remote access pairing URI and token for connecting desktop clients.
+    Remote {
+        #[command(subcommand)]
+        action: RemoteCommands,
     },
     /// Run a lightweight, zero-knowledge Island relay server.
     Island {
@@ -258,6 +274,14 @@ enum OceanCommands {
     },
     /// Verify and inspect an Ocean invite JSON payload (or file path).
     Inspect { invite: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum RemoteCommands {
+    /// Print the running daemon's multi-route remote pairing URI (`dive-env://...`) for `dive-ui`.
+    Info,
+    /// Print (or initialize) the persisted remote control-plane auth token.
+    Token,
 }
 
 #[derive(Debug, Subcommand)]
@@ -772,6 +796,9 @@ async fn main() -> Result<()> {
             offer_inference,
             deepseek_base_url,
             model,
+            remote,
+            listen,
+            remote_token,
         } => {
             std::fs::create_dir_all(&cli.data_dir)?;
             let parsed_islands = parse_islands(&islands)?;
@@ -800,6 +827,42 @@ async fn main() -> Result<()> {
                 shared_net.clone(),
             )?;
 
+            let effective_listen = listen.or_else(|| {
+                remote.then(|| SocketAddr::from(([0, 0, 0, 0], DEFAULT_REMOTE_PORT)))
+            });
+            let tcp_handle = if let Some(bind_addr) = effective_listen {
+                let token = match remote_token
+                    .or_else(|| std::env::var("DIVE_REMOTE_TOKEN").ok())
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                {
+                    Some(t) => t,
+                    None => load_or_generate_remote_token(&cli.data_dir.join("remote.token"))?,
+                };
+                let (bound_addr, handle) = spawn_tcp_ipc_server(
+                    bind_addr,
+                    token,
+                    daemon.clone(),
+                    shared_net.clone(),
+                )?;
+                let bundle = daemon.remote_pairing_bundle();
+                println!("Remote TCP:   {bound_addr}");
+                if let Ok(uri) = bundle.encode_uri() {
+                    println!("Pairing URI:  {uri}");
+                }
+                for route in &bundle.routes {
+                    println!(
+                        "  Route:      [{}] {} -> {}",
+                        route.kind.badge_label(),
+                        route.label,
+                        route.kind.endpoint_summary()
+                    );
+                }
+                Some(handle)
+            } else {
+                None
+            };
+
             let daemon_net = daemon.clone();
             let shared_net_bg = shared_net.clone();
             let allow_default_relays = islands.is_empty();
@@ -825,6 +888,9 @@ async fn main() -> Result<()> {
             tokio::signal::ctrl_c().await?;
 
             ipc_handle.abort();
+            if let Some(h) = tcp_handle {
+                h.abort();
+            }
             let _ = std::fs::remove_file(&sock);
             let net_opt = shared_net.write().ok().and_then(|mut g| g.take());
             if let Some(net) = net_opt
@@ -833,6 +899,46 @@ async fn main() -> Result<()> {
                 owned_net.shutdown().await?;
             }
         }
+        Commands::Remote { action } => match action {
+            RemoteCommands::Info => {
+                let resp = call_local_ipc(&sock, &LocalIpcRequest::GetRemotePairingInfo)
+                    .await
+                    .with_context(|| {
+                        format!("failed to contact local daemon at {}", sock.display())
+                    })?;
+                match resp {
+                    LocalIpcResponse::RemotePairingInfo(bundle) => {
+                        println!("Environment:  {}", bundle.name);
+                        if let Some(wid) = &bundle.whale_id {
+                            println!("WhaleId:      {wid}");
+                        }
+                        if bundle.auth_token.is_some() {
+                            println!("TCP Auth:     token configured");
+                        } else {
+                            println!(
+                                "TCP Auth:     not listening (restart with `dive up --remote` or `--listen 0.0.0.0:7420`)"
+                            );
+                        }
+                        for route in &bundle.routes {
+                            println!(
+                                "  Route:      [{}] {} -> {}",
+                                route.kind.badge_label(),
+                                route.label,
+                                route.kind.endpoint_summary()
+                            );
+                        }
+                        if let Ok(uri) = bundle.encode_uri() {
+                            println!("\nPairing URI (paste into Dive Desktop -> Settings -> Environments):\n{uri}");
+                        }
+                    }
+                    other => println!("{}", serde_json::to_string_pretty(&other)?),
+                }
+            }
+            RemoteCommands::Token => {
+                let token = load_or_generate_remote_token(&cli.data_dir.join("remote.token"))?;
+                println!("{token}");
+            }
+        },
         Commands::Island { bind } => {
             let island = IslandServer::spawn(IslandConfig { bind_addr: bind }).await?;
             println!(
@@ -1391,6 +1497,7 @@ async fn main() -> Result<()> {
                     profile,
                     islands,
                     direct_addrs,
+                    remote_listen_addr,
                 }) = call_local_ipc(&sock, &LocalIpcRequest::Status).await
             {
                 println!("Dive Whale Daemon (ONLINE)");
@@ -1399,6 +1506,9 @@ async fn main() -> Result<()> {
                 println!("  Inference: {}", profile.offers_inference);
                 println!("  Islands:   {}", islands.len());
                 println!("  Addrs:     {:?}", direct_addrs);
+                if let Some(addr) = remote_listen_addr {
+                    println!("  Remote:    {addr}");
+                }
                 return Ok(());
             }
             println!(

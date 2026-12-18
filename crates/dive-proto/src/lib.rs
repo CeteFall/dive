@@ -1,4 +1,5 @@
 pub mod capability;
+pub mod environment;
 pub mod identity;
 pub mod presence;
 pub mod rpc;
@@ -6,6 +7,10 @@ pub mod runtime;
 pub mod thread;
 
 pub use capability::{ApprovalDecision, ApprovalRequest, Capability, CapabilityGrant, RolePreset};
+pub use environment::{
+    DEFAULT_REMOTE_PORT, ENVIRONMENT_PAIRING_SCHEME, EnvironmentConfig, EnvironmentPairingBundle,
+    EnvironmentRoute, LOCAL_ENVIRONMENT_ID, RouteKind, normalize_tcp_address,
+};
 pub use identity::{IslandEndpoint, OceanId, OceanInvite, WhaleId, WhaleProfile};
 pub use presence::{OceanSplashEvent, PresenceEvent, WhaleActivity};
 pub use rpc::{

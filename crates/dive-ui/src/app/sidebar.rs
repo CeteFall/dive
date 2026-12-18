@@ -23,6 +23,46 @@ impl DiveApp {
             .map(|s| s.started_at.elapsed())
     }
 
+    /// Unified pill-style action button shared by Snooze and Settle on sidebar rows/cards
+    /// so icon size, height, padding, muted foreground, and hover highlight match seamlessly.
+    fn sidebar_row_action_btn(
+        id: SharedString,
+        btn_icon: Icon,
+        label: Option<&'static str>,
+        highlighted: bool,
+        theme: ThemePalette,
+    ) -> gpui::Stateful<gpui::Div> {
+        let fg = if highlighted {
+            theme.text
+        } else {
+            theme.text_muted
+        };
+        let bg = if highlighted {
+            rgb(theme.row_active)
+        } else {
+            rgba(0x00000000)
+        };
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .h(px(22.0))
+            .when(label.is_some(), |el| el.px_1p5())
+            .when(label.is_none(), |el| el.w(px(22.0)))
+            .rounded_md()
+            .cursor_pointer()
+            .bg(bg)
+            .hover(move |s| s.bg(rgb(theme.row_active)).text_color(rgb(theme.text)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .text_size(px(11.5))
+            .text_color(rgb(fg))
+            .child(icon(btn_icon, 13.0, fg))
+            .when_some(label, |el, txt| el.child(txt))
+    }
+
     fn render_row_right_slot(
         &self,
         t: &ThreadSummary,
@@ -34,50 +74,98 @@ impl DiveApp {
     ) -> gpui::AnyElement {
         let theme = self.theme();
         let tid = t.id;
+        let now_utc = Utc::now();
         let is_settled = t.archived;
-        if self.hovered_thread == Some(tid) {
-            div()
-                .id(SharedString::from(format!("thread-settle-{}", tid.0)))
-                .flex_shrink_0()
-                .h(px(20.0))
-                .when(!is_settled && is_card, |el| el.px_1p5())
-                .when(is_settled || !is_card, |el| el.w(px(22.0)))
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(move |s| s.bg(rgb(theme.row_active)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap_1()
+        let is_snoozed = t.is_snoozed(now_utc);
+        let snooze_open = self.snooze_menu.is_some_and(|(id, _, _)| id == tid);
+        let show_actions = self.hovered_thread == Some(tid) || snooze_open;
+
+        if show_actions {
+            if is_settled {
+                return Self::sidebar_row_action_btn(
+                    SharedString::from(format!("thread-settle-{}", tid.0)),
+                    Icon::RotateCcw,
+                    None,
+                    is_active,
+                    theme,
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.toggle_archive_thread(tid, !is_settled, cx);
+                        this.toggle_archive_thread(tid, false, cx);
                     }),
                 )
+                .into_any_element();
+            }
+
+            let snooze_btn = Self::sidebar_row_action_btn(
+                SharedString::from(format!("thread-snooze-{}", tid.0)),
+                Icon::Clock,
+                None,
+                snooze_open,
+                theme,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if is_snoozed {
+                        this.snooze_thread(tid, None, cx);
+                    } else {
+                        this.open_snooze_menu(tid, ev.position.x.into(), ev.position.y.into(), cx);
+                    }
+                }),
+            );
+
+            let settle_btn = Self::sidebar_row_action_btn(
+                SharedString::from(format!("thread-settle-{}", tid.0)),
+                Icon::Check,
+                is_card.then_some("Settle"),
+                false,
+                theme,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_archive_thread(tid, true, cx);
+                }),
+            );
+
+            return div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .child(snooze_btn)
+                .child(settle_btn)
+                .into_any_element();
+        } else if is_snoozed && let Some(until) = t.snoozed_until {
+            div()
+                .flex_shrink_0()
+                .h(px(22.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_size(px(11.0))
+                .text_color(if is_active {
+                    rgb(theme.text_muted)
+                } else {
+                    rgb(theme.text_faint)
+                })
                 .child(icon(
-                    if is_settled {
-                        Icon::RotateCcw
-                    } else {
-                        Icon::CircleCheck
-                    },
-                    12.5,
+                    Icon::Clock,
+                    11.0,
                     if is_active {
-                        theme.text
-                    } else {
                         theme.text_muted
+                    } else {
+                        theme.text_faint
                     },
                 ))
-                .when(!is_settled && is_card, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(theme.text_muted))
-                            .child("Settle"),
-                    )
-                })
+                .child(format_snooze_remaining(until, now_utc))
                 .into_any_element()
         } else if is_working {
             let spin_rad = (self.anim_epoch.elapsed().as_secs_f32() * 3.8) % std::f32::consts::TAU;
@@ -190,7 +278,8 @@ impl DiveApp {
         let tid = t.id;
         let is_active = self.active_thread == Some(tid);
         let is_hovered = self.hovered_thread == Some(tid);
-        let menu_open = self.thread_menu.is_some_and(|(id, _, _)| id == tid);
+        let menu_open = self.thread_menu.is_some_and(|(id, _, _)| id == tid)
+            || self.snooze_menu.is_some_and(|(id, _, _)| id == tid);
         let is_working = self.is_thread_working(tid);
         let is_unread = !t.archived && self.unread_threads.contains(&tid);
         let is_gen = self.generating_titles.contains(&tid);
@@ -347,9 +436,10 @@ impl DiveApp {
                         )
                     }),
             )
-            // Line 3: [GitBranch] worktree-branch (for isolated worktrees) OR [Laptop] Hostname
+            // Line 3: [GitBranch] worktree-branch (for isolated worktrees) OR [Server/Laptop] Hostname
             .child({
                 let is_wt = t.is_isolated_worktree();
+                let is_remote = self.is_remote_active();
                 let wt_label = if is_wt {
                     t.worktree_branch
                         .clone()
@@ -360,8 +450,17 @@ impl DiveApp {
                                 .map(|n| n.to_string_lossy().into_owned())
                         })
                         .unwrap_or_else(|| "worktree".into())
+                } else if is_remote {
+                    self.active_env().name.clone()
                 } else {
                     self.workspace_info.host_name.clone()
+                };
+                let line3_icon = if is_wt {
+                    Icon::GitBranch
+                } else if is_remote {
+                    Icon::Server
+                } else {
+                    Icon::Laptop
                 };
                 div()
                     .w_full()
@@ -380,7 +479,7 @@ impl DiveApp {
                             .min_w_0()
                             .gap_1p5()
                             .child(icon(
-                                if is_wt { Icon::GitBranch } else { Icon::Laptop },
+                                line3_icon,
                                 11.5,
                                 if is_wt {
                                     theme.accent
@@ -429,8 +528,10 @@ impl DiveApp {
         let tid = t.id;
         let is_active = self.active_thread == Some(tid);
         let is_hovered = self.hovered_thread == Some(tid);
-        let menu_open = self.thread_menu.is_some_and(|(id, _, _)| id == tid);
-        let is_unread = !t.archived && self.unread_threads.contains(&tid);
+        let menu_open = self.thread_menu.is_some_and(|(id, _, _)| id == tid)
+            || self.snooze_menu.is_some_and(|(id, _, _)| id == tid);
+        let is_snoozed = t.is_snoozed(Utc::now());
+        let is_unread = !t.archived && !is_snoozed && self.unread_threads.contains(&tid);
         let is_gen = self.generating_titles.contains(&tid);
         let (title_display, show_caret, is_typing) = self.rendered_title(tid, &t.title);
         let pulse = 0.45 + 0.55 * (self.anim_epoch.elapsed().as_secs_f32() * 5.0).sin().abs();
@@ -439,7 +540,8 @@ impl DiveApp {
             .flatten();
         let (offset_y, anim_opacity) = motion;
 
-        let base_opacity = if t.archived && !is_active && !is_hovered && !menu_open {
+        let base_opacity = if (t.archived || is_snoozed) && !is_active && !is_hovered && !menu_open
+        {
             0.65
         } else {
             1.0
@@ -752,6 +854,57 @@ impl DiveApp {
         (false, shown)
     }
 
+    fn visible_snoozed_threads<'a>(
+        &self,
+        snoozed: &'a [&'a ThreadSummary],
+        searching: bool,
+    ) -> (bool, Vec<&'a ThreadSummary>) {
+        let collapsed = !searching && self.snoozed_section_collapsed;
+        if collapsed {
+            let open = self
+                .active_thread
+                .and_then(|id| snoozed.iter().copied().find(|t| t.id == id))
+                .into_iter()
+                .collect();
+            return (true, open);
+        }
+        (false, snoozed.to_vec())
+    }
+
+    fn render_snoozed_shelf(
+        &self,
+        total_snoozed: usize,
+        collapsed: bool,
+        shown: &[&ThreadSummary],
+        id_prefix: &'static str,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let theme = self.theme();
+        let mut shelf = div().flex().flex_col().gap_0p5().child(
+            Self::render_collapsible_section_header(
+                id_prefix,
+                "Snoozed",
+                total_snoozed,
+                collapsed,
+                theme,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.snoozed_section_collapsed = !this.snoozed_section_collapsed;
+                    cx.notify();
+                }),
+            ),
+        );
+
+        for t in shown {
+            let motion = self.sidebar_motion.sample(t.id, now);
+            shelf = shelf.child(self.render_thread_row(t, true, motion, cx));
+        }
+        shelf
+    }
+
     fn render_settled_shelf(
         &self,
         total_settled: usize,
@@ -817,19 +970,27 @@ impl DiveApp {
             thread_matches_search_query(t, &self.runtime_settings.projects, &search_q)
         };
 
-        // T3 Code partition priority: settled -> pinned -> working (unpinned running) -> active.
-        // Each section stays ordered newest -> oldest so returning/unsettled sessions surface to top.
+        // T3 Code partition priority: settled -> snoozed -> pinned -> working (unpinned running) -> active.
+        // Each section stays ordered newest -> oldest (snoozed ordered soonest wake-up first).
+        let now_utc = Utc::now();
         let mut pinned: Vec<ThreadSummary> = self
             .threads
             .iter()
-            .filter(|t| !t.archived && t.pinned)
+            .filter(|t| !t.archived && !t.is_snoozed(now_utc) && t.pinned)
             .filter(matches)
             .cloned()
             .collect();
         let mut unpinned: Vec<ThreadSummary> = self
             .threads
             .iter()
-            .filter(|t| !t.archived && !t.pinned)
+            .filter(|t| !t.archived && !t.is_snoozed(now_utc) && !t.pinned)
+            .filter(matches)
+            .cloned()
+            .collect();
+        let mut snoozed: Vec<ThreadSummary> = self
+            .threads
+            .iter()
+            .filter(|t| t.is_snoozed(now_utc))
             .filter(matches)
             .cloned()
             .collect();
@@ -842,8 +1003,9 @@ impl DiveApp {
             .collect();
         pinned.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         unpinned.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        snoozed.sort_by_key(|t| t.snoozed_until);
         settled.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        let total_matches = pinned.len() + unpinned.len() + settled.len();
+        let total_matches = pinned.len() + unpinned.len() + snoozed.len() + settled.len();
 
         let skel_alpha = 0.35 + 0.35 * (self.anim_epoch.elapsed().as_secs_f32() * 3.8).sin().abs();
         let mut threads_col = div().min_h_full().w_full().flex().flex_col().gap_0p5();
@@ -879,6 +1041,9 @@ impl DiveApp {
             } else {
                 working.iter().collect()
             };
+            let snoozed_refs: Vec<&ThreadSummary> = snoozed.iter().collect();
+            let (sn_collapsed, visible_snoozed) =
+                self.visible_snoozed_threads(&snoozed_refs, searching);
             let settled_refs: Vec<&ThreadSummary> = settled.iter().collect();
             let (s_collapsed, visible_settled) =
                 self.visible_settled_threads(&settled_refs, searching);
@@ -904,6 +1069,13 @@ impl DiveApp {
                     cursor_y += CARD_ROW_PITCH;
                 }
             }
+            if !snoozed.is_empty() {
+                cursor_y += SECTION_HEADER_PITCH;
+                for t in &visible_snoozed {
+                    layout.push((t.id, SidebarBucket::Snoozed, cursor_y));
+                    cursor_y += SLIM_ROW_PITCH;
+                }
+            }
             if !settled.is_empty() {
                 cursor_y += SECTION_HEADER_PITCH;
                 for t in &visible_settled {
@@ -915,7 +1087,12 @@ impl DiveApp {
                 self.ensure_anim_loop(cx);
             }
 
-            if pinned.is_empty() && active.is_empty() && working.is_empty() && settled.is_empty() {
+            if pinned.is_empty()
+                && active.is_empty()
+                && working.is_empty()
+                && snoozed.is_empty()
+                && settled.is_empty()
+            {
                 threads_col = threads_col.child(
                     div()
                         .px_2p5()
@@ -951,7 +1128,7 @@ impl DiveApp {
                     threads_col = threads_col.child(cards);
                 }
 
-                if !working.is_empty() || !settled.is_empty() {
+                if !working.is_empty() || !snoozed.is_empty() || !settled.is_empty() {
                     threads_col = threads_col.child(div().flex_1().min_h(px(8.0)));
                 }
 
@@ -982,6 +1159,17 @@ impl DiveApp {
                     }
                 }
 
+                if !snoozed.is_empty() {
+                    threads_col = threads_col.child(self.render_snoozed_shelf(
+                        snoozed.len(),
+                        sn_collapsed,
+                        &visible_snoozed,
+                        "toggle-snoozed-section",
+                        now,
+                        cx,
+                    ));
+                }
+
                 if !settled.is_empty() {
                     threads_col = threads_col.child(self.render_settled_shelf(
                         settled.len(),
@@ -994,7 +1182,10 @@ impl DiveApp {
                 }
             }
         } else {
-            // Projects view: grouped under collapsible project folders + No Project + Settled shelf.
+            // Projects view: grouped under collapsible project folders + No Project + Snoozed + Settled shelves.
+            let snoozed_refs: Vec<&ThreadSummary> = snoozed.iter().collect();
+            let (sn_collapsed, visible_snoozed) =
+                self.visible_snoozed_threads(&snoozed_refs, searching);
             let settled_refs: Vec<&ThreadSummary> = settled.iter().collect();
             let (s_collapsed, visible_settled) =
                 self.visible_settled_threads(&settled_refs, searching);
@@ -1007,6 +1198,10 @@ impl DiveApp {
             }
             for t in &unpinned {
                 layout.push((t.id, SidebarBucket::Projects, cursor_y));
+                cursor_y += SLIM_ROW_PITCH;
+            }
+            for t in &visible_snoozed {
+                layout.push((t.id, SidebarBucket::Snoozed, cursor_y));
                 cursor_y += SLIM_ROW_PITCH;
             }
             for t in &visible_settled {
@@ -1144,7 +1339,8 @@ impl DiveApp {
                     }
                 }
             }
-            if searching && !shown_any && pinned.is_empty() && settled.is_empty() {
+            if searching && !shown_any && pinned.is_empty() && snoozed.is_empty() && settled.is_empty()
+            {
                 threads_col = threads_col.child(
                     div()
                         .px_2p5()
@@ -1155,22 +1351,71 @@ impl DiveApp {
                 );
             }
 
+            if !snoozed.is_empty() || !settled.is_empty() {
+                threads_col = threads_col.child(div().flex_1().min_h(px(8.0)));
+            }
+            if !snoozed.is_empty() {
+                threads_col = threads_col.child(self.render_snoozed_shelf(
+                    snoozed.len(),
+                    sn_collapsed,
+                    &visible_snoozed,
+                    "toggle-projects-snoozed-section",
+                    now,
+                    cx,
+                ));
+            }
             if !settled.is_empty() {
-                threads_col = threads_col.child(div().flex_1().min_h(px(8.0))).child(
-                    self.render_settled_shelf(
-                        settled.len(),
-                        s_collapsed,
-                        &visible_settled,
-                        "toggle-archived-section",
-                        now,
-                        cx,
-                    ),
-                );
+                threads_col = threads_col.child(self.render_settled_shelf(
+                    settled.len(),
+                    s_collapsed,
+                    &visible_settled,
+                    "toggle-archived-section",
+                    now,
+                    cx,
+                ));
             }
         }
 
         let status_color = if self.daemon_online {
             theme.success
+        } else {
+            theme.warning
+        };
+
+        let active_env = self.active_env();
+        let env_name = active_env.name.clone();
+        let env_is_remote = !active_env.is_local;
+        let route_badge = self.active_route_summary(&self.active_env_id).map(|(lbl, rtt)| {
+            match rtt {
+                Some(ms) if env_is_remote => format!("{lbl} · {ms}ms"),
+                _ if env_is_remote => lbl,
+                _ => {
+                    let remote_online = self
+                        .env_store
+                        .environments
+                        .iter()
+                        .filter(|e| !e.is_local)
+                        .filter(|e| {
+                            self.env_states
+                                .get(&e.id)
+                                .is_some_and(|s| s.status.is_connected())
+                        })
+                        .count();
+                    if remote_online > 0 {
+                        format!("+{remote_online} remote")
+                    } else {
+                        "Local".into()
+                    }
+                }
+            }
+        });
+        let env_dot_color = if self.daemon_online {
+            theme.success
+        } else if matches!(
+            self.active_env_state().map(|s| &s.status),
+            Some(EnvConnectionStatus::Error(_))
+        ) {
+            theme.error
         } else {
             theme.warning
         };
@@ -1208,18 +1453,123 @@ impl DiveApp {
                 div()
                     .flex_shrink_0()
                     .px_3p5()
-                    .pb_2()
+                    .pb_1p5()
                     .flex()
                     .flex_row()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .child(icon(Icon::DiveMark, 17.0, theme.accent))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.text))
-                            .child("Dive"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(Icon::DiveMark, 17.0, theme.accent))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.text))
+                                    .child("Dive"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .pb_2()
+                    .child(
+                        div()
+                            .id("sidebar-env-switcher")
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(if self.env_switcher_open {
+                                rgb(theme.row_active)
+                            } else if env_is_remote {
+                                rgb(theme.accent_surface)
+                            } else {
+                                rgb(theme.surface)
+                            })
+                            .border_1()
+                            .border_color(if self.env_switcher_open || env_is_remote {
+                                rgb(theme.accent)
+                            } else {
+                                rgb(theme.border_subtle)
+                            })
+                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_1p5()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.toggle_env_switcher(cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .size(px(6.5))
+                                            .rounded_full()
+                                            .bg(rgb(env_dot_color)),
+                                    )
+                                    .child(icon(
+                                        if env_is_remote {
+                                            Icon::Server
+                                        } else {
+                                            Icon::Laptop
+                                        },
+                                        12.5,
+                                        if env_is_remote {
+                                            theme.accent
+                                        } else {
+                                            theme.text_muted
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.text))
+                                            .child(env_name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .when_some(route_badge, |el, badge_txt| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(if env_is_remote {
+                                                    rgb(theme.accent)
+                                                } else {
+                                                    rgb(theme.text_faint)
+                                                })
+                                                .child(badge_txt),
+                                        )
+                                    })
+                                    .child(icon(Icon::ChevronDown, 12.0, theme.text_faint)),
+                            ),
                     ),
             )
             .child(

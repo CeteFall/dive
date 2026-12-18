@@ -58,9 +58,9 @@ pub fn settings_card(theme: ThemePalette) -> Div {
         .gap_3()
 }
 
-pub fn pill_switch(id: &'static str, on: bool, theme: ThemePalette) -> Stateful<Div> {
+pub fn pill_switch(id: impl Into<SharedString>, on: bool, theme: ThemePalette) -> Stateful<Div> {
     div()
-        .id(id)
+        .id(id.into())
         .w(px(36.0))
         .h(px(20.0))
         .px(px(2.0))

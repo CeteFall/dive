@@ -4,6 +4,7 @@ use dive_proto::{
     OceanInvite, RolePreset, WhaleId,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::RngCore;
 use rand::rngs::OsRng;
 use std::collections::HashMap;
 use thiserror::Error;
@@ -128,6 +129,47 @@ pub fn verify_invite(invite: &OceanInvite, now: DateTime<Utc>) -> Result<(), Aut
 
     vk.verify(&invite.canonical_signing_bytes(), &sig)
         .map_err(|_| AuthError::InvalidSignature)
+}
+
+/// Generate a cryptographically random 32-byte (64-hex-char) remote control-plane token.
+pub fn generate_remote_token() -> String {
+    let mut buf = [0u8; 32];
+    OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+/// Load a persisted remote control-plane token from `path`, or generate and save a new one (0600 on Unix).
+pub fn load_or_generate_remote_token(path: &std::path::Path) -> Result<String, AuthError> {
+    if path.exists() {
+        let content = std::fs::read_to_string(path)?;
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let token = generate_remote_token();
+    std::fs::write(path, format!("{token}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(token)
+}
+
+/// Constant-time byte-slice comparison to prevent timing side-channels when validating auth tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Zero-trust capability gate and host approval tracker.
@@ -348,5 +390,16 @@ mod tests {
             gate.approval_status(req.id),
             Some(ApprovalDecision::Approved)
         );
+    }
+
+    #[test]
+    fn remote_token_generation_and_constant_time_eq() {
+        let t1 = generate_remote_token();
+        let t2 = generate_remote_token();
+        assert_eq!(t1.len(), 64);
+        assert_ne!(t1, t2);
+        assert!(constant_time_eq(t1.as_bytes(), t1.as_bytes()));
+        assert!(!constant_time_eq(t1.as_bytes(), t2.as_bytes()));
+        assert!(!constant_time_eq(b"short", b"longer"));
     }
 }

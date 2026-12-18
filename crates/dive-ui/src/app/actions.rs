@@ -25,23 +25,17 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 impl DiveApp {
-    /// Spawn a background IPC request and deliver the response to `on_done` on the UI thread.
+    /// Spawn a background IPC request against the active workspace environment and deliver
+    /// the response to `on_done` on the UI thread.
     pub(super) fn spawn_ipc<F>(&self, req: LocalIpcRequest, on_done: F, cx: &mut Context<Self>)
     where
         F: FnOnce(&mut Self, Result<LocalIpcResponse, String>, &mut Context<Self>) + 'static,
     {
-        let ipc = self.ipc.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { ipc.call(&req) })
-                .await;
-            let _ = this.update(cx, |app, cx| on_done(app, res, cx));
-        })
-        .detach();
+        self.spawn_env_ipc(self.active_env_id.clone(), req, on_done, cx);
     }
 
-    /// Spawn a runtime-settings IPC mutation and apply the returned `RuntimeSettings` snapshot.
+    /// Spawn a runtime-settings IPC mutation against the active workspace environment and apply
+    /// the returned `RuntimeSettings` snapshot.
     pub(super) fn spawn_runtime_ipc(
         &self,
         req: LocalIpcRequest,
@@ -49,9 +43,11 @@ impl DiveApp {
         close_popover: bool,
         cx: &mut Context<Self>,
     ) {
-        self.spawn_ipc(
+        self.spawn_env_runtime_ipc(
+            self.active_env_id.clone(),
             req,
-            move |app, res, cx| app.apply_runtime_ipc_result(res, toast_msg, close_popover, cx),
+            toast_msg,
+            close_popover,
             cx,
         );
     }
@@ -322,6 +318,12 @@ impl DiveApp {
         }
         if tab.is_some() && !was_open {
             self.modal_opened_at = Some(Instant::now());
+            self.settings_target_env_id = self.active_env_id.clone();
+            self.selected_env_in_settings = self.active_env_id.clone();
+            if let Some(active) = self.settings_target_active_provider() {
+                self.load_provider_into_form_silent(&active, cx);
+            }
+            self.sync_all_other_environments(cx);
             self.ensure_anim_loop(cx);
         } else if tab.is_none() {
             self.modal_opened_at = None;
@@ -380,6 +382,8 @@ impl DiveApp {
     fn has_fast_ui_animations(&self) -> bool {
         if !self.title_anims.is_empty()
             || !self.generating_titles.is_empty()
+            || !self.probing_env_routes.is_empty()
+            || self.ssh_setup_running
             || self.sidebar_anim.is_some()
             || self.sidebar_motion.has_active()
             || self.loading_thread.is_some()
@@ -398,6 +402,8 @@ impl DiveApp {
             || recent(self.new_session_opened_at, 160)
             || recent(self.popover_opened_at, 160)
             || recent(self.project_menu_opened_at, 160)
+            || recent(self.env_switcher_opened_at, 160)
+            || recent(self.snooze_menu_opened_at, 160)
             || recent(self.menu_opened_at, 160)
             || matches!((&self.toast, self.toast_shown_at), (Some((_, is_err)), Some(t)) if !is_err || t.elapsed() < Duration::from_millis(180))
     }
@@ -593,6 +599,18 @@ impl DiveApp {
             &self.model_input,
             &self.context_window_input,
             &self.max_output_tokens_input,
+            &self.acp_command_input,
+            &self.acp_args_input,
+            &self.env_pair_uri_input,
+            &self.ssh_target_input,
+            &self.ssh_port_input,
+            &self.ssh_key_input,
+            &self.env_name_input,
+            &self.env_token_input,
+            &self.env_route_label_input,
+            &self.env_route_addr_input,
+            &self.env_route_extra_input,
+            &self.remote_project_path_input,
             &self.worktree_branch_input,
             &self.ui_font_input,
             &self.code_font_input,
@@ -708,6 +726,9 @@ impl DiveApp {
     }
 
     pub(super) fn effective_project_dir(&self) -> Option<PathBuf> {
+        if self.is_remote_active() {
+            return None;
+        }
         if let Some(tid) = self.active_thread
             && let Some(p) = self
                 .threads
@@ -920,6 +941,10 @@ impl DiveApp {
         if self.active_terminal_is_focused(w, cx) {
             return;
         }
+        if self.remote_project_modal_open {
+            self.close_remote_project_modal(w, cx);
+            return;
+        }
         if self.new_session_modal_open {
             self.close_new_session_modal(w, cx);
             return;
@@ -940,9 +965,13 @@ impl DiveApp {
         } else if self.recording_keybinding.take().is_some()
             || self.lightbox_image.take().is_some()
             || self.composer_popover.take().is_some()
+            || self.snooze_menu.take().is_some()
             || self.thread_menu.take().is_some()
             || self.toast.take().is_some()
         {
+        } else if self.env_switcher_open {
+            self.env_switcher_open = false;
+            self.env_switcher_opened_at = None;
         } else if self.project_menu_open {
             self.project_menu_open = false;
             self.project_menu_opened_at = None;
@@ -966,10 +995,11 @@ impl DiveApp {
     }
 
     fn cycle_thread(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let now = Utc::now();
         let visible: Vec<ThreadId> = self
             .threads
             .iter()
-            .filter(|t| !t.archived)
+            .filter(|t| !t.archived && !t.is_snoozed(now))
             .map(|t| t.id)
             .collect();
         if visible.is_empty() {
@@ -1007,6 +1037,7 @@ impl DiveApp {
                 SettingsTab::General,
                 SettingsTab::Appearance,
                 SettingsTab::Keybindings,
+                SettingsTab::Environments,
                 SettingsTab::Providers,
                 SettingsTab::Execution,
                 SettingsTab::Mesh,
@@ -1014,13 +1045,14 @@ impl DiveApp {
             ];
             let tab = tabs[idx.min(tabs.len() - 1)];
             self.set_settings_open(Some(tab), cx);
-        } else if let Some(tid) = self
-            .threads
-            .iter()
-            .filter(|t| !t.archived)
-            .nth(idx)
-            .map(|t| t.id)
-        {
+        } else if let Some(tid) = {
+            let now = Utc::now();
+            self.threads
+                .iter()
+                .filter(|t| !t.archived && !t.is_snoozed(now))
+                .nth(idx)
+                .map(|t| t.id)
+        } {
             self.select_thread(tid, cx);
         }
     }
@@ -1081,7 +1113,9 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         self.refresh_from_daemon(cx);
-        self.show_toast("Synced with local Whale daemon.", false, cx);
+        self.sync_all_other_environments(cx);
+        let name = self.env_display_name(&self.active_env_id);
+        self.show_toast(format!("Synced with {name}."), false, cx);
     }
 
     pub(super) fn on_close_window(
@@ -1100,8 +1134,12 @@ impl DiveApp {
                     .timer(Duration::from_millis(2500))
                     .await;
                 let ok = this.update(cx, |app, cx| {
+                    app.bg_env_sync_tick = app.bg_env_sync_tick.wrapping_add(1);
                     if !app.is_active_thread_running() {
                         app.refresh_from_daemon(cx);
+                    }
+                    if app.bg_env_sync_tick.is_multiple_of(4) {
+                        app.sync_all_other_environments(cx);
                     }
                 });
                 if ok.is_err() {
@@ -1113,7 +1151,14 @@ impl DiveApp {
     }
 
     pub(super) fn refresh_from_daemon(&mut self, cx: &mut Context<Self>) {
+        let req_env_id = self.active_env_id.clone();
+        let env_cfg = self.active_env().clone();
+        let hint = self
+            .env_states
+            .get(&req_env_id)
+            .and_then(|s| s.active_route_id.clone());
         let ipc = self.ipc.clone();
+        let tunnels = self.ssh_tunnels.clone();
         let active_tid = self.active_thread;
 
         cx.spawn(async move |this, cx| {
@@ -1131,7 +1176,9 @@ impl DiveApp {
                     if let Some(thread_id) = active_tid {
                         reqs.push(LocalIpcRequest::GetThreadEvents { thread_id });
                     }
-                    let mut resps = ipc.call_batch(&reqs)?.into_iter();
+                    let (route_id, rtt_ms, resp_vec) =
+                        ipc.call_env_batch(&env_cfg, hint.as_deref(), &reqs, &tunnels)?;
+                    let mut resps = resp_vec.into_iter();
                     let status = resps.next().ok_or_else(|| "missing status".to_string())?;
                     let threads = resps.next();
                     let presence = resps.next();
@@ -1140,6 +1187,8 @@ impl DiveApp {
                     let runtime_cfg = resps.next();
                     let events = resps.next();
                     Ok::<_, String>((
+                        route_id,
+                        rtt_ms,
                         status,
                         threads,
                         presence,
@@ -1153,14 +1202,75 @@ impl DiveApp {
 
             let _ = this.update(cx, |app, cx| {
                 match snap {
-                    Ok((status, threads, presence, peers, approvals, runtime_cfg, events)) => {
+                    Ok((
+                        route_id,
+                        rtt_ms,
+                        status,
+                        threads,
+                        presence,
+                        peers,
+                        approvals,
+                        runtime_cfg,
+                        events,
+                    )) => {
+                        // Always update per-environment live state cache.
+                        {
+                            let st = app.env_states.entry(req_env_id.clone()).or_default();
+                            st.status = EnvConnectionStatus::Connected;
+                            st.active_route_id = Some(route_id.clone());
+                            st.active_route_rtt_ms = Some(rtt_ms);
+                            st.route_health
+                                .insert(route_id, RouteHealth::Reachable { latency_ms: rtt_ms });
+                            st.last_synced_at = Some(Instant::now());
+                            if let LocalIpcResponse::Status {
+                                ref profile,
+                                ref islands,
+                                ref direct_addrs,
+                                ref remote_listen_addr,
+                            } = status
+                            {
+                                if let Some(cfg) = app.env_store.get_mut(&req_env_id)
+                                    && cfg.whale_id.is_none()
+                                {
+                                    cfg.whale_id = Some(profile.whale_id.clone());
+                                }
+                                st.profile = Some(profile.clone());
+                                st.islands = islands.clone();
+                                st.direct_addrs = direct_addrs.clone();
+                                st.remote_listen_addr = remote_listen_addr.clone();
+                            }
+                            if let Some(LocalIpcResponse::Threads(ref list)) = threads {
+                                st.threads_count = list.len();
+                            }
+                            if let Some(LocalIpcResponse::Presence(ref p)) = presence {
+                                st.presence = p.clone();
+                            }
+                            if let Some(LocalIpcResponse::Peers(ref p)) = peers {
+                                st.peers = p.clone();
+                            }
+                            if let Some(LocalIpcResponse::Approvals(ref a)) = approvals {
+                                st.approvals = a.clone();
+                            }
+                            if let Some(LocalIpcResponse::RuntimeSettings(ref rt)) = runtime_cfg {
+                                st.runtime_settings = Some(rt.clone());
+                            }
+                        }
+
+                        // Ignore stale responses if the user already switched active environments.
+                        if app.active_env_id != req_env_id {
+                            cx.notify();
+                            return;
+                        }
+
                         app.daemon_online = true;
                         if let Some(LocalIpcResponse::RuntimeSettings(rt)) = runtime_cfg {
                             let seed = !app.llm_synced_once;
                             app.runtime_settings = rt;
                             if seed {
                                 app.llm_synced_once = true;
-                                if let Some(active) = app.active_provider().cloned() {
+                                if app.settings_target_env_id == req_env_id
+                                    && let Some(active) = app.active_provider().cloned()
+                                {
                                     app.load_provider_into_form_silent(&active, cx);
                                 }
                                 app.refresh_workspace_info(cx);
@@ -1220,11 +1330,17 @@ impl DiveApp {
                             app.loading_thread = None;
                         }
                     }
-                    Err(_) => {
-                        app.daemon_online = false;
-                        if !app.auto_start_attempted {
-                            app.auto_start_attempted = true;
-                            app.start_local_daemon(cx);
+                    Err(err) => {
+                        {
+                            let st = app.env_states.entry(req_env_id.clone()).or_default();
+                            st.status = EnvConnectionStatus::Error(err);
+                        }
+                        if app.active_env_id == req_env_id {
+                            app.daemon_online = false;
+                            if req_env_id == LOCAL_ENVIRONMENT_ID && !app.auto_start_attempted {
+                                app.auto_start_attempted = true;
+                                app.start_local_daemon(cx);
+                            }
                         }
                     }
                 }
@@ -1273,7 +1389,11 @@ impl DiveApp {
         self.pending_scroll_to_bottom = true;
         self.toast = None;
         if !self.daemon_online {
-            self.start_local_daemon(cx);
+            if self.is_remote_active() {
+                self.refresh_from_daemon(cx);
+            } else {
+                self.start_local_daemon(cx);
+            }
         }
         cx.notify();
     }
@@ -1390,6 +1510,10 @@ impl DiveApp {
     pub(super) fn open_add_project_picker(&mut self, cx: &mut Context<Self>) {
         self.project_menu_open = false;
         self.project_menu_opened_at = None;
+        if self.is_remote_active() {
+            self.open_remote_project_modal(self.active_env_id.clone(), cx);
+            return;
+        }
         cx.notify();
 
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -1421,14 +1545,30 @@ impl DiveApp {
                 app.active_thread = None;
                 app.loading_thread = None;
                 app.events.clear();
-                app.apply_runtime_ipc_result(res, Some("Added project.".into()), false, cx);
+                app.apply_env_runtime_ipc_result(
+                    LOCAL_ENVIRONMENT_ID,
+                    res,
+                    Some("Added project.".into()),
+                    false,
+                    cx,
+                );
             });
         })
         .detach();
     }
 
     pub(super) fn remove_project(&mut self, id: String, cx: &mut Context<Self>) {
-        self.spawn_runtime_ipc(
+        self.remove_project_for_env(self.active_env_id.clone(), id, cx);
+    }
+
+    pub(super) fn remove_project_for_env(
+        &mut self,
+        env_id: String,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_env_runtime_ipc(
+            env_id,
             LocalIpcRequest::RemoveProject { id },
             Some("Removed project.".into()),
             false,
@@ -1881,11 +2021,13 @@ impl DiveApp {
         }
         let prompt = expand_skills_in_prompt(&prompt, &self.skills_cache);
         if !self.daemon_online {
-            self.show_toast(
-                "Local daemon is still starting. Retry in a moment.",
-                true,
-                cx,
-            );
+            let label = self.env_display_name(&self.active_env_id);
+            let msg = if self.is_remote_active() {
+                format!("Remote server \"{label}\" is offline. Check its routes in Settings -> Environments.")
+            } else {
+                "Local daemon is still starting. Retry in a moment.".into()
+            };
+            self.show_toast(msg, true, cx);
             return;
         }
 
@@ -1909,11 +2051,12 @@ impl DiveApp {
                 .touch_project_used(&pid, Utc::now().timestamp_millis());
         }
 
-        // Sending a message to a settled thread reactivates it immediately.
+        // Sending a message to a settled or snoozed thread reactivates it immediately.
         if let Some(tid) = self.active_thread {
             self.unread_threads.remove(&tid);
             if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
                 t.archived = false;
+                t.snoozed_until = None;
                 t.updated_at = Utc::now();
             }
         }
@@ -1972,6 +2115,13 @@ impl DiveApp {
         cx.notify();
 
         let ipc = self.ipc.clone();
+        let req_env_id = self.active_env_id.clone();
+        let env_cfg = self.active_env().clone();
+        let route_hint = self
+            .env_states
+            .get(&req_env_id)
+            .and_then(|s| s.active_route_id.clone());
+        let tunnels = self.ssh_tunnels.clone();
         let active_project_path = self.active_project().map(|p| p.path.clone());
         let draft_wt_target = self.draft_worktree_target.clone();
         let custom_branch = self
@@ -2006,6 +2156,9 @@ impl DiveApp {
                 Some(id) => id,
                 None => {
                     let ipc_create = ipc.clone();
+                    let env_create = env_cfg.clone();
+                    let hint_create = route_hint.clone();
+                    let tunnels_create = tunnels.clone();
                     let create_req = match draft_wt_target {
                         DraftWorktreeTarget::Local => LocalIpcRequest::CreateThread {
                             title: initial_title,
@@ -2047,10 +2200,15 @@ impl DiveApp {
                     let create_res = cx
                         .background_executor()
                         .spawn(async move {
-                            match ipc_create.call(&create_req)? {
-                                LocalIpcResponse::ThreadCreated(s) => Ok(s),
-                                LocalIpcResponse::Error(e) => Err(e.message),
-                                other => Err(format!("Failed to create thread: {other:?}")),
+                            match ipc_create.call_env(
+                                &env_create,
+                                hint_create.as_deref(),
+                                &create_req,
+                                &tunnels_create,
+                            )? {
+                                (_, _, LocalIpcResponse::ThreadCreated(s)) => Ok(s),
+                                (_, _, LocalIpcResponse::Error(e)) => Err(e.message),
+                                (_, _, other) => Err(format!("Failed to create thread: {other:?}")),
                             }
                         })
                         .await;
@@ -2109,10 +2267,15 @@ impl DiveApp {
             };
 
             let cancel_bg = cancel_flag.clone();
+            let env_stream = env_cfg.clone();
+            let hint_stream = route_hint.clone();
+            let tunnels_stream = tunnels.clone();
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let turn = ipc.call_streaming(
+                    let (used_route, turn) = ipc.call_env_streaming(
+                        &env_stream,
+                        hint_stream.as_deref(),
                         &LocalIpcRequest::SendPromptStream {
                             thread_id: tid,
                             prompt,
@@ -2120,14 +2283,20 @@ impl DiveApp {
                             files: file_attachments,
                         },
                         cancel_bg,
+                        &tunnels_stream,
                         |frame| {
                             if let LocalIpcResponse::StreamChunk { chunk, .. } = frame {
                                 let _ = stream_tx.send(chunk);
                             }
                         },
                     )?;
-                    let events = ipc.call(&LocalIpcRequest::GetThreadEvents { thread_id: tid })?;
-                    Ok::<_, String>((turn, events))
+                    let (_, _, events) = ipc.call_env(
+                        &env_stream,
+                        Some(used_route.as_str()),
+                        &LocalIpcRequest::GetThreadEvents { thread_id: tid },
+                        &tunnels_stream,
+                    )?;
+                    Ok::<_, String>((used_route, turn, events))
                 })
                 .await;
 
@@ -2149,44 +2318,52 @@ impl DiveApp {
                 if app.pending_draft_stream_id == Some(tid) {
                     app.pending_draft_stream_id = None;
                 }
+                let same_env = app.active_env_id == req_env_id;
                 match outcome {
-                    Ok((turn, events)) => {
-                        if let Some(upd) = final_title {
-                            app.replace_thread_summary_animated(upd, cx);
+                    Ok((used_route, turn, events)) => {
+                        if let Some(st) = app.env_states.get_mut(&req_env_id) {
+                            st.active_route_id = Some(used_route);
                         }
-                        if let Some(t) = app.threads.iter_mut().find(|t| t.id == tid) {
-                            t.updated_at = Utc::now();
-                        }
-                        if app.active_thread == Some(tid) {
-                            app.unread_threads.remove(&tid);
-                            if let LocalIpcResponse::ThreadEvents(ev) = events {
-                                app.events = ev;
-                                app.warm_image_cache_for_events();
-                                if app.auto_scroll_pinned {
-                                    app.pending_scroll_to_bottom = true;
-                                }
+                        if same_env {
+                            if let Some(upd) = final_title {
+                                app.replace_thread_summary_animated(upd, cx);
                             }
-                            app.sync_execution_dock_plan_completion();
-                        } else if !cancelled {
-                            app.unread_threads.insert(tid);
+                            if let Some(t) = app.threads.iter_mut().find(|t| t.id == tid) {
+                                t.updated_at = Utc::now();
+                            }
+                            if app.active_thread == Some(tid) {
+                                app.unread_threads.remove(&tid);
+                                if let LocalIpcResponse::ThreadEvents(ev) = events {
+                                    app.events = ev;
+                                    app.warm_image_cache_for_events();
+                                    if app.auto_scroll_pinned {
+                                        app.pending_scroll_to_bottom = true;
+                                    }
+                                }
+                                app.sync_execution_dock_plan_completion();
+                            } else if !cancelled {
+                                app.unread_threads.insert(tid);
+                            }
                         }
                         if let StreamCallOutcome::Completed(LocalIpcResponse::Error(err)) = turn {
                             app.show_toast(err.message, true, cx);
                         }
-                        if app.side_panel_open && app.side_panel_tab == SidePanelTab::Changes {
-                            app.refresh_git_changes(cx);
+                        if same_env {
+                            if app.side_panel_open && app.side_panel_tab == SidePanelTab::Changes {
+                                app.refresh_git_changes(cx);
+                            }
+                            app.refresh_workspace_info(cx);
+                            app.refresh_from_daemon(cx);
                         }
-                        app.refresh_workspace_info(cx);
-                        app.refresh_from_daemon(cx);
                     }
                     Err(err) if !cancelled => {
-                        if app.active_thread == Some(tid) {
+                        if same_env && app.active_thread == Some(tid) {
                             app.sync_execution_dock_plan_completion();
                         }
                         app.show_toast(err, true, cx);
                     }
                     Err(_) => {
-                        if app.active_thread == Some(tid) {
+                        if same_env && app.active_thread == Some(tid) {
                             app.sync_execution_dock_plan_completion();
                         }
                     }
@@ -2299,8 +2476,8 @@ impl DiveApp {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(existing) = self
-            .runtime_settings
+        let target_rt = self.settings_target_runtime();
+        if let Some(existing) = target_rt
             .providers
             .iter()
             .find(|p| p.preset_id.as_deref() == Some(preset.id.as_str()) || p.id == preset.id)
@@ -2433,7 +2610,9 @@ impl DiveApp {
         self.ensure_anim_loop(cx);
         cx.notify();
 
-        self.spawn_ipc(
+        let target_env_id = self.settings_target_env_id.clone();
+        self.spawn_env_ipc(
+            target_env_id,
             req,
             |app, res, cx| {
                 app.fetching_provider_models = false;
@@ -2638,35 +2817,6 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn apply_runtime_ipc_result(
-        &mut self,
-        res: Result<LocalIpcResponse, String>,
-        toast_msg: Option<String>,
-        close_popover: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if close_popover {
-            self.composer_popover = None;
-        }
-        match res {
-            Ok(LocalIpcResponse::RuntimeSettings(snap)) => {
-                let prev_proj = self.runtime_settings.active_project_id.clone();
-                self.runtime_settings = snap;
-                if self.runtime_settings.active_project_id != prev_proj {
-                    self.refresh_workspace_info(cx);
-                }
-                if let Some(msg) = toast_msg {
-                    self.show_toast(msg, false, cx);
-                } else {
-                    cx.notify();
-                }
-            }
-            Ok(LocalIpcResponse::Error(e)) => self.show_toast(e.message, true, cx),
-            Err(e) => self.show_toast(e, true, cx),
-            _ => {}
-        }
-    }
-
     pub(super) fn select_provider(
         &mut self,
         provider_id: String,
@@ -2678,6 +2828,22 @@ impl DiveApp {
             LocalIpcRequest::SelectProvider { provider_id, model },
             None,
             close_popover,
+            cx,
+        );
+    }
+
+    pub(super) fn select_provider_for_settings(
+        &mut self,
+        provider_id: String,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_env = self.settings_target_env_id.clone();
+        self.spawn_env_runtime_ipc(
+            target_env,
+            LocalIpcRequest::SelectProvider { provider_id, model },
+            None,
+            false,
             cx,
         );
     }
@@ -2694,6 +2860,32 @@ impl DiveApp {
             LocalIpcRequest::SetReasoningEffort { effort },
             None,
             close_popover,
+            cx,
+        );
+    }
+
+    pub(super) fn set_reasoning_effort_for_settings(
+        &mut self,
+        effort: ReasoningEffort,
+        cx: &mut Context<Self>,
+    ) {
+        let target_env = self.settings_target_env_id.clone();
+        if target_env == self.active_env_id {
+            self.runtime_settings.reasoning_effort = effort;
+        }
+        if let Some(rt) = self
+            .env_states
+            .get_mut(&target_env)
+            .and_then(|s| s.runtime_settings.as_mut())
+        {
+            rt.reasoning_effort = effort;
+        }
+        cx.notify();
+        self.spawn_env_runtime_ipc(
+            target_env,
+            LocalIpcRequest::SetReasoningEffort { effort },
+            None,
+            false,
             cx,
         );
     }
@@ -2715,12 +2907,35 @@ impl DiveApp {
         );
     }
 
-    pub(super) fn save_provider_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_sandbox_mode_for_settings(
+        &mut self,
+        mode: SandboxMode,
+        cx: &mut Context<Self>,
+    ) {
+        let target_env = self.settings_target_env_id.clone();
+        let env_label = self.env_display_name(&target_env);
+        let notice = (mode == SandboxMode::FullAccess).then(|| {
+            format!("Sandbox on {env_label} set to Full Access — unrestricted host files & commands enabled.")
+        });
+        self.spawn_env_runtime_ipc(
+            target_env,
+            LocalIpcRequest::SetSandboxMode { mode },
+            notice,
+            false,
+            cx,
+        );
+    }
+
+    pub(super) fn build_provider_upsert_request(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, LocalIpcRequest)> {
         let name = self.provider_name_input.read(cx).text().trim().to_string();
         let base_url = self.base_url_input.read(cx).text().trim().to_string();
         let api_key =
             Some(self.api_key_input.read(cx).text().trim().to_string()).filter(|s| !s.is_empty());
-        let models: Vec<String> = self
+        let mut models: Vec<String> = self
             .model_input
             .read(cx)
             .text()
@@ -2731,7 +2946,6 @@ impl DiveApp {
         let is_acp = self.editing_provider_protocol.is_acp();
         let acp_cmd = self.acp_command_input.read(cx).text().trim().to_string();
         let acp_args = dive_proto::split_cli_args(self.acp_args_input.read(cx).text().trim());
-        let mut models = models;
         if is_acp {
             if name.is_empty() || acp_cmd.is_empty() {
                 self.show_toast(
@@ -2739,7 +2953,7 @@ impl DiveApp {
                     true,
                     cx,
                 );
-                return;
+                return None;
             }
             if models.is_empty() {
                 models.push("default".to_string());
@@ -2750,7 +2964,7 @@ impl DiveApp {
                 true,
                 cx,
             );
-            return;
+            return None;
         }
         let effective_base_url = if is_acp {
             format!("acp://{acp_cmd}")
@@ -2767,11 +2981,11 @@ impl DiveApp {
                     true,
                     cx,
                 );
-                return;
+                return None;
             };
             if val < 1024 {
                 self.show_toast("Context Window must be at least 1024 tokens.", true, cx);
-                return;
+                return None;
             }
             Some(val)
         };
@@ -2792,7 +3006,7 @@ impl DiveApp {
                     true,
                     cx,
                 );
-                return;
+                return None;
             };
             Some(val)
         };
@@ -2813,19 +3027,33 @@ impl DiveApp {
             acp_env: std::collections::BTreeMap::new(),
             make_active: true,
         };
-        self.spawn_ipc(
+        Some((toast_name, req))
+    }
+
+    pub(super) fn save_provider_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((toast_name, req)) = self.build_provider_upsert_request(w, cx) else {
+            return;
+        };
+        let target_env = self.settings_target_env_id.clone();
+        let env_label = self.env_display_name(&target_env);
+        let target_env_cb = target_env.clone();
+        self.spawn_env_ipc(
+            target_env,
             req,
             move |app, res, cx| {
                 let ok = matches!(res, Ok(LocalIpcResponse::RuntimeSettings(_)));
-                app.apply_runtime_ipc_result(
+                app.apply_env_runtime_ipc_result(
+                    &target_env_cb,
                     res,
-                    Some(format!("Saved provider \"{toast_name}\" and set active.")),
+                    Some(format!(
+                        "Saved provider \"{toast_name}\" on {env_label} and set active."
+                    )),
                     false,
                     cx,
                 );
-                if ok {
+                if ok && app.settings_target_env_id == target_env_cb {
                     app.discovered_models.clear();
-                    if let Some(active) = app.active_provider().cloned() {
+                    if let Some(active) = app.settings_target_active_provider() {
                         app.load_provider_into_form_silent(&active, cx);
                     }
                 }
@@ -2836,12 +3064,23 @@ impl DiveApp {
 
     pub(super) fn delete_provider(&mut self, id: String, cx: &mut Context<Self>) {
         let deleted = id.clone();
-        self.spawn_ipc(
+        let target_env = self.settings_target_env_id.clone();
+        let env_label = self.env_display_name(&target_env);
+        let target_env_cb = target_env.clone();
+        self.spawn_env_ipc(
+            target_env,
             LocalIpcRequest::DeleteProvider { id },
             move |app, res, cx| {
-                app.apply_runtime_ipc_result(res, Some("Removed provider.".into()), false, cx);
-                if app.editing_provider_id.as_deref() == Some(deleted.as_str())
-                    && let Some(active) = app.active_provider().cloned()
+                app.apply_env_runtime_ipc_result(
+                    &target_env_cb,
+                    res,
+                    Some(format!("Removed provider from {env_label}.")),
+                    false,
+                    cx,
+                );
+                if app.settings_target_env_id == target_env_cb
+                    && app.editing_provider_id.as_deref() == Some(deleted.as_str())
+                    && let Some(active) = app.settings_target_active_provider()
                 {
                     app.load_provider_into_form_silent(&active, cx);
                 }
@@ -2862,7 +3101,10 @@ impl DiveApp {
             return;
         }
         self.peer_input.update(cx, |i, cx| i.clear(w, cx));
-        self.spawn_ipc(
+        let target_env = self.settings_target_env_id.clone();
+        let target_cb = target_env.clone();
+        self.spawn_env_ipc(
+            target_env,
             LocalIpcRequest::GrantPeer {
                 peer: WhaleId(peer_hex),
                 role,
@@ -2872,7 +3114,7 @@ impl DiveApp {
             move |app, res, cx| match res {
                 Ok(LocalIpcResponse::Ok) => {
                     app.show_toast(format!("Granted {role:?} access."), false, cx);
-                    app.refresh_from_daemon(cx);
+                    app.sync_environment(target_cb, cx);
                 }
                 Ok(LocalIpcResponse::Error(e)) => app.show_toast(e.message, true, cx),
                 Err(e) => app.show_toast(e, true, cx),
@@ -2883,11 +3125,14 @@ impl DiveApp {
     }
 
     pub(super) fn revoke_peer(&mut self, peer: WhaleId, cx: &mut Context<Self>) {
-        self.spawn_ipc(
+        let target_env = self.settings_target_env_id.clone();
+        let target_cb = target_env.clone();
+        self.spawn_env_ipc(
+            target_env,
             LocalIpcRequest::RevokePeer { peer },
-            |app, _, cx| {
+            move |app, _, cx| {
                 app.show_toast("Revoked peer capability grant.", false, cx);
-                app.refresh_from_daemon(cx);
+                app.sync_environment(target_cb, cx);
             },
             cx,
         );
@@ -2899,12 +3144,15 @@ impl DiveApp {
         decision: ApprovalDecision,
         cx: &mut Context<Self>,
     ) {
-        self.spawn_ipc(
+        let target_env = self.settings_target_env_id.clone();
+        let target_cb = target_env.clone();
+        self.spawn_env_ipc(
+            target_env,
             LocalIpcRequest::DecideApproval {
                 approval_id,
                 decision,
             },
-            |app, _, cx| app.refresh_from_daemon(cx),
+            move |app, _, cx| app.sync_environment(target_cb, cx),
             cx,
         );
     }
@@ -2983,10 +3231,123 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         self.composer_popover = None;
+        self.snooze_menu = None;
+        self.snooze_menu_opened_at = None;
         self.thread_menu = Some((thread_id, x_px, y_px));
         self.menu_opened_at = Some(Instant::now());
         self.ensure_anim_loop(cx);
         cx.notify();
+    }
+
+    pub(super) fn open_snooze_menu(
+        &mut self,
+        thread_id: ThreadId,
+        x_px: f32,
+        y_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_popover = None;
+        self.thread_menu = None;
+        self.menu_opened_at = None;
+        if self.snooze_menu.is_some_and(|(id, _, _)| id == thread_id) {
+            self.snooze_menu = None;
+            self.snooze_menu_opened_at = None;
+            cx.notify();
+            return;
+        }
+        self.snooze_menu = Some((thread_id, x_px, y_px));
+        self.snooze_menu_opened_at = Some(Instant::now());
+        self.ensure_anim_loop(cx);
+        cx.notify();
+    }
+
+    pub(super) fn snooze_thread(
+        &mut self,
+        thread_id: ThreadId,
+        snoozed_until: Option<chrono::DateTime<Utc>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.snooze_menu = None;
+        self.snooze_menu_opened_at = None;
+        self.thread_menu = None;
+        let now_utc = Utc::now();
+        let is_snoozing = snoozed_until.is_some_and(|u| u > now_utc);
+
+        let next_active = if is_snoozing && self.active_thread == Some(thread_id) {
+            let mut open: Vec<&ThreadSummary> = self
+                .threads
+                .iter()
+                .filter(|t| !t.archived && !t.is_snoozed(now_utc))
+                .collect();
+            open.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+            let ids: Vec<ThreadId> = open.into_iter().map(|t| t.id).collect();
+            ids.iter().position(|id| *id == thread_id).and_then(|pos| {
+                ids.get(pos + 1)
+                    .copied()
+                    .or_else(|| pos.checked_sub(1).and_then(|p| ids.get(p).copied()))
+            })
+        } else {
+            None
+        };
+
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.snoozed_until = snoozed_until;
+            if is_snoozing {
+                t.archived = false;
+                t.pinned = false;
+                self.unread_threads.remove(&thread_id);
+            }
+            t.updated_at = now_utc;
+        }
+
+        if is_snoozing && self.active_thread == Some(thread_id) {
+            match next_active {
+                Some(next_id) => self.select_thread(next_id, cx),
+                None => self.create_new_thread(cx),
+            }
+        } else {
+            cx.notify();
+        }
+
+        let toast_msg = match snoozed_until {
+            Some(until) => {
+                let now_local = chrono::Local::now();
+                let until_local = until.with_timezone(&chrono::Local);
+                format!(
+                    "Snoozed until {}.",
+                    format_snooze_until_short(until_local, now_local)
+                )
+            }
+            None => "Unsnoozed session.".into(),
+        };
+        self.show_toast(toast_msg, false, cx);
+
+        self.spawn_ipc(
+            LocalIpcRequest::SetThreadSnoozed {
+                thread_id,
+                snoozed_until,
+            },
+            move |app, res, cx| match res {
+                Ok(LocalIpcResponse::ThreadUpdated(u)) => {
+                    app.replace_thread_summary(u);
+                    app.refresh_from_daemon(cx);
+                }
+                Ok(LocalIpcResponse::Error(e)) => {
+                    app.show_toast(e.message, true, cx);
+                    app.refresh_from_daemon(cx);
+                }
+                Err(e) => {
+                    app.show_toast(e, true, cx);
+                    app.refresh_from_daemon(cx);
+                }
+                _ => {}
+            },
+            cx,
+        );
     }
 
     pub(super) fn toggle_unread_thread(
@@ -3108,10 +3469,16 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         self.thread_menu = None;
+        self.snooze_menu = None;
+        self.snooze_menu_opened_at = None;
+        let now_utc = Utc::now();
         // Plan forward navigation in visual order before mutating, matching T3 Code's settle-and-advance.
         let next_active = if archived && self.active_thread == Some(thread_id) {
-            let mut open: Vec<&ThreadSummary> =
-                self.threads.iter().filter(|t| !t.archived).collect();
+            let mut open: Vec<&ThreadSummary> = self
+                .threads
+                .iter()
+                .filter(|t| !t.archived && !t.is_snoozed(now_utc))
+                .collect();
             open.sort_by(|a, b| {
                 b.pinned
                     .cmp(&a.pinned)
@@ -3131,9 +3498,10 @@ impl DiveApp {
             t.archived = archived;
             if archived {
                 t.pinned = false;
+                t.snoozed_until = None;
                 self.unread_threads.remove(&thread_id);
             }
-            t.updated_at = Utc::now();
+            t.updated_at = now_utc;
         }
         if archived && self.active_thread == Some(thread_id) {
             match next_active {

@@ -1,4 +1,5 @@
 use crate::capability::{ApprovalDecision, ApprovalRequest, CapabilityGrant, RolePreset};
+use crate::environment::EnvironmentPairingBundle;
 use crate::identity::{IslandEndpoint, OceanId, WhaleId, WhaleProfile};
 use crate::presence::{PresenceEvent, WhaleActivity};
 use crate::runtime::{ProviderProtocol, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode};
@@ -121,6 +122,11 @@ pub enum RpcRequest {
         ocean_id: OceanId,
         island: IslandEndpoint,
     },
+    /// Execute a full control-plane IPC command remotely over E2E-encrypted Ocean P2P QUIC
+    /// (requires `Capability::Delegate` in the host's zero-trust `PolicyGate`).
+    Control {
+        request: Box<LocalIpcRequest>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +143,7 @@ pub enum RpcResponse {
     Threads(Vec<ThreadSummary>),
     ThreadEvents(Vec<ThreadEvent>),
     Inference(InferenceResponse),
+    Control(Box<LocalIpcResponse>),
     Ack,
     Error(RpcError),
 }
@@ -146,7 +153,16 @@ pub enum RpcResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LocalIpcRequest {
+    /// Authenticate a remote TCP / SSH tunnel control-plane connection before sending commands.
+    /// Over local Unix domain socket, treated as a no-op `LocalIpcResponse::Ok`.
+    Authenticate {
+        token: String,
+    },
+    /// Lightweight zero-store health probe for multi-route latency measurement.
+    Ping,
     Status,
+    /// Retrieve this daemon's remote pairing bundle (multi-route addresses + token + WhaleId).
+    GetRemotePairingInfo,
     ListThreads,
     GetThreadEvents {
         thread_id: ThreadId,
@@ -183,6 +199,11 @@ pub enum LocalIpcRequest {
     SetThreadArchived {
         thread_id: ThreadId,
         archived: bool,
+    },
+    SetThreadSnoozed {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snoozed_until: Option<chrono::DateTime<chrono::Utc>>,
     },
     SetThreadShared {
         thread_id: ThreadId,
@@ -355,11 +376,15 @@ pub enum TurnStreamChunk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 pub enum LocalIpcResponse {
+    Pong,
     Status {
         profile: WhaleProfile,
         islands: Vec<IslandEndpoint>,
         direct_addrs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_listen_addr: Option<String>,
     },
+    RemotePairingInfo(EnvironmentPairingBundle),
     Threads(Vec<ThreadSummary>),
     ThreadCreated(ThreadSummary),
     ThreadUpdated(ThreadSummary),

@@ -295,11 +295,20 @@ pub struct ThreadSummary {
     pub pinned: bool,
     #[serde(default)]
     pub archived: bool,
+    /// Optional UTC timestamp until which this thread is snoozed (hidden in the Snoozed shelf,
+    /// waking automatically back into Active once `snoozed_until <= now`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 impl ThreadSummary {
+    /// Returns `true` while this thread is actively snoozed (not settled and wake time is in the future).
+    pub fn is_snoozed(&self, now: DateTime<Utc>) -> bool {
+        !self.archived && self.snoozed_until.is_some_and(|until| until > now)
+    }
+
     /// Owning project root path for sidebar grouping, project badges, and thread counts.
     pub fn effective_project_root(&self) -> Option<&str> {
         self.project_root

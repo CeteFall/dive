@@ -243,6 +243,54 @@ impl DiveApp {
                                 .child(icon(Icon::SquarePen, 15.0, theme.text_muted)),
                         )
                     })
+                    .when(self.is_remote_active(), |el| {
+                        let env_label = self.active_env().name.clone();
+                        let route_label = self
+                            .active_route_summary(&self.active_env_id)
+                            .map(|(l, rtt)| match rtt {
+                                Some(ms) => format!("{l} · {ms}ms"),
+                                None => l,
+                            });
+                        el.child(
+                            div()
+                                .id("topbar-remote-env-chip")
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(rgb(theme.accent_surface))
+                                .border_1()
+                                .border_color(rgb(theme.accent))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.set_settings_open(
+                                            Some(SettingsTab::Environments),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(icon(Icon::Server, 11.5, theme.accent))
+                                .child(env_label)
+                                .when_some(route_label, |el2, rl| {
+                                    el2.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(theme.text_muted))
+                                            .child(format!("({rl})")),
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .id("topbar-project-chip")
@@ -5280,6 +5328,7 @@ mod tests {
             shared_in_ocean: false,
             pinned: false,
             archived: false,
+            snoozed_until: None,
             created_at: now,
             updated_at: now,
         };
@@ -5302,6 +5351,7 @@ mod tests {
             shared_in_ocean: false,
             pinned: false,
             archived: false,
+            snoozed_until: None,
             created_at: now,
             updated_at: now,
         };

@@ -3,11 +3,13 @@ mod appearance;
 mod browser;
 mod composer_triggers;
 mod diff;
+mod environments;
 mod icons;
 mod ipc_client;
 mod keybindings;
 mod markdown;
 mod selectable_text;
+mod ssh_setup;
 mod terminal;
 mod text_input;
 

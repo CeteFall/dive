@@ -97,7 +97,7 @@ impl WhaleDaemon {
         tx: tokio::sync::mpsc::UnboundedSender<LocalIpcResponse>,
         cancel: Option<CancelSignal>,
     ) -> Result<String, String> {
-        // Any new message on a settled thread reactivates it (T3 Code semantics).
+        // Any new message on a settled or snoozed thread reactivates it (T3 Code semantics).
         let thread_summary = self
             .run_store(move |s| s.get_thread(thread_id))
             .await
@@ -106,6 +106,14 @@ impl WhaleDaemon {
         if thread_summary.as_ref().is_some_and(|s| s.archived) {
             let _ = self
                 .run_store(move |s| s.set_thread_archived(thread_id, false))
+                .await;
+        }
+        if thread_summary
+            .as_ref()
+            .is_some_and(|s| s.snoozed_until.is_some())
+        {
+            let _ = self
+                .run_store(move |s| s.set_thread_snoozed(thread_id, None))
                 .await;
         }
 
@@ -386,6 +394,8 @@ impl WhaleDaemon {
         };
 
         match req {
+            LocalIpcRequest::Authenticate { .. } => LocalIpcResponse::Ok,
+            LocalIpcRequest::Ping => LocalIpcResponse::Pong,
             LocalIpcRequest::Status => {
                 let direct_addrs = network
                     .map(|n| {
@@ -399,7 +409,11 @@ impl WhaleDaemon {
                     profile: self.profile(),
                     islands: self.islands(),
                     direct_addrs,
+                    remote_listen_addr: self.remote_listen_addr(),
                 }
+            }
+            LocalIpcRequest::GetRemotePairingInfo => {
+                LocalIpcResponse::RemotePairingInfo(self.remote_pairing_bundle())
             }
             LocalIpcRequest::ListThreads => self
                 .run_store(|s| s.list_threads())
@@ -489,6 +503,7 @@ impl WhaleDaemon {
                             shared_in_ocean,
                             pinned: false,
                             archived: false,
+                            snoozed_until: None,
                             created_at: now,
                             updated_at: now,
                         };
@@ -522,6 +537,13 @@ impl WhaleDaemon {
                 archived,
             } => self
                 .run_store(move |s| s.set_thread_archived(thread_id, archived))
+                .await
+                .map_or_else(store_err, LocalIpcResponse::ThreadUpdated),
+            LocalIpcRequest::SetThreadSnoozed {
+                thread_id,
+                snoozed_until,
+            } => self
+                .run_store(move |s| s.set_thread_snoozed(thread_id, snoozed_until))
                 .await
                 .map_or_else(store_err, LocalIpcResponse::ThreadUpdated),
             LocalIpcRequest::SetThreadShared {
@@ -853,7 +875,24 @@ impl WhaleDaemon {
                 let Some(net) = network else {
                     return err_resp("NETWORK_OFFLINE", "whale network is not running".into());
                 };
-                match net.call_rpc(&peer, &islands, &[], &request).await {
+                let timeout = match &request {
+                    dive_proto::RpcRequest::Control { request: inner }
+                        if matches!(
+                            inner.as_ref(),
+                            LocalIpcRequest::SendPrompt { .. }
+                                | LocalIpcRequest::SendPromptStream { .. }
+                                | LocalIpcRequest::FetchProviderModels { .. }
+                                | LocalIpcRequest::GenerateThreadTitle { .. }
+                        ) =>
+                    {
+                        std::time::Duration::from_secs(300)
+                    }
+                    _ => dive_net::DEFAULT_RPC_TIMEOUT,
+                };
+                match net
+                    .call_rpc_with_timeout(&peer, &islands, &[], &request, timeout)
+                    .await
+                {
                     Ok(resp) => LocalIpcResponse::RemoteResponse(resp),
                     Err(e) => err_resp("NET_ERROR", e.to_string()),
                 }

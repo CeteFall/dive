@@ -192,6 +192,7 @@ impl DiveApp {
             SettingsTab::General => self.render_settings_general(cx).into_any_element(),
             SettingsTab::Appearance => self.render_settings_appearance(cx).into_any_element(),
             SettingsTab::Keybindings => self.render_shortcuts_card(cx).into_any_element(),
+            SettingsTab::Environments => self.render_settings_environments(cx).into_any_element(),
             SettingsTab::Providers => self.render_settings_providers(cx).into_any_element(),
             SettingsTab::Execution => self.render_settings_execution(cx).into_any_element(),
             SettingsTab::Mesh => self.render_settings_mesh(cx).into_any_element(),
@@ -262,7 +263,13 @@ impl DiveApp {
                                 "Keybindings",
                                 cx,
                             ))
-                            .child(rail_lbl("Agent"))
+                            .child(rail_lbl("Servers & Agent"))
+                            .child(tab_item(
+                                SettingsTab::Environments,
+                                Icon::Server,
+                                "Environments",
+                                cx,
+                            ))
                             .child(tab_item(
                                 SettingsTab::Providers,
                                 Icon::Layers,
@@ -346,6 +353,9 @@ impl DiveApp {
                                             .flex()
                                             .flex_col()
                                             .gap_5()
+                                            .when(active_tab.is_server_scoped(), |el| {
+                                                el.child(self.render_settings_target_server_bar(cx))
+                                            })
                                             .child(body),
                                     ),
                             )
@@ -1352,89 +1362,253 @@ impl DiveApp {
 
     fn render_settings_execution(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let current_effort = self.runtime_settings.reasoning_effort;
-        let current_sandbox = self.runtime_settings.sandbox_mode;
+        let target_id = self.settings_target_env_id.clone();
+        let target_is_local = target_id == LOCAL_ENVIRONMENT_ID;
+        let target_name = self.env_display_name(&target_id);
+        let target_rt = self.settings_target_runtime();
+        let current_effort = target_rt.reasoning_effort;
+        let current_sandbox = target_rt.sandbox_mode;
 
-        div().flex().flex_col().gap_5().child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
+        let mut project_rows = div().flex().flex_col().gap_1p5();
+        if target_rt.projects.is_empty() {
+            project_rows = project_rows.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(format!("No projects registered on {target_name}.")),
+            );
+        } else {
+            for proj in &target_rt.projects {
+                let is_active = target_rt.active_project_id.as_deref() == Some(proj.id.as_str());
+                let pid_del = proj.id.clone();
+                let eid_del = target_id.clone();
+                project_rows = project_rows.child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.text))
-                        .child("Reasoning & Sandbox"),
-                )
-                .child(
-                    div()
-                        .rounded_xl()
-                        .bg(rgb(theme.surface))
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(rgb(theme.surface_raised))
                         .border_1()
-                        .border_color(rgb(theme.border))
+                        .border_color(if is_active {
+                            rgb(theme.accent)
+                        } else {
+                            rgb(theme.border)
+                        })
                         .flex()
-                        .flex_col()
-                        .child(settings_row(
-                            "Reasoning effort",
-                            "Controls thinking depth sent to reasoning-capable models.",
-                            theme.text_muted,
-                            true,
-                            theme,
-                            seg_strip(theme).children(ReasoningEffort::ALL.into_iter().map(|e| {
-                                seg_btn(
-                                    format!("set-effort-{}", e.label()),
-                                    e.label(),
-                                    current_effort == e,
-                                    false,
-                                    theme,
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(icon(Icon::Folder, 12.0, theme.accent))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme.text))
+                                                .child(proj.name.clone()),
+                                        )
+                                        .when(is_active, |el| {
+                                            el.child(badge(
+                                                "Active",
+                                                theme.accent_surface,
+                                                theme.accent,
+                                            ))
+                                        }),
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.set_reasoning_effort(e, false, cx)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme.text_muted))
+                                        .child(proj.path.clone()),
+                                ),
+                        )
+                        .child(
+                            icon_btn_hover(
+                                format!("exec-del-proj-{}", proj.id),
+                                22.0,
+                                theme.error_surface,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.remove_project_for_env(
+                                        eid_del.clone(),
+                                        pid_del.clone(),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(icon(Icon::Trash, 11.5, theme.error)),
+                        ),
+                );
+            }
+        }
+        let add_proj_env_id = target_id.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text))
+                            .child(format!("Reasoning & Sandbox · {target_name}")),
+                    )
+                    .child(
+                        div()
+                            .rounded_xl()
+                            .bg(rgb(theme.surface))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .flex()
+                            .flex_col()
+                            .child(settings_row(
+                                "Reasoning effort",
+                                "Controls thinking depth sent to reasoning-capable models.",
+                                theme.text_muted,
+                                true,
+                                theme,
+                                seg_strip(theme).children(ReasoningEffort::ALL.into_iter().map(
+                                    |e| {
+                                        seg_btn(
+                                            format!("set-effort-{}", e.label()),
+                                            e.label(),
+                                            current_effort == e,
+                                            false,
+                                            theme,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_reasoning_effort_for_settings(e, cx)
+                                            }),
+                                        )
+                                    },
+                                )),
+                            ))
+                            .child(settings_row(
+                                "Sandbox mode",
+                                current_sandbox.description(),
+                                if current_sandbox == SandboxMode::FullAccess {
+                                    theme.warning
+                                } else {
+                                    theme.text_muted
+                                },
+                                false,
+                                theme,
+                                seg_strip(theme).children(SandboxMode::ALL.into_iter().map(|m| {
+                                    seg_btn(
+                                        format!("set-sandbox-{}", m.label()),
+                                        m.label(),
+                                        current_sandbox == m,
+                                        m == SandboxMode::FullAccess,
+                                        theme,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.set_sandbox_mode_for_settings(m, cx)
+                                        }),
+                                    )
+                                })),
+                            )),
+                    ),
+            )
+            .child(
+                settings_card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.text))
+                                    .child(format!(
+                                        "Projects on {target_name} ({})",
+                                        target_rt.projects.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("exec-add-project-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(theme.surface_raised))
+                                    .border_1()
+                                    .border_color(rgb(theme.border))
+                                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text_secondary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if target_is_local {
+                                                this.open_add_project_picker(cx);
+                                            } else {
+                                                this.open_remote_project_modal(
+                                                    add_proj_env_id.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        }),
+                                    )
+                                    .child(icon(Icon::FolderPlus, 12.0, theme.text_secondary))
+                                    .child(if target_is_local {
+                                        "Add Folder…"
+                                    } else {
+                                        "Add Remote Path…"
                                     }),
-                                )
-                            })),
-                        ))
-                        .child(settings_row(
-                            "Sandbox mode",
-                            current_sandbox.description(),
-                            if current_sandbox == SandboxMode::FullAccess {
-                                theme.warning
-                            } else {
-                                theme.text_muted
-                            },
-                            false,
-                            theme,
-                            seg_strip(theme).children(SandboxMode::ALL.into_iter().map(|m| {
-                                seg_btn(
-                                    format!("set-sandbox-{}", m.label()),
-                                    m.label(),
-                                    current_sandbox == m,
-                                    m == SandboxMode::FullAccess,
-                                    theme,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.set_sandbox_mode(m, false, cx)
-                                    }),
-                                )
-                            })),
-                        )),
-                ),
-        )
+                            ),
+                    )
+                    .child(project_rows),
+            )
     }
 
     fn render_settings_providers(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let active_pid = self.runtime_settings.active_provider_id.clone();
-        let active_model = self.runtime_settings.active_model.clone();
-        let can_delete = self.runtime_settings.providers.len() > 1;
+        let target_name = self.env_display_name(&self.settings_target_env_id);
+        let target_rt = self.settings_target_runtime();
+        let active_pid = target_rt.active_provider_id.clone();
+        let active_model = target_rt.active_model.clone();
+        let can_delete = target_rt.providers.len() > 1;
+        let connected_count = self.connected_env_ids().len();
 
         let mut provider_cards = div().flex().flex_col().gap_2();
-        for p in &self.runtime_settings.providers {
+        for p in &target_rt.providers {
             let is_active = p.id == active_pid;
             let is_editing = self.editing_provider_id.as_deref() == Some(p.id.as_str());
             let is_local = provider_is_local_no_key(p);
@@ -1478,7 +1652,11 @@ impl DiveApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                this.select_provider(pid_c.clone(), Some(m_c.clone()), false, cx);
+                                this.select_provider_for_settings(
+                                    pid_c.clone(),
+                                    Some(m_c.clone()),
+                                    cx,
+                                );
                             }),
                         )
                         .child(m.clone()),
@@ -1606,10 +1784,9 @@ impl DiveApp {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(move |this, _, _, cx| {
-                                                            this.select_provider(
+                                                            this.select_provider_for_settings(
                                                                 pid_use.clone(),
                                                                 None,
-                                                                false,
                                                                 cx,
                                                             )
                                                         }),
@@ -1687,7 +1864,7 @@ impl DiveApp {
             for tile in pair {
                 match tile {
                     Some(preset) => {
-                        let added = self.runtime_settings.providers.iter().any(|p| {
+                        let added = target_rt.providers.iter().any(|p| {
                             p.preset_id.as_deref() == Some(preset.id.as_str()) || p.id == preset.id
                         });
                         let sel = self.editing_provider_id.is_none()
@@ -1864,12 +2041,12 @@ impl DiveApp {
         }
 
         let form_heading = match (&self.editing_provider_id, &self.editing_provider_preset_id) {
-            (Some(id), _) => format!("Edit Provider ({id})"),
+            (Some(id), _) => format!("Edit Provider ({id}) · {target_name}"),
             (None, Some(pid)) => format!(
-                "Add {}",
+                "Add {} · {target_name}",
                 find_provider_preset(pid).map_or_else(|| pid.clone(), |p| p.name)
             ),
-            (None, None) => "Add Custom Provider".into(),
+            (None, None) => format!("Add Custom Provider · {target_name}"),
         };
         let current_models: HashSet<String> = self
             .model_input
@@ -1941,7 +2118,7 @@ impl DiveApp {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child(format!("Configured Providers ({})", self.runtime_settings.providers.len())))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child(format!("Configured Providers on {target_name} ({})", target_rt.providers.len())))
                             .child(
                                 div()
                                     .id("new-provider-btn")
@@ -2001,19 +2178,60 @@ impl DiveApp {
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child(form_heading))
                             .child(
                                 div()
-                                    .id("models-save-btn")
-                                    .flex_shrink_0()
-                                    .px_3p5()
-                                    .py_1p5()
-                                    .rounded_lg()
-                                    .bg(rgb(0x2563eb))
-                                    .hover(|s| s.bg(rgb(0x3b82f6)))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xffffff))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.save_provider_form(w, cx)))
-                                    .child("Save & Activate"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(connected_count > 1, |el| {
+                                        el.child(
+                                            div()
+                                                .id("models-push-all-btn")
+                                                .flex_shrink_0()
+                                                .px_3()
+                                                .py_1p5()
+                                                .rounded_lg()
+                                                .bg(rgb(theme.surface_raised))
+                                                .border_1()
+                                                .border_color(rgb(theme.border))
+                                                .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme.text_secondary))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, w, cx| {
+                                                        this.push_provider_form_to_all_connected(
+                                                            w, cx,
+                                                        )
+                                                    }),
+                                                )
+                                                .child(format!(
+                                                    "Push to All Connected ({connected_count})"
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("models-save-btn")
+                                            .flex_shrink_0()
+                                            .px_3p5()
+                                            .py_1p5()
+                                            .rounded_lg()
+                                            .bg(rgb(0x2563eb))
+                                            .hover(|s| s.bg(rgb(0x3b82f6)))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xffffff))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, w, cx| {
+                                                    this.save_provider_form(w, cx)
+                                                }),
+                                            )
+                                            .child("Save & Activate"),
+                                    ),
                             ),
                     )
                     .child(
@@ -2158,14 +2376,32 @@ impl DiveApp {
 
     fn render_settings_mesh(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let whale_id = self
-            .profile
-            .as_ref()
-            .map_or_else(|| "Daemon starting...".into(), |p| p.whale_id.to_string());
+        let target_id = self.settings_target_env_id.clone();
+        let target_name = self.env_display_name(&target_id);
+        let st = self.env_live_state(&target_id);
+        let is_active = target_id == self.active_env_id;
+        let profile = st
+            .and_then(|s| s.profile.as_ref())
+            .or_else(|| is_active.then_some(self.profile.as_ref()).flatten());
+        let islands_len = st
+            .map(|s| s.islands.len())
+            .unwrap_or_else(|| if is_active { self.islands.len() } else { 0 });
+        let remote_listen = st.and_then(|s| s.remote_listen_addr.clone());
+        let online = st.is_some_and(|s| s.status.is_connected()) || (is_active && self.daemon_online);
+        let presence_list: Vec<_> = st
+            .map(|s| s.presence.clone())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| if is_active { self.presence.clone() } else { vec![] });
+
+        let whale_id = profile.map_or_else(
+            || "Daemon starting or offline…".into(),
+            |p| p.whale_id.to_string(),
+        );
         let whale_copy = whale_id.clone();
+        let pair_env_id = target_id.clone();
 
         let mut presence_rows = div().flex().flex_col().gap_1p5();
-        if self.presence.is_empty() {
+        if presence_list.is_empty() {
             presence_rows = presence_rows.child(
                 div()
                     .text_xs()
@@ -2173,7 +2409,7 @@ impl DiveApp {
                     .child("No active Ocean peers discovered yet."),
             );
         } else {
-            for ev in &self.presence {
+            for ev in &presence_list {
                 let (state_text, dot) = match ev.activity {
                     WhaleActivity::DivingIn => ("Joined", theme.accent),
                     WhaleActivity::Idle => ("Idle", theme.success),
@@ -2237,21 +2473,69 @@ impl DiveApp {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child("Whale Identity & Transport"))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.text)).child(format!("Whale Identity & Transport · {target_name}")))
                             .child(
-                                icon_btn_hover("copy-whale-id", 26.0, theme.row_hover)
-                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(whale_copy.clone()));
-                                        this.show_toast("Copied WhaleId to clipboard.", false, cx);
-                                    }))
-                                    .child(icon(Icon::Copy, 13.5, theme.text_muted)),
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id("copy-pairing-uri-btn")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(theme.surface_raised))
+                                            .border_1()
+                                            .border_color(rgb(theme.border))
+                                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .text_color(rgb(theme.text_secondary))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.copy_server_pairing_uri(
+                                                        pair_env_id.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(icon(Icon::Link, 11.5, theme.accent))
+                                            .child("Copy Pairing URI"),
+                                    )
+                                    .child(
+                                        icon_btn_hover("copy-whale-id", 26.0, theme.row_hover)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            whale_copy.clone(),
+                                                        ),
+                                                    );
+                                                    this.show_toast(
+                                                        "Copied WhaleId to clipboard.",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(icon(Icon::Copy, 13.5, theme.text_muted)),
+                                    ),
                             ),
                     )
                     .child(div().w_full().min_w_0().truncate().text_xs().text_color(rgb(theme.text_muted)).child(whale_id))
                     .child(div().text_xs().text_color(rgb(theme.text_faint)).child(format!(
-                        "Status: {} · Connected Islands: {} · Transport: Iroh QUIC + TLS 1.3",
-                        if self.daemon_online { "Online" } else { "Starting" },
-                        self.islands.len()
+                        "Status: {} · Connected Islands: {} · Remote TCP: {} · Transport: Iroh QUIC + TLS 1.3",
+                        if online { "Online" } else { "Offline" },
+                        islands_len,
+                        remote_listen.as_deref().unwrap_or("disabled (`dive up --remote`)"),
                     ))),
             )
             .child(
@@ -2263,17 +2547,29 @@ impl DiveApp {
 
     fn render_settings_access(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
+        let target_id = self.settings_target_env_id.clone();
+        let target_name = self.env_display_name(&target_id);
+        let st = self.env_live_state(&target_id);
+        let is_active = target_id == self.active_env_id;
+        let peers_list: Vec<_> = st
+            .map(|s| s.peers.clone())
+            .unwrap_or_else(|| if is_active { self.peers.clone() } else { vec![] });
+        let approvals_list: Vec<_> = st
+            .map(|s| s.approvals.clone())
+            .unwrap_or_else(|| if is_active { self.approvals.clone() } else { vec![] });
 
         let mut peer_rows = div().flex().flex_col().gap_2();
-        if self.peers.is_empty() {
+        if peers_list.is_empty() {
             peer_rows = peer_rows.child(
                 div()
                     .text_xs()
                     .text_color(rgb(theme.text_muted))
-                    .child("Zero-trust default: no external peers are authorized."),
+                    .child(format!(
+                        "Zero-trust default on {target_name}: no external peers are authorized."
+                    )),
             );
         } else {
-            for grant in &self.peers {
+            for grant in &peers_list {
                 let peer_rev = grant.peer.clone();
                 let caps = grant
                     .capabilities
@@ -2336,8 +2632,7 @@ impl DiveApp {
         }
 
         let mut approval_rows = div().flex().flex_col().gap_2();
-        let pending: Vec<_> = self
-            .approvals
+        let pending: Vec<_> = approvals_list
             .iter()
             .filter(|(_, d)| *d == ApprovalDecision::Pending)
             .collect();

@@ -19,9 +19,10 @@ use dive_harness::{
 use dive_llm::{DeepSeekProvider, ModelProvider};
 use dive_net::{NetError, NetworkConfig, WhaleNetwork};
 use dive_proto::{
-    ApprovalDecision, IslandEndpoint, OceanId, PresenceEvent, ProjectEntry, ProviderProtocol,
-    ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode, ThreadId, ThreadSummary, WhaleActivity,
-    WhaleId, WhaleProfile, find_provider_preset,
+    ApprovalDecision, EnvironmentPairingBundle, EnvironmentRoute, IslandEndpoint, OceanId,
+    PresenceEvent, ProjectEntry, ProviderProtocol, ReasoningEffort, RuntimeSettingsSnapshot,
+    SandboxMode, ThreadId, ThreadSummary, WhaleActivity, WhaleId, WhaleProfile,
+    find_provider_preset,
 };
 use dive_sandbox::{JobRegistry, LocalProcessSandbox};
 use dive_store::{EventStore, SqliteStore, StoreError};
@@ -63,6 +64,12 @@ pub struct WhaleServerConfig {
     pub runtime_config_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RemoteAccessInfo {
+    pub listen_addr: std::net::SocketAddr,
+    pub auth_token: String,
+}
+
 /// Core Whale daemon state shared between local IPC and remote `dive-net` RPC handlers.
 /// SECURITY INVARIANT: Every remote request MUST pass through `policy_gate` before touching
 /// `llm`, `harness`, `store`, or `sandbox`.
@@ -71,6 +78,7 @@ pub struct WhaleDaemon {
     profile: RwLock<WhaleProfile>,
     ocean_id: OceanId,
     islands: RwLock<Vec<IslandEndpoint>>,
+    remote_access: RwLock<Option<RemoteAccessInfo>>,
     pub(crate) policy_gate: RwLock<PolicyGate>,
     pub(crate) approval_notify: Arc<Notify>,
     pub(crate) approval_timeout: Duration,
@@ -265,6 +273,7 @@ impl WhaleDaemon {
             profile: RwLock::new(profile),
             ocean_id,
             islands: RwLock::new(config.islands),
+            remote_access: RwLock::new(None),
             policy_gate: RwLock::new(PolicyGate::new()),
             approval_notify: Arc::new(Notify::new()),
             approval_timeout: Duration::from_secs(60),
@@ -853,6 +862,79 @@ impl WhaleDaemon {
         read_lock(&self.islands).clone()
     }
 
+    pub fn set_remote_access(&self, listen_addr: std::net::SocketAddr, auth_token: String) {
+        *write_lock(&self.remote_access) = Some(RemoteAccessInfo {
+            listen_addr,
+            auth_token,
+        });
+    }
+
+    pub fn remote_listen_addr(&self) -> Option<String> {
+        read_lock(&self.remote_access)
+            .as_ref()
+            .map(|info| info.listen_addr.to_string())
+    }
+
+    /// Build a multi-route pairing bundle for connecting desktop clients to this Whale daemon.
+    pub fn remote_pairing_bundle(&self) -> EnvironmentPairingBundle {
+        let profile = self.profile();
+        let islands = self.islands();
+        let remote = read_lock(&self.remote_access).clone();
+        let mut routes = Vec::new();
+        let mut next_prio: u32 = 0;
+        let mut auth_token = None;
+
+        if let Some(info) = remote {
+            auth_token = Some(info.auth_token);
+            let port = info.listen_addr.port();
+            if info.listen_addr.ip().is_unspecified() {
+                let discovered = discover_host_ipv4_addrs();
+                for (idx, (label, ip)) in discovered.into_iter().enumerate() {
+                    routes.push(EnvironmentRoute::tcp(
+                        format!("tcp-{}", idx + 1),
+                        label,
+                        format!("{ip}:{port}"),
+                        next_prio,
+                    ));
+                    next_prio += 1;
+                }
+                if routes.is_empty() {
+                    routes.push(EnvironmentRoute::tcp(
+                        "tcp-local",
+                        "Direct",
+                        format!("127.0.0.1:{port}"),
+                        next_prio,
+                    ));
+                    next_prio += 1;
+                }
+            } else {
+                let label = classify_ipv4_label(info.listen_addr.ip());
+                routes.push(EnvironmentRoute::tcp(
+                    "tcp-1",
+                    label,
+                    info.listen_addr.to_string(),
+                    next_prio,
+                ));
+                next_prio += 1;
+            }
+        }
+
+        routes.push(EnvironmentRoute::ocean_p2p(
+            "ocean-p2p",
+            "Ocean P2P",
+            profile.whale_id.clone(),
+            islands,
+            next_prio,
+        ));
+
+        EnvironmentPairingBundle {
+            name: profile.display_name,
+            whale_id: Some(profile.whale_id),
+            auth_token,
+            routes,
+        }
+    }
+
     pub fn decide_approval(
         &self,
         approval_id: Uuid,
@@ -916,12 +998,78 @@ impl WhaleDaemon {
             shared_in_ocean,
             pinned: false,
             archived: false,
+            snoozed_until: None,
             created_at: now,
             updated_at: now,
         };
         self.store.upsert_thread(&summary)?;
         Ok(summary)
     }
+}
+
+fn classify_ipv4_label(ip: std::net::IpAddr) -> &'static str {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            if octets[0] == 100 && (64..=127).contains(&octets[1]) {
+                "Tailscale"
+            } else if v4.is_private() {
+                "LAN"
+            } else if v4.is_loopback() {
+                "Loopback"
+            } else {
+                "Public"
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                "Loopback"
+            } else {
+                "Direct IPv6"
+            }
+        }
+    }
+}
+
+/// Best-effort discovery of non-loopback IPv4 addresses (LAN / Tailscale / public) without extra crates.
+fn discover_host_ipv4_addrs() -> Vec<(&'static str, std::net::Ipv4Addr)> {
+    let mut found: Vec<std::net::Ipv4Addr> = Vec::new();
+    // 1. Primary outbound interface via UDP socket connect trick (no packets sent).
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("8.8.8.8:80").is_ok()
+        && let Ok(std::net::SocketAddr::V4(local)) = sock.local_addr()
+        && !local.ip().is_loopback()
+        && !local.ip().is_unspecified()
+    {
+        found.push(*local.ip());
+    }
+    // 2. Check Tailscale CLI if available so Tailscale CGNAT route is included automatically.
+    if let Ok(out) = std::process::Command::new("tailscale")
+        .args(["ip", "-4"])
+        .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if let Ok(ip) = line.trim().parse::<std::net::Ipv4Addr>()
+                && !found.contains(&ip)
+            {
+                found.push(ip);
+            }
+        }
+    }
+    // Sort LAN before Tailscale before Public for fast local-first default ordering.
+    let mut labeled: Vec<(&'static str, std::net::Ipv4Addr)> = found
+        .into_iter()
+        .map(|ip| (classify_ipv4_label(std::net::IpAddr::V4(ip)), ip))
+        .collect();
+    labeled.sort_by_key(|(lbl, _)| match *lbl {
+        "LAN" => 0,
+        "Tailscale" => 1,
+        "Public" => 2,
+        _ => 3,
+    });
+    labeled
 }
 
 fn validate_http_url(base_url: &str) -> Result<(), String> {
@@ -1569,6 +1717,159 @@ mod tests {
         assert!(resolved.iter().any(|a| a.id == "opencode"));
         assert!(resolved.iter().any(|a| a.name == "My Custom Harness"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_tcp_requires_auth_and_manages_providers_and_p2p_control_acl() {
+        let dir = std::env::temp_dir().join(format!("dive-remote-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = open_default_store(None).unwrap();
+        let daemon = Arc::new(WhaleDaemon::new(
+            WhaleKeypair::generate(),
+            WhaleServerConfig {
+                display_name: "remote-gpu-box".into(),
+                accent_color: "#38bdf8".into(),
+                worktree_root: dir.clone(),
+                islands: vec![],
+                allow_default_relays: false,
+                force_relay_only: false,
+                offers_inference: false,
+                deepseek: DeepSeekConfig::custom(
+                    "https://api.deepseek.com/v1",
+                    "",
+                    "deepseek-reasoner",
+                ),
+                runtime_config_path: Some(dir.join("runtime.json")),
+            },
+            store,
+        ));
+
+        let token = "test-super-secret-token-xyz".to_string();
+        let (addr, handle) = crate::ipc::spawn_tcp_ipc_server(
+            "127.0.0.1:0".parse().unwrap(),
+            token.clone(),
+            daemon.clone(),
+            Arc::new(RwLock::new(None)),
+        )
+        .unwrap();
+        let addr_str = addr.to_string();
+
+        // 1. Unauthenticated TCP request must be rejected.
+        let unauth = crate::ipc::call_tcp_ipc(&addr_str, None, &LocalIpcRequest::Ping)
+            .await
+            .unwrap();
+        assert!(matches!(
+            unauth,
+            LocalIpcResponse::Error(ref e) if e.code == "UNAUTHORIZED"
+        ));
+
+        // 2. Wrong token must be rejected.
+        let bad = crate::ipc::call_tcp_ipc(&addr_str, Some("wrong-token"), &LocalIpcRequest::Ping)
+            .await
+            .unwrap();
+        assert!(matches!(
+            bad,
+            LocalIpcResponse::Error(ref e) if e.code == "UNAUTHORIZED"
+        ));
+
+        // 3. Valid token succeeds for Ping, Status, PairingInfo, and remote provider management.
+        let pong = crate::ipc::call_tcp_ipc(&addr_str, Some(&token), &LocalIpcRequest::Ping)
+            .await
+            .unwrap();
+        assert_eq!(pong, LocalIpcResponse::Pong);
+
+        let pairing = crate::ipc::call_tcp_ipc(
+            &addr_str,
+            Some(&token),
+            &LocalIpcRequest::GetRemotePairingInfo,
+        )
+        .await
+        .unwrap();
+        match pairing {
+            LocalIpcResponse::RemotePairingInfo(bundle) => {
+                assert_eq!(bundle.name, "remote-gpu-box");
+                assert_eq!(bundle.auth_token.as_deref(), Some(token.as_str()));
+                assert!(bundle.routes.len() >= 2);
+                let uri = bundle.encode_uri().unwrap();
+                let decoded = EnvironmentPairingBundle::decode_uri(&uri).unwrap();
+                assert_eq!(decoded.name, "remote-gpu-box");
+            }
+            other => panic!("expected RemotePairingInfo, got {other:?}"),
+        }
+
+        let upserted = crate::ipc::call_tcp_ipc(
+            &addr_str,
+            Some(&token),
+            &LocalIpcRequest::UpsertProvider {
+                id: String::new(),
+                name: "Remote OpenRouter".into(),
+                protocol: ProviderProtocol::OpenAiCompatible,
+                base_url: "https://openrouter.ai/api/v1".into(),
+                api_key: Some("sk-or-test".into()),
+                models: vec!["openai/gpt-4.1".into()],
+                preset_id: Some("openrouter".into()),
+                context_window: Some(200_000),
+                max_output_tokens: Some(16_384),
+                acp_command: None,
+                acp_args: vec![],
+                acp_env: BTreeMap::new(),
+                make_active: true,
+            },
+        )
+        .await
+        .unwrap();
+        match upserted {
+            LocalIpcResponse::RuntimeSettings(snap) => {
+                assert_eq!(snap.active_provider_id, "openrouter");
+                assert_eq!(snap.active_model, "openai/gpt-4.1");
+                let p = snap.providers.iter().find(|p| p.id == "openrouter").unwrap();
+                assert!(p.has_api_key);
+                assert_eq!(p.context_window, Some(200_000));
+            }
+            other => panic!("expected RuntimeSettings, got {other:?}"),
+        }
+
+        // 4. Ocean P2P RpcRequest::Control requires Capability::Delegate in PolicyGate.
+        let guest = WhaleKeypair::generate().whale_id();
+        let denied = daemon
+            .dispatch_remote(
+                guest.clone(),
+                RpcRequest::Control {
+                    request: Box::new(LocalIpcRequest::GetRuntimeSettings),
+                },
+            )
+            .await;
+        assert!(matches!(
+            denied,
+            RpcResponse::Error(ref e) if e.code == "PERMISSION_DENIED"
+        ));
+
+        write_lock(&daemon.policy_gate).grant_role(
+            guest.clone(),
+            RolePreset::TrustedDelegate,
+            vec![],
+            false,
+        );
+        let allowed = daemon
+            .dispatch_remote(
+                guest,
+                RpcRequest::Control {
+                    request: Box::new(LocalIpcRequest::GetRuntimeSettings),
+                },
+            )
+            .await;
+        match allowed {
+            RpcResponse::Control(inner) => match *inner {
+                LocalIpcResponse::RuntimeSettings(snap) => {
+                    assert_eq!(snap.active_provider_id, "openrouter");
+                }
+                other => panic!("expected RuntimeSettings, got {other:?}"),
+            },
+            other => panic!("expected RpcResponse::Control, got {other:?}"),
+        }
+
+        handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

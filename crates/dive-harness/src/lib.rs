@@ -2297,6 +2297,7 @@ mod tests {
                 shared_in_ocean: false,
                 pinned: false,
                 archived: false,
+                snoozed_until: None,
                 created_at: now,
                 updated_at: now,
             })

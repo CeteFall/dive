@@ -24,6 +24,7 @@ pub enum SettingsTab {
     General,
     Appearance,
     Keybindings,
+    Environments,
     Providers,
     Execution,
     Mesh,
@@ -36,10 +37,82 @@ impl SettingsTab {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Keybindings => "Keybindings",
+            Self::Environments => "Environments & Routes",
             Self::Providers => "Providers",
             Self::Execution => "Execution",
             Self::Mesh => "Ocean Mesh",
             Self::Access => "Access & Approvals",
+        }
+    }
+
+    pub fn is_server_scoped(self) -> bool {
+        matches!(
+            self,
+            Self::Providers | Self::Execution | Self::Mesh | Self::Access
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectServerMode {
+    #[default]
+    SshAutoSetup,
+    PairUri,
+    Manual,
+}
+
+impl ConnectServerMode {
+    pub const ALL: [Self; 3] = [Self::SshAutoSetup, Self::PairUri, Self::Manual];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SshAutoSetup => "SSH (Auto-Setup)",
+            Self::PairUri => "Pair URI",
+            Self::Manual => "Manual",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RouteKindChoice {
+    #[default]
+    Tcp,
+    SshTunnel,
+    OceanP2p,
+}
+
+impl RouteKindChoice {
+    pub const ALL: [Self; 3] = [Self::Tcp, Self::SshTunnel, Self::OceanP2p];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP Direct",
+            Self::SshTunnel => "SSH Tunnel",
+            Self::OceanP2p => "Ocean P2P",
+        }
+    }
+
+    pub fn default_route_label(self) -> &'static str {
+        match self {
+            Self::Tcp => "Direct",
+            Self::SshTunnel => "SSH Tunnel",
+            Self::OceanP2p => "Ocean P2P",
+        }
+    }
+
+    pub fn address_placeholder(self) -> &'static str {
+        match self {
+            Self::Tcp => "host:7420 (e.g. 192.168.1.50:7420 or 100.88.1.5:7420)",
+            Self::SshTunnel => "user@host (e.g. ubuntu@gpu.example.com)",
+            Self::OceanP2p => "Remote WhaleId (64-char hex)",
+        }
+    }
+
+    pub fn extra_placeholder(self) -> &'static str {
+        match self {
+            Self::Tcp => "",
+            Self::SshTunnel => "Remote port (default 7420)",
+            Self::OceanP2p => "Island URLs (optional, comma-separated)",
         }
     }
 }
@@ -674,10 +747,99 @@ pub fn compute_session_telemetry(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnoozePreset {
+    In1Hour,
+    LaterToday,
+    TomorrowMorning,
+    NextWeek,
+}
+
+impl SnoozePreset {
+    pub const ALL: [Self; 4] = [
+        Self::In1Hour,
+        Self::LaterToday,
+        Self::TomorrowMorning,
+        Self::NextWeek,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::In1Hour => "In 1 hour",
+            Self::LaterToday => "Later today",
+            Self::TomorrowMorning => "Tomorrow morning",
+            Self::NextWeek => "Next week",
+        }
+    }
+
+    pub fn target_utc(self, now_local: DateTime<Local>) -> DateTime<Utc> {
+        use chrono::{Datelike, Duration as ChronoDur, NaiveTime, TimeZone, Weekday};
+        let target_local = match self {
+            Self::In1Hour => now_local + ChronoDur::hours(1),
+            Self::LaterToday => now_local + ChronoDur::hours(3),
+            Self::TomorrowMorning => {
+                let next_day = now_local.date_naive() + ChronoDur::days(1);
+                let dt = next_day.and_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+                Local
+                    .from_local_datetime(&dt)
+                    .earliest()
+                    .unwrap_or_else(|| now_local + ChronoDur::hours(18))
+            }
+            Self::NextWeek => {
+                let days_from_mon = match now_local.weekday() {
+                    Weekday::Mon => 7,
+                    Weekday::Tue => 6,
+                    Weekday::Wed => 5,
+                    Weekday::Thu => 4,
+                    Weekday::Fri => 3,
+                    Weekday::Sat => 2,
+                    Weekday::Sun => 1,
+                };
+                let next_mon = now_local.date_naive() + ChronoDur::days(days_from_mon);
+                let dt = next_mon.and_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+                Local
+                    .from_local_datetime(&dt)
+                    .earliest()
+                    .unwrap_or_else(|| now_local + ChronoDur::days(days_from_mon))
+            }
+        };
+        target_local.with_timezone(&Utc)
+    }
+
+    pub fn subtitle(self, now_local: DateTime<Local>) -> String {
+        let target = self.target_utc(now_local).with_timezone(&Local);
+        format_snooze_until_short(target, now_local)
+    }
+}
+
+pub fn format_snooze_until_short(target_local: DateTime<Local>, now_local: DateTime<Local>) -> String {
+    if target_local.date_naive() == now_local.date_naive() {
+        target_local.format("%H:%M").to_string()
+    } else if target_local.date_naive() == now_local.date_naive() + chrono::Duration::days(1) {
+        format!("Tomorrow {}", target_local.format("%H:%M"))
+    } else {
+        target_local.format("%a %H:%M").to_string()
+    }
+}
+
+pub fn format_snooze_remaining(until: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (until - now).num_seconds().max(0);
+    if secs < 60 {
+        "<1m".into()
+    } else if secs < 3_600 {
+        format!("{}m", (secs + 59) / 60)
+    } else if secs < 86_400 {
+        format!("{}h", (secs + 1_799) / 3_600)
+    } else {
+        format!("{}d", (secs + 43_199) / 86_400)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarBucket {
     Pinned,
     Active,
     Working,
+    Snoozed,
     Settled,
     Projects,
 }

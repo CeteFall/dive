@@ -110,7 +110,7 @@ impl WhaleDaemon {
             RpcRequest::ListThreads
             | RpcRequest::GetThreadEvents { .. }
             | RpcRequest::SubmitThreadPrompt { .. } => Capability::Collaborate,
-            RpcRequest::AddIsland { .. } => Capability::Delegate,
+            RpcRequest::AddIsland { .. } | RpcRequest::Control { .. } => Capability::Delegate,
         };
 
         if let Err(err) = self.require_capability(&peer, required_cap) {
@@ -259,6 +259,10 @@ impl WhaleDaemon {
             RpcRequest::AddIsland { island, .. } => {
                 self.add_island(island);
                 RpcResponse::Ack
+            }
+            RpcRequest::Control { request } => {
+                let resp = self.handle_local_ipc(None, *request).await;
+                RpcResponse::Control(Box::new(resp))
             }
         }
     }

@@ -24,10 +24,11 @@ impl DiveApp {
         let summary = self.threads.iter().find(|t| t.id == thread_id);
         let pinned = summary.is_some_and(|t| t.pinned);
         let archived = summary.is_some_and(|t| t.archived);
+        let snoozed = summary.is_some_and(|t| t.is_snoozed(chrono::Utc::now()));
         let shared = summary.is_some_and(|t| t.shared_in_ocean);
         let managed_wt = summary.is_some_and(|t| t.managed_worktree);
         let wt_path_copy = summary.and_then(|t| t.worktree.clone());
-        let unread = !archived && self.unread_threads.contains(&thread_id);
+        let unread = !archived && !snoozed && self.unread_threads.contains(&thread_id);
         let title_preview = summary.map_or_else(|| "Session".into(), |t| t.title.clone());
 
         let max_menu_h = (self.window_height_px - 24.0).max(120.0);
@@ -160,6 +161,32 @@ impl DiveApp {
                     ),
                 )
             })
+            .when(!archived, |el| {
+                el.child(
+                    menu_row(
+                        "menu-snooze",
+                        Icon::Clock,
+                        if snoozed { "Unsnooze" } else { "Snooze…" },
+                        false,
+                        theme,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if snoozed {
+                                this.snooze_thread(thread_id, None, cx);
+                            } else {
+                                this.open_snooze_menu(
+                                    thread_id,
+                                    ev.position.x.into(),
+                                    ev.position.y.into(),
+                                    cx,
+                                );
+                            }
+                        }),
+                    ),
+                )
+            })
             .child(
                 menu_row(
                     "menu-archive",
@@ -248,6 +275,141 @@ impl DiveApp {
                 }),
             )
             .child(positioned)
+    }
+
+    pub(super) fn render_snooze_menu_overlay(
+        &self,
+        thread_id: ThreadId,
+        x_px: f32,
+        y_px: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme();
+        let now_local = chrono::Local::now();
+        let now_utc = chrono::Utc::now();
+        let is_snoozed = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .is_some_and(|t| t.is_snoozed(now_utc));
+
+        let mut items = div().flex().flex_col().gap_0p5().child(
+            div()
+                .px_2p5()
+                .py_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(icon(Icon::Clock, 11.5, theme.text_faint))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_muted))
+                        .child("Snooze until"),
+                ),
+        );
+
+        if is_snoozed {
+            items = items
+                .child(divider(theme))
+                .child(
+                    menu_row("snooze-wake-now", Icon::RotateCcw, "Wake up now", false, theme)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.snooze_thread(thread_id, None, cx)
+                            }),
+                        ),
+                );
+        }
+
+        items = items.child(divider(theme));
+        for preset in SnoozePreset::ALL {
+            let until = preset.target_utc(now_local);
+            let sub = preset.subtitle(now_local);
+            items = items.child(
+                div()
+                    .id(SharedString::from(format!("snooze-preset-{}", preset.label())))
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.snooze_thread(thread_id, Some(until), cx)
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(Icon::Clock, 12.5, theme.text_muted))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text_secondary))
+                                    .child(preset.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.text_faint))
+                            .child(sub),
+                    ),
+            );
+        }
+
+        let pop_p = anim_progress(self.snooze_menu_opened_at, 115.0);
+        let clamped_x = x_px.min((self.window_width_px - 248.0).max(12.0));
+        let clamped_y = y_px.min((self.window_height_px - 220.0).max(12.0));
+
+        div()
+            .id("snooze-menu-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.snooze_menu = None;
+                    this.snooze_menu_opened_at = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.snooze_menu = None;
+                    this.snooze_menu_opened_at = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                anchored()
+                    .position(point(px(clamped_x), px(clamped_y)))
+                    .child(
+                        popover_card("snooze-action-popover", 228.0, theme)
+                            .p_1p5()
+                            .opacity(pop_p)
+                            .mt(px((1.0 - pop_p) * 4.0))
+                            .child(items),
+                    ),
+            )
     }
 
     pub(super) fn render_composer_popover_overlay(
@@ -2669,6 +2831,356 @@ impl DiveApp {
                                     .gap_1()
                                     .child(keycap("Esc"))
                                     .child("Close"),
+                            ),
+                    ),
+            )
+    }
+
+    pub(super) fn render_env_switcher_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let pop_p = anim_progress(self.env_switcher_opened_at, 130.0);
+        let mut rows = div().flex().flex_col().gap_0p5();
+
+        for env in &self.env_store.environments {
+            let is_active = env.id == self.active_env_id;
+            let st = self.env_states.get(&env.id);
+            let online = st.is_some_and(|s| s.status.is_connected())
+                || (is_active && self.daemon_online);
+            let is_err = st.is_some_and(|s| matches!(s.status, EnvConnectionStatus::Error(_)));
+            let dot_col = if online {
+                theme.success
+            } else if is_err {
+                theme.error
+            } else {
+                theme.warning
+            };
+            let route_info = self
+                .active_route_summary(&env.id)
+                .map(|(lbl, rtt)| match rtt {
+                    Some(ms) if !env.is_local => format!("{lbl} · {ms}ms"),
+                    _ if !env.is_local => lbl,
+                    _ => "Unix socket".into(),
+                })
+                .unwrap_or_else(|| {
+                    if env.is_local {
+                        "Local daemon".into()
+                    } else {
+                        format!(
+                            "{} route{}",
+                            env.routes.len(),
+                            if env.routes.len() == 1 { "" } else { "s" }
+                        )
+                    }
+                });
+            let active_model_hint = st
+                .and_then(|s| s.runtime_settings.as_ref())
+                .map(|rt| rt.active_model.clone())
+                .or_else(|| is_active.then(|| self.runtime_settings.active_model.clone()));
+            let eid_switch = env.id.clone();
+            let eid_manage = env.id.clone();
+
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("env-pick-{}", env.id)))
+                    .px_2p5()
+                    .py_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        rgb(theme.row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.switch_active_environment(eid_switch.clone(), cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .size(px(6.5))
+                                            .rounded_full()
+                                            .bg(rgb(dot_col)),
+                                    )
+                                    .child(icon(
+                                        if env.is_local {
+                                            Icon::Laptop
+                                        } else {
+                                            Icon::Server
+                                        },
+                                        12.5,
+                                        if is_active {
+                                            theme.accent
+                                        } else {
+                                            theme.text_muted
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.text))
+                                            .child(env.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pl_3p5()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(match active_model_hint {
+                                        Some(m) => format!("{route_info} · {m}"),
+                                        None => route_info,
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .when(is_active, |el| {
+                                el.child(icon(Icon::Check, 13.0, theme.accent))
+                            })
+                            .child(
+                                icon_btn_hover(
+                                    format!("env-pick-settings-{}", env.id),
+                                    22.0,
+                                    theme.row_active,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.env_switcher_open = false;
+                                        this.env_switcher_opened_at = None;
+                                        this.set_settings_open(
+                                            Some(SettingsTab::Providers),
+                                            cx,
+                                        );
+                                        this.select_settings_target_env(eid_manage.clone(), cx);
+                                    }),
+                                )
+                                .child(icon(Icon::Sliders, 11.5, theme.text_muted)),
+                            ),
+                    ),
+            );
+        }
+
+        div()
+            .id("env-switcher-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.env_switcher_open = false;
+                    this.env_switcher_opened_at = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                anchored().position(point(px(10.0), px(108.0))).child(
+                    popover_card("env-switcher-popover", 292.0, theme)
+                        .opacity(pop_p)
+                        .mt(px((1.0 - pop_p) * 4.0))
+                        .child(section_heading("Environments", theme))
+                        .child(rows)
+                        .child(divider(theme))
+                        .child(
+                            menu_row(
+                                "env-switcher-add-remote",
+                                Icon::Plus,
+                                "Connect Remote Server…",
+                                false,
+                                theme,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    this.env_switcher_open = false;
+                                    this.env_switcher_opened_at = None;
+                                    this.set_settings_open(Some(SettingsTab::Environments), cx);
+                                    this.start_add_remote_env_form(w, cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            menu_row(
+                                "env-switcher-manage-all",
+                                Icon::Server,
+                                "Manage Environments & Routes…",
+                                false,
+                                theme,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.env_switcher_open = false;
+                                    this.env_switcher_opened_at = None;
+                                    this.set_settings_open(Some(SettingsTab::Environments), cx);
+                                }),
+                            ),
+                        ),
+                ),
+            )
+    }
+
+    pub(super) fn render_remote_project_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let target_id = self
+            .remote_project_target_env_id
+            .as_deref()
+            .unwrap_or(self.active_env_id.as_str());
+        let env_label = self.env_display_name(target_id);
+
+        div()
+            .id("remote-project-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x05060ab8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.close_remote_project_modal(w, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("remote-project-dialog")
+                    .w(px(460.0))
+                    .max_w_full()
+                    .rounded_2xl()
+                    .bg(rgb(theme.surface))
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .shadow_2xl()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon(Icon::FolderPlus, 15.0, theme.accent))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme.text))
+                                            .child(format!("Add Project on {env_label}")),
+                                    ),
+                            )
+                            .child(
+                                icon_btn_hover("remote-project-close", 24.0, theme.row_hover)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            this.close_remote_project_modal(w, cx)
+                                        }),
+                                    )
+                                    .child(icon(Icon::X, 13.5, theme.text_muted)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child("Enter an absolute or ~/ directory path existing on the remote server."),
+                    )
+                    .child(self.remote_project_path_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("remote-project-cancel")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(rgb(theme.surface_raised))
+                                    .border_1()
+                                    .border_color(rgb(theme.border))
+                                    .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text_secondary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            this.close_remote_project_modal(w, cx)
+                                        }),
+                                    )
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("remote-project-submit")
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(rgb(0x2563eb))
+                                    .hover(|s| s.bg(rgb(0x3b82f6)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xffffff))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, w, cx| {
+                                            let txt =
+                                                this.remote_project_path_input.read(cx).text();
+                                            this.submit_remote_project_path(txt, w, cx);
+                                        }),
+                                    )
+                                    .child("Add Project"),
                             ),
                     ),
             )

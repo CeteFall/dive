@@ -1,8 +1,10 @@
 mod actions;
+mod env_actions;
 mod helpers;
 mod overlays;
 mod panels;
 mod settings;
+mod settings_envs;
 mod sidebar;
 mod ui_kit;
 mod workspace;
@@ -10,17 +12,22 @@ mod workspace;
 use crate::appearance::{AppearanceStore, FontTarget, LinkOpenTarget, ThemePalette};
 use crate::browser::{BrowserNavState, SideBrowser};
 use crate::composer_triggers::{ActiveTrigger, CompletionCandidate, SkillEntry, discover_skills};
-use crate::ipc_client::IpcClient;
+use crate::environments::{
+    EnvConnectionStatus, EnvironmentLiveState, EnvironmentStore, RouteHealth,
+};
+use crate::ipc_client::{IpcClient, SshTunnelManager};
 use crate::keybindings::{KeybindingAction, KeybindingStore};
 use crate::selectable_text::{TextSelectContext, TextSelection};
+use crate::ssh_setup::SshSetupProgress;
 use crate::terminal::TerminalView;
 use crate::text_input::{
     InputChangedEvent, InputNavEvent, InputPasteImageEvent, InputSubmitEvent, TextInput,
 };
 use dive_proto::{
-    ApprovalDecision, ApprovalRequest, CapabilityGrant, IslandEndpoint, PresenceEvent,
-    ProviderProtocol, RuntimeSettingsSnapshot, SubagentActivity, SubagentRunStatus, ThreadEvent,
-    ThreadId, ThreadSummary, WhaleProfile, WorktreeListSnapshot,
+    ApprovalDecision, ApprovalRequest, CapabilityGrant, EnvironmentConfig, EnvironmentRoute,
+    IslandEndpoint, LOCAL_ENVIRONMENT_ID, PresenceEvent, ProviderProtocol, RouteKind,
+    RuntimeSettingsSnapshot, SubagentActivity, SubagentRunStatus, ThreadEvent, ThreadId,
+    ThreadSummary, WhaleProfile, WorktreeListSnapshot,
 };
 use gpui::{
     App, Context, Entity, ExternalPaths, FocusHandle, Focusable, Image, KeyBinding, MouseButton,
@@ -130,6 +137,25 @@ pub struct DiveApp {
     focus_handle: FocusHandle,
     ipc: IpcClient,
     managed_daemon: Option<Child>,
+    ssh_tunnels: Arc<SshTunnelManager>,
+    env_store: EnvironmentStore,
+    env_states: HashMap<String, EnvironmentLiveState>,
+    active_env_id: String,
+    settings_target_env_id: String,
+    selected_env_in_settings: String,
+    env_switcher_open: bool,
+    env_switcher_opened_at: Option<Instant>,
+    connect_server_mode: ConnectServerMode,
+    ssh_setup_force_reinstall: bool,
+    ssh_setup_running: bool,
+    ssh_setup_progress: Option<SshSetupProgress>,
+    ssh_setup_error: Option<String>,
+    editing_remote_env_id: Option<String>,
+    adding_route_kind: RouteKindChoice,
+    probing_env_routes: HashSet<String>,
+    remote_project_modal_open: bool,
+    remote_project_target_env_id: Option<String>,
+    bg_env_sync_tick: u64,
 
     // Navigation & preferences
     settings_open: Option<SettingsTab>,
@@ -139,11 +165,14 @@ pub struct DiveApp {
     sidebar_view_mode: SidebarViewMode,
     collapsed_projects: HashSet<String>,
     working_section_collapsed: bool,
+    snoozed_section_collapsed: bool,
     settled_section_collapsed: bool,
     settled_visible_limit: usize,
     unread_threads: HashSet<ThreadId>,
     sidebar_motion: SidebarMotion,
     thread_menu: Option<(ThreadId, f32, f32)>,
+    snooze_menu: Option<(ThreadId, f32, f32)>,
+    snooze_menu_opened_at: Option<Instant>,
     composer_popover: Option<ComposerPopover>,
     draft_worktree_target: DraftWorktreeTarget,
     worktree_branch_input: Entity<TextInput>,
@@ -225,6 +254,16 @@ pub struct DiveApp {
     max_output_tokens_input: Entity<TextInput>,
     acp_command_input: Entity<TextInput>,
     acp_args_input: Entity<TextInput>,
+    env_pair_uri_input: Entity<TextInput>,
+    ssh_target_input: Entity<TextInput>,
+    ssh_port_input: Entity<TextInput>,
+    ssh_key_input: Entity<TextInput>,
+    env_name_input: Entity<TextInput>,
+    env_token_input: Entity<TextInput>,
+    env_route_label_input: Entity<TextInput>,
+    env_route_addr_input: Entity<TextInput>,
+    env_route_extra_input: Entity<TextInput>,
+    remote_project_path_input: Entity<TextInput>,
 
     // Images, files & hover/nav state
     pending_images: Vec<PendingImage>,
@@ -307,6 +346,7 @@ pub struct DiveApp {
 
 impl Drop for DiveApp {
     fn drop(&mut self) {
+        self.ssh_tunnels.close_all();
         if let Some(mut child) = self.managed_daemon.take() {
             let _ = child.kill();
         }
@@ -375,6 +415,52 @@ impl DiveApp {
             cx.new(|cx| TextInput::new("e.g. opencode, agy, pi-acp, codex-acp, claude-code-acp", cx));
         let acp_args_input =
             cx.new(|cx| TextInput::new("Optional args (e.g. acp or -y @agentclientprotocol/codex-acp)", cx));
+        let env_pair_uri_input = cx.new(|cx| {
+            TextInput::new(
+                "Paste dive-env://... pairing URI or direct host:7420 (no SSH)",
+                cx,
+            )
+            .compact()
+        });
+        let ssh_target_input = cx.new(|cx| {
+            TextInput::new(
+                "user@host or ~/.ssh/config alias (e.g. ubuntu@gpu-box)",
+                cx,
+            )
+            .compact()
+        });
+        let ssh_port_input = cx.new(|cx| {
+            TextInput::new("7420", cx)
+                .compact()
+                .allow_empty_submit()
+        });
+        let ssh_key_input = cx.new(|cx| {
+            TextInput::new("Optional SSH key (e.g. ~/.ssh/id_ed25519)", cx)
+                .compact()
+                .allow_empty_submit()
+        });
+        let env_name_input =
+            cx.new(|cx| TextInput::new("Optional server name (defaults to remote hostname)", cx).compact().allow_empty_submit());
+        let env_token_input = cx.new(|cx| {
+            TextInput::new(
+                "Remote auth token (leave blank to keep existing when editing)",
+                cx,
+            )
+            .compact()
+        });
+        let env_route_label_input =
+            cx.new(|cx| TextInput::new("Route label (e.g. LAN, Tailscale, Public, SSH)", cx).compact());
+        let env_route_addr_input = cx.new(|cx| {
+            TextInput::new(RouteKindChoice::Tcp.address_placeholder(), cx).compact()
+        });
+        let env_route_extra_input = cx.new(|cx| {
+            TextInput::new("Optional remote port (7420) or Island URLs", cx)
+                .compact()
+                .allow_empty_submit()
+        });
+        let remote_project_path_input = cx.new(|cx| {
+            TextInput::new("Remote directory path (e.g. ~/projects/app or /srv/repo)", cx).compact()
+        });
         let browser_url_input = cx.new(|cx| {
             TextInput::new("Enter URL or click a link...", cx)
                 .borderless()
@@ -525,6 +611,30 @@ impl DiveApp {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &env_pair_uri_input,
+            window,
+            |this, _, _ev: &InputSubmitEvent, w, cx| {
+                this.import_pairing_uri_from_input(w, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &ssh_target_input,
+            window,
+            |this, _, _ev: &InputSubmitEvent, w, cx| {
+                this.start_ssh_auto_setup_from_form(w, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &remote_project_path_input,
+            window,
+            |this, _, ev: &InputSubmitEvent, w, cx| {
+                this.submit_remote_project_path(ev.text.clone(), w, cx);
+            },
+        )
+        .detach();
 
         let appearance = AppearanceStore::load_default();
         let system_fonts = Vec::new();
@@ -587,10 +697,37 @@ impl DiveApp {
         )
         .detach();
 
+        let env_store = EnvironmentStore::load(ipc.data_dir());
+        let active_env_id = env_store.active_env_id.clone();
+        let mut env_states = HashMap::new();
+        for env in &env_store.environments {
+            env_states.insert(env.id.clone(), EnvironmentLiveState::default());
+        }
+        let ssh_tunnels = Arc::new(SshTunnelManager::new());
+
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             ipc,
             managed_daemon: None,
+            ssh_tunnels,
+            env_store,
+            env_states,
+            active_env_id: active_env_id.clone(),
+            settings_target_env_id: active_env_id.clone(),
+            selected_env_in_settings: active_env_id,
+            env_switcher_open: false,
+            env_switcher_opened_at: None,
+            connect_server_mode: ConnectServerMode::SshAutoSetup,
+            ssh_setup_force_reinstall: false,
+            ssh_setup_running: false,
+            ssh_setup_progress: None,
+            ssh_setup_error: None,
+            editing_remote_env_id: None,
+            adding_route_kind: RouteKindChoice::Tcp,
+            probing_env_routes: HashSet::new(),
+            remote_project_modal_open: false,
+            remote_project_target_env_id: None,
+            bg_env_sync_tick: 0,
             settings_open: None,
             sidebar_open: true,
             sidebar_width_px: SIDEBAR_FULL_WIDTH,
@@ -598,11 +735,14 @@ impl DiveApp {
             sidebar_view_mode: SidebarViewMode::Settled,
             collapsed_projects: HashSet::new(),
             working_section_collapsed: false,
+            snoozed_section_collapsed: true,
             settled_section_collapsed: true,
             settled_visible_limit: 10,
             unread_threads: HashSet::new(),
             sidebar_motion: SidebarMotion::default(),
             thread_menu: None,
+            snooze_menu: None,
+            snooze_menu_opened_at: None,
             composer_popover: None,
             draft_worktree_target: DraftWorktreeTarget::Local,
             worktree_branch_input,
@@ -676,6 +816,16 @@ impl DiveApp {
             max_output_tokens_input,
             acp_command_input,
             acp_args_input,
+            env_pair_uri_input,
+            ssh_target_input,
+            ssh_port_input,
+            ssh_key_input,
+            env_name_input,
+            env_token_input,
+            env_route_label_input,
+            env_route_addr_input,
+            env_route_extra_input,
+            remote_project_path_input,
             pending_images: Vec::new(),
             pending_files: Vec::new(),
             image_preview_cache: HashMap::new(),
@@ -746,6 +896,7 @@ impl DiveApp {
         app.ensure_anim_loop(cx);
         app.start_sync_loop(cx);
         app.refresh_from_daemon(cx);
+        app.sync_all_other_environments(cx);
         app.refresh_workspace_info(cx);
         cx.spawn(async move |this, cx| {
             let host = cx
@@ -862,12 +1013,21 @@ impl Render for DiveApp {
             .when(self.project_menu_open, |el| {
                 el.child(self.render_project_menu_overlay(cx))
             })
+            .when(self.env_switcher_open, |el| {
+                el.child(self.render_env_switcher_overlay(cx))
+            })
+            .when(self.remote_project_modal_open, |el| {
+                el.child(self.render_remote_project_modal(cx))
+            })
             .when(
                 self.workspace_card_popover_open && !self.workspace_card_can_dock(),
                 |el| el.child(self.render_workspace_card_popover_overlay(cx)),
             )
             .when_some(self.thread_menu, |el, (tid, x, y)| {
                 el.child(self.render_thread_menu_overlay(tid, x, y, cx))
+            })
+            .when_some(self.snooze_menu, |el, (tid, x, y)| {
+                el.child(self.render_snooze_menu_overlay(tid, x, y, cx))
             })
             .when_some(self.composer_trigger.clone(), |el, trigger| {
                 el.child(self.render_composer_autocomplete_overlay(&trigger, cx))

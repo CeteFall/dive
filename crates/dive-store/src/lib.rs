@@ -35,6 +35,11 @@ pub trait EventStore: Send + Sync {
         thread_id: ThreadId,
         archived: bool,
     ) -> Result<ThreadSummary, StoreError>;
+    fn set_thread_snoozed(
+        &self,
+        thread_id: ThreadId,
+        snoozed_until: Option<DateTime<Utc>>,
+    ) -> Result<ThreadSummary, StoreError>;
     fn set_thread_shared(
         &self,
         thread_id: ThreadId,
@@ -83,6 +88,7 @@ impl SqliteStore {
                 shared_in_ocean INTEGER NOT NULL DEFAULT 0,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
+                snoozed_until TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -118,6 +124,7 @@ impl SqliteStore {
             "ALTER TABLE threads ADD COLUMN managed_worktree INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute("ALTER TABLE threads ADD COLUMN snoozed_until TEXT", []);
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -137,6 +144,7 @@ impl SqliteStore {
             row.get(8)?,
             row.get(9)?,
             row.get(10)?,
+            row.get(11)?,
         ))
     }
 
@@ -151,9 +159,16 @@ impl SqliteStore {
             shared,
             pinned,
             archived,
+            snoozed_s,
             created_s,
             updated_s,
         ) = raw;
+        let snoozed_until = match snoozed_s {
+            Some(s) if !s.trim().is_empty() => {
+                Some(DateTime::parse_from_rfc3339(&s)?.with_timezone(&Utc))
+            }
+            _ => None,
+        };
         Ok(ThreadSummary {
             id: ThreadId(Uuid::parse_str(&id_s)?),
             title,
@@ -164,6 +179,7 @@ impl SqliteStore {
             shared_in_ocean: shared != 0,
             pinned: pinned != 0,
             archived: archived != 0,
+            snoozed_until,
             created_at: DateTime::parse_from_rfc3339(&created_s)?.with_timezone(&Utc),
             updated_at: DateTime::parse_from_rfc3339(&updated_s)?.with_timezone(&Utc),
         })
@@ -175,7 +191,7 @@ impl SqliteStore {
     ) -> Result<Option<ThreadSummary>, StoreError> {
         let raw = conn
             .query_row(
-                "SELECT id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, created_at, updated_at
+                "SELECT id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, snoozed_until, created_at, updated_at
                  FROM threads WHERE id = ?1",
                 params![thread_id.0.to_string()],
                 Self::parse_summary_row,
@@ -198,6 +214,7 @@ type RawSummaryRow = (
     i64,
     i64,
     i64,
+    Option<String>,
     String,
     String,
 );
@@ -206,8 +223,8 @@ impl EventStore for SqliteStore {
     fn upsert_thread(&self, summary: &ThreadSummary) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         conn.execute(
-            "INSERT INTO threads (id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO threads (id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, snoozed_until, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 worktree = excluded.worktree,
@@ -217,6 +234,7 @@ impl EventStore for SqliteStore {
                 shared_in_ocean = excluded.shared_in_ocean,
                 pinned = excluded.pinned,
                 archived = excluded.archived,
+                snoozed_until = excluded.snoozed_until,
                 updated_at = excluded.updated_at",
             params![
                 summary.id.0.to_string(),
@@ -228,6 +246,7 @@ impl EventStore for SqliteStore {
                 if summary.shared_in_ocean { 1i64 } else { 0i64 },
                 if summary.pinned { 1i64 } else { 0i64 },
                 if summary.archived { 1i64 } else { 0i64 },
+                summary.snoozed_until.map(|dt| dt.to_rfc3339()),
                 summary.created_at.to_rfc3339(),
                 summary.updated_at.to_rfc3339(),
             ],
@@ -243,7 +262,7 @@ impl EventStore for SqliteStore {
     fn list_threads(&self) -> Result<Vec<ThreadSummary>, StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, created_at, updated_at
+            "SELECT id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, snoozed_until, created_at, updated_at
              FROM threads ORDER BY pinned DESC, updated_at DESC",
         )?;
         let rows = stmt.query_map([], Self::parse_summary_row)?;
@@ -274,7 +293,7 @@ impl EventStore for SqliteStore {
     ) -> Result<ThreadSummary, StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let updated = conn.execute(
-            "UPDATE threads SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE threads SET pinned = ?1, archived = CASE WHEN ?1 = 1 THEN 0 ELSE archived END, snoozed_until = CASE WHEN ?1 = 1 THEN NULL ELSE snoozed_until END, updated_at = ?2 WHERE id = ?3",
             params![
                 if pinned { 1i64 } else { 0i64 },
                 Utc::now().to_rfc3339(),
@@ -294,9 +313,36 @@ impl EventStore for SqliteStore {
     ) -> Result<ThreadSummary, StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let updated = conn.execute(
-            "UPDATE threads SET archived = ?1, pinned = CASE WHEN ?1 = 1 THEN 0 ELSE pinned END, updated_at = ?2 WHERE id = ?3",
+            "UPDATE threads SET archived = ?1, pinned = CASE WHEN ?1 = 1 THEN 0 ELSE pinned END, snoozed_until = CASE WHEN ?1 = 1 THEN NULL ELSE snoozed_until END, updated_at = ?2 WHERE id = ?3",
             params![
                 if archived { 1i64 } else { 0i64 },
+                Utc::now().to_rfc3339(),
+                thread_id.0.to_string()
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::ThreadNotFound(thread_id));
+        }
+        Self::fetch_thread_locked(&conn, thread_id)?.ok_or(StoreError::ThreadNotFound(thread_id))
+    }
+
+    fn set_thread_snoozed(
+        &self,
+        thread_id: ThreadId,
+        snoozed_until: Option<DateTime<Utc>>,
+    ) -> Result<ThreadSummary, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let is_snoozing = snoozed_until.is_some();
+        let updated = conn.execute(
+            "UPDATE threads
+             SET snoozed_until = ?1,
+                 pinned = CASE WHEN ?2 = 1 THEN 0 ELSE pinned END,
+                 archived = CASE WHEN ?2 = 1 THEN 0 ELSE archived END,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![
+                snoozed_until.map(|dt| dt.to_rfc3339()),
+                if is_snoozing { 1i64 } else { 0i64 },
                 Utc::now().to_rfc3339(),
                 thread_id.0.to_string()
             ],
@@ -344,13 +390,14 @@ impl EventStore for SqliteStore {
             shared_in_ocean: false,
             pinned: false,
             archived: false,
+            snoozed_until: None,
             created_at: now,
             updated_at: now,
         };
 
         conn.execute(
-            "INSERT INTO threads (id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0, ?6, ?7)",
+            "INSERT INTO threads (id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, snoozed_until, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0, NULL, ?6, ?7)",
             params![
                 new_id.0.to_string(),
                 new_summary.title,
@@ -525,6 +572,7 @@ mod tests {
                 shared_in_ocean: true,
                 pinned: false,
                 archived: false,
+                snoozed_until: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -572,6 +620,18 @@ mod tests {
         let archived = store.set_thread_archived(tid, true).unwrap();
         assert!(archived.archived);
         assert!(!archived.pinned);
+        assert!(archived.snoozed_until.is_none());
+
+        let wake_at = Utc::now() + chrono::Duration::hours(2);
+        let snoozed = store.set_thread_snoozed(tid, Some(wake_at)).unwrap();
+        assert!(!snoozed.archived);
+        assert!(!snoozed.pinned);
+        assert!(snoozed.is_snoozed(Utc::now()));
+        assert!(!snoozed.is_snoozed(wake_at + chrono::Duration::seconds(1)));
+
+        let woke = store.set_thread_snoozed(tid, None).unwrap();
+        assert!(woke.snoozed_until.is_none());
+        assert!(!woke.is_snoozed(Utc::now()));
 
         store.delete_thread(dup.id).unwrap();
         assert!(store.get_thread(dup.id).unwrap().is_none());
