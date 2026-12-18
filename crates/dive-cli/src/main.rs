@@ -57,6 +57,7 @@ impl From<CliRole> for RolePreset {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliProtocol {
     Openai,
+    OpenaiResponses,
     Anthropic,
 }
 
@@ -64,6 +65,7 @@ impl From<CliProtocol> for ProviderProtocol {
     fn from(p: CliProtocol) -> Self {
         match p {
             CliProtocol::Openai => ProviderProtocol::OpenAiCompatible,
+            CliProtocol::OpenaiResponses => ProviderProtocol::OpenAiResponses,
             CliProtocol::Anthropic => ProviderProtocol::Anthropic,
         }
     }

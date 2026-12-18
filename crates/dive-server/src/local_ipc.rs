@@ -942,6 +942,7 @@ async fn complete_thread_title(
             enable_reasoning: false,
             reasoning_effort: ReasoningEffort::Off,
             max_tokens: Some(512),
+            prompt_cache_key: None,
         })
         .await;
 

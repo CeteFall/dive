@@ -1,7 +1,8 @@
 use crate::repair::repair_tool_arguments_json;
 use crate::sse::{
-    AnthropicSseAccumulator, SseAccumulator, extract_openai_cache_hit_tokens,
-    parse_anthropic_usage, parse_openai_usage,
+    AnthropicSseAccumulator, ResponsesSseAccumulator, SseAccumulator,
+    extract_openai_cache_hit_tokens, extract_responses_reasoning_summary,
+    normalize_responses_reasoning_item, parse_anthropic_usage, parse_openai_usage,
 };
 use crate::{CompletionRequest, LlmError, ModelProvider, StreamDelta};
 use async_trait::async_trait;
@@ -193,6 +194,19 @@ impl DeepSeekProvider {
         }
     }
 
+    pub(crate) fn openai_responses_url(&self) -> String {
+        let base = self.config.base_url.trim().trim_end_matches('/');
+        if base.ends_with("/responses") {
+            base.to_string()
+        } else if let Some(stripped) = base.strip_suffix("/chat/completions") {
+            format!("{stripped}/responses")
+        } else if !has_url_path(base) {
+            format!("{base}/v1/responses")
+        } else {
+            format!("{base}/responses")
+        }
+    }
+
     pub(crate) fn anthropic_messages_url(&self) -> String {
         let base = self.config.base_url.trim().trim_end_matches('/');
         if base.ends_with("/messages") {
@@ -213,6 +227,7 @@ impl DeepSeekProvider {
         }
         let stripped = base
             .strip_suffix("/chat/completions")
+            .or_else(|| base.strip_suffix("/responses"))
             .or_else(|| base.strip_suffix("/messages"))
             .unwrap_or(base);
         match self.config.protocol {
@@ -225,7 +240,9 @@ impl DeepSeekProvider {
                     format!("{stripped}/files")
                 }
             }
-            ProviderProtocol::OpenAiCompatible | ProviderProtocol::Acp => {
+            ProviderProtocol::OpenAiCompatible
+            | ProviderProtocol::OpenAiResponses
+            | ProviderProtocol::Acp => {
                 if !has_url_path(stripped) {
                     format!("{stripped}/v1/files")
                 } else {
@@ -253,7 +270,9 @@ impl DeepSeekProvider {
             .ok()?;
         let boundary = format!("----dive-file-{key:016x}");
         let extra_fields: &[(&str, &str)] = match self.config.protocol {
-            ProviderProtocol::OpenAiCompatible => &[("purpose", "user_data")],
+            ProviderProtocol::OpenAiCompatible | ProviderProtocol::OpenAiResponses => {
+                &[("purpose", "user_data")]
+            }
             ProviderProtocol::Anthropic | ProviderProtocol::Acp => &[],
         };
         let body = build_multipart_upload(
@@ -328,6 +347,7 @@ impl DeepSeekProvider {
         }
         let stripped = base
             .strip_suffix("/chat/completions")
+            .or_else(|| base.strip_suffix("/responses"))
             .or_else(|| base.strip_suffix("/messages"))
             .unwrap_or(base);
         if stripped.ends_with("/anthropic") || !has_url_path(stripped) {
@@ -340,7 +360,7 @@ impl DeepSeekProvider {
     fn apply_auth_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let key = self.config.api_key.trim();
         match self.config.protocol {
-            ProviderProtocol::OpenAiCompatible => {
+            ProviderProtocol::OpenAiCompatible | ProviderProtocol::OpenAiResponses => {
                 if !key.is_empty() {
                     req = req.bearer_auth(key);
                 }
@@ -718,6 +738,169 @@ impl DeepSeekProvider {
         payload
     }
 
+    /// Build a prefix-cache-stable OpenAI Responses API (`/v1/responses`) JSON payload.
+    ///
+    /// Supports:
+    /// - Deterministic `BTreeMap` tool ordering (`type: "function"` flat schema)
+    /// - Encrypted reasoning item replay (`include: ["reasoning.encrypted_content"]`,
+    ///   replaying serialized `type: "reasoning"` items stored in `reasoning_signature`)
+    /// - Sticky `prompt_cache_key` for high KV-cache locality across multi-step turns
+    /// - Concise `text: { "verbosity": "low" }` coding output discipline
+    pub fn build_responses_payload(&self, req: &CompletionRequest, stream: bool) -> Value {
+        let mut input: Vec<Value> = Vec::with_capacity(req.messages.len() + 3);
+
+        // Place the stable system prompt as the leading `developer` message in `input` rather
+        // than top-level `instructions` so Responses API prefix caching (OpenAI / Azure / gateways)
+        // caches the full system prompt together with the conversation prefix on every step.
+        if !req.system_prompt.trim().is_empty() {
+            input.push(serde_json::json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": req.system_prompt }],
+            }));
+        }
+
+        for msg in &req.messages {
+            match msg.role {
+                ModelRole::System => {
+                    if !msg.content.trim().is_empty() {
+                        input.push(serde_json::json!({
+                            "type": "message",
+                            "role": "developer",
+                            "content": [{ "type": "input_text", "text": msg.content }],
+                        }));
+                    }
+                }
+                ModelRole::User => {
+                    if msg.images.is_empty() && msg.files.is_empty() {
+                        input.push(serde_json::json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": [{ "type": "input_text", "text": msg.content }],
+                        }));
+                    } else {
+                        let mut parts = Vec::with_capacity(msg.images.len() + msg.files.len() + 1);
+                        if !msg.content.is_empty() {
+                            parts.push(serde_json::json!({
+                                "type": "input_text",
+                                "text": msg.content,
+                            }));
+                        }
+                        for img in &msg.images {
+                            parts.push(serde_json::json!({
+                                "type": "input_image",
+                                "image_url": img.as_data_url(),
+                            }));
+                        }
+                        for file in &msg.files {
+                            parts.push(build_responses_file_part(file));
+                        }
+                        input.push(serde_json::json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": parts,
+                        }));
+                    }
+                }
+                ModelRole::Assistant => {
+                    if let Some(sig) = msg.reasoning_signature.as_deref()
+                        && let Ok(parsed) = serde_json::from_str::<Value>(sig)
+                    {
+                        match parsed {
+                            Value::Array(items) => {
+                                for item in items {
+                                    if let Some(norm) = normalize_responses_reasoning_item(&item) {
+                                        input.push(norm);
+                                    }
+                                }
+                            }
+                            other => {
+                                if let Some(norm) = normalize_responses_reasoning_item(&other) {
+                                    input.push(norm);
+                                }
+                            }
+                        }
+                    }
+                    if !msg.content.is_empty() {
+                        input.push(serde_json::json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": msg.content }],
+                        }));
+                    }
+                    for tc in &msg.tool_calls {
+                        input.push(serde_json::json!({
+                            "type": "function_call",
+                            "call_id": tc.id,
+                            "name": tc.name,
+                            "arguments": repair_tool_arguments_json(&tc.arguments_json),
+                        }));
+                    }
+                }
+                ModelRole::Tool => {
+                    let output_str = if msg.is_error
+                        && !msg.content.starts_with("[tool_error]")
+                        && !msg.content.starts_with("[interrupted:")
+                    {
+                        format!("[tool_error]\n{}", msg.content)
+                    } else {
+                        msg.content.clone()
+                    };
+                    input.push(serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": msg.tool_call_id.clone().unwrap_or_default(),
+                        "output": output_str,
+                    }));
+                }
+            }
+        }
+
+        let tools: Vec<Value> = req
+            .tools
+            .values()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                })
+            })
+            .collect();
+
+        let mut payload = serde_json::json!({
+            "model": self.effective_model(req),
+            "input": input,
+            "stream": stream,
+            "store": false,
+            "text": { "verbosity": "low" },
+        });
+
+        if !tools.is_empty() {
+            payload["tools"] = Value::Array(tools);
+            payload["tool_choice"] = Value::String("auto".into());
+            payload["parallel_tool_calls"] = Value::Bool(true);
+        }
+        if req.enable_reasoning {
+            payload["include"] = serde_json::json!(["reasoning.encrypted_content"]);
+            if let Some(effort_str) = req.reasoning_effort.as_api_str() {
+                payload["reasoning"] = serde_json::json!({ "effort": effort_str });
+            }
+        }
+        if let Some(cache_key) = req
+            .prompt_cache_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            payload["prompt_cache_key"] = Value::String(cache_key.to_string());
+        }
+        if let Some(max_tokens) = req.max_tokens.or(self.config.default_max_tokens) {
+            payload["max_output_tokens"] = Value::from(max_tokens);
+        }
+        payload
+    }
+
     pub async fn run_inference_request(
         &self,
         req: &InferenceRequest,
@@ -734,6 +917,7 @@ impl DeepSeekProvider {
                 ReasoningEffort::Off
             },
             max_tokens: req.max_tokens,
+            prompt_cache_key: None,
         };
         self.complete(&completion).await
     }
@@ -857,6 +1041,10 @@ impl DeepSeekProvider {
                 self.openai_chat_completions_url(),
                 self.build_payload(r, stream),
             ),
+            ProviderProtocol::OpenAiResponses => (
+                self.openai_responses_url(),
+                self.build_responses_payload(r, stream),
+            ),
             ProviderProtocol::Anthropic => (
                 self.anthropic_messages_url(),
                 self.build_anthropic_payload(r, stream),
@@ -901,6 +1089,11 @@ impl DeepSeekProvider {
         match self.config.protocol {
             ProviderProtocol::OpenAiCompatible => {
                 let mut acc = SseAccumulator::new(self.effective_model(req));
+                drain_sse_stream(resp, |line| acc.feed_sse_line(line), &mut on_delta).await?;
+                Ok(acc.finish())
+            }
+            ProviderProtocol::OpenAiResponses => {
+                let mut acc = ResponsesSseAccumulator::new(self.effective_model(req));
                 drain_sse_stream(resp, |line| acc.feed_sse_line(line), &mut on_delta).await?;
                 Ok(acc.finish())
             }
@@ -977,6 +1170,91 @@ impl DeepSeekProvider {
             prompt_cache_hit_tokens,
             usage,
             finish_reason,
+        })
+    }
+
+    async fn complete_responses(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<InferenceResponse, LlmError> {
+        let resp = self.send_completion_post(req, false).await?;
+        let body = resp.text().await?;
+        let parsed: Value =
+            serde_json::from_str(&body).map_err(|e| LlmError::Malformed(e.to_string()))?;
+
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut reasoning_items: Vec<Value> = Vec::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+        if let Some(output) = parsed["output"].as_array() {
+            for item in output {
+                match item["type"].as_str() {
+                    Some("reasoning") => {
+                        if let Some(norm) = normalize_responses_reasoning_item(item) {
+                            reasoning_items.push(norm);
+                        }
+                        let sum = extract_responses_reasoning_summary(item);
+                        if !sum.is_empty() {
+                            if !reasoning.is_empty() {
+                                reasoning.push('\n');
+                            }
+                            reasoning.push_str(&sum);
+                        }
+                    }
+                    Some("message") => {
+                        if let Some(parts) = item["content"].as_array() {
+                            for part in parts {
+                                if let Some(t) = part["text"].as_str() {
+                                    content.push_str(t);
+                                }
+                            }
+                        }
+                    }
+                    Some("function_call") => {
+                        if let Some(name) = item["name"].as_str().filter(|s| !s.is_empty()) {
+                            let id = item["call_id"]
+                                .as_str()
+                                .or_else(|| item["id"].as_str())
+                                .unwrap_or("call_0")
+                                .to_string();
+                            let raw_args = item["arguments"].as_str().unwrap_or("{}");
+                            tool_calls.push(ToolCall {
+                                id,
+                                name: name.to_string(),
+                                arguments_json: repair_tool_arguments_json(raw_args),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if content.is_empty()
+            && let Some(ot) = parsed["output_text"].as_str()
+        {
+            content.push_str(ot);
+        }
+
+        let prompt_cache_hit_tokens =
+            extract_openai_cache_hit_tokens(&parsed["usage"]).map(|n| n as u32);
+        let usage = parse_openai_usage(&parsed["usage"]);
+        let reasoning_signature = (!reasoning_items.is_empty())
+            .then(|| serde_json::to_string(&reasoning_items).ok())
+            .flatten();
+
+        Ok(InferenceResponse {
+            model: parsed["model"]
+                .as_str()
+                .unwrap_or_else(|| self.effective_model(req))
+                .to_string(),
+            content,
+            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+            reasoning_signature,
+            tool_calls,
+            prompt_cache_hit_tokens,
+            usage,
+            finish_reason: parsed["status"].as_str().map(ToOwned::to_owned),
         })
     }
 
@@ -1111,6 +1389,26 @@ fn format_inline_file_text(file: &FileAttachment, text: &str) -> String {
         "[Attached file: {} ({}, {} bytes)]\n```\n{}\n```",
         file.filename, file.media_type, file.size_bytes, text
     )
+}
+
+fn build_responses_file_part(file: &FileAttachment) -> Value {
+    if let Some(ref fid) = file.file_id {
+        return serde_json::json!({
+            "type": "input_file",
+            "file_id": fid,
+        });
+    }
+    if let Some(text) = decode_text_file(file) {
+        return serde_json::json!({
+            "type": "input_text",
+            "text": format_inline_file_text(file, &text),
+        });
+    }
+    serde_json::json!({
+        "type": "input_file",
+        "filename": file.filename,
+        "file_data": file.as_data_url(),
+    })
 }
 
 fn build_openai_file_part(file: &FileAttachment) -> Value {
@@ -1601,6 +1899,7 @@ impl ModelProvider for DeepSeekProvider {
     async fn complete(&self, req: &CompletionRequest) -> Result<InferenceResponse, LlmError> {
         match self.config.protocol {
             ProviderProtocol::OpenAiCompatible => self.complete_openai(req).await,
+            ProviderProtocol::OpenAiResponses => self.complete_responses(req).await,
             ProviderProtocol::Anthropic => self.complete_anthropic(req).await,
             ProviderProtocol::Acp => Err(LlmError::Api {
                 status: 400,

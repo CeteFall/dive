@@ -501,6 +501,20 @@ impl HarnessEngine {
         let mut last_mid_turn_compact_step: Option<usize> = None;
         let mut loop_guard = DoomLoopTracker::default();
         self.registry.sync_thread_history(thread_id, &history);
+
+        // Automatically cancel any still-running background subagents when this turn exits
+        // (normal completion, step limit, cancellation, error, or dropped future) so orphan
+        // workers never leak tokens or mutate workspace files after the parent turn finishes.
+        struct SubagentTurnGuard(Option<Arc<SubagentRegistry>>);
+        impl Drop for SubagentTurnGuard {
+            fn drop(&mut self) {
+                if let Some(ref subs) = self.0 {
+                    subs.cancel_all();
+                }
+            }
+        }
+        let _subagent_turn_guard = SubagentTurnGuard(self.subagent_registry.clone());
+
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
                 return Err(HarnessError::Cancelled);
@@ -598,6 +612,7 @@ impl HarnessEngine {
                     enable_reasoning: self.reasoning_effort != ReasoningEffort::Off,
                     reasoning_effort: self.reasoning_effort,
                     max_tokens: self.max_output_tokens,
+                    prompt_cache_key: Some(thread_id.0.to_string()),
                 };
                 if let Ok(resp) = self
                     .call_provider_cancellable(&synth_req, cancel, on_chunk)
@@ -655,6 +670,7 @@ impl HarnessEngine {
                 enable_reasoning: self.reasoning_effort != ReasoningEffort::Off,
                 reasoning_effort: self.reasoning_effort,
                 max_tokens: self.max_output_tokens,
+                prompt_cache_key: Some(thread_id.0.to_string()),
             };
             let prefetched: PrefetchedMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
             let _prefetch_guard = PrefetchGuard(prefetched.clone());
@@ -808,6 +824,7 @@ impl HarnessEngine {
             // Generous ceiling so always-reasoning models (which may ignore `enable_reasoning: false`
             // and emit thinking tokens out of the same `max_tokens` budget) never truncate the summary.
             max_tokens: Some(16_384),
+            prompt_cache_key: None,
         };
         let res = if let Some(sig) = cancel {
             tokio::select! {

@@ -2387,7 +2387,9 @@ impl DiveApp {
     ) {
         self.editing_provider_protocol = protocol;
         let ph = match protocol {
-            ProviderProtocol::OpenAiCompatible => "https://api.example.com/v1",
+            ProviderProtocol::OpenAiCompatible | ProviderProtocol::OpenAiResponses => {
+                "https://api.example.com/v1"
+            }
             ProviderProtocol::Anthropic => "https://api.anthropic.com/v1",
             ProviderProtocol::Acp => "acp://agent",
         };

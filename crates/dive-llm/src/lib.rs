@@ -4,7 +4,7 @@ mod sse;
 
 pub use provider::{DeepSeekConfig, DeepSeekProvider, DiscoveredModel, ProviderConfig};
 pub use repair::repair_tool_arguments_json;
-pub use sse::{AnthropicSseAccumulator, SseAccumulator};
+pub use sse::{AnthropicSseAccumulator, ResponsesSseAccumulator, SseAccumulator};
 
 use async_trait::async_trait;
 use dive_proto::{InferenceMessage, InferenceResponse, ReasoningEffort, TokenUsage, ToolCall};
@@ -40,6 +40,9 @@ pub struct CompletionRequest {
     pub enable_reasoning: bool,
     pub reasoning_effort: ReasoningEffort,
     pub max_tokens: Option<u32>,
+    /// Optional stable routing/cache key (e.g. thread ID) passed as `prompt_cache_key` on
+    /// OpenAI Responses API requests so KV cache stays sticky to the same upstream replica.
+    pub prompt_cache_key: Option<String>,
 }
 
 /// Incremental deltas emitted while streaming a model response.
@@ -126,6 +129,7 @@ mod tests {
                 enable_reasoning: true,
                 reasoning_effort: ReasoningEffort::High,
                 max_tokens: None,
+            prompt_cache_key: None,
             },
             false,
         );
@@ -237,6 +241,7 @@ mod tests {
                 enable_reasoning: true,
                 reasoning_effort: ReasoningEffort::Medium,
                 max_tokens: None,
+            prompt_cache_key: None,
             },
             true,
         );
@@ -374,6 +379,7 @@ mod tests {
                 enable_reasoning: true,
                 reasoning_effort: ReasoningEffort::Low,
                 max_tokens: None,
+            prompt_cache_key: None,
             })
             .await
             .unwrap();
@@ -407,6 +413,7 @@ mod tests {
             enable_reasoning: false,
             reasoning_effort: ReasoningEffort::Off,
             max_tokens: None,
+            prompt_cache_key: None,
         };
 
         let openai = DeepSeekProvider::new(DeepSeekConfig::deepseek_api("k"));
@@ -452,6 +459,7 @@ mod tests {
             enable_reasoning: false,
             reasoning_effort: ReasoningEffort::Off,
             max_tokens: None,
+            prompt_cache_key: None,
         };
 
         let openai = DeepSeekProvider::new(DeepSeekConfig::deepseek_api("k"));
@@ -609,6 +617,7 @@ mod tests {
                 enable_reasoning: true,
                 reasoning_effort: ReasoningEffort::High,
                 max_tokens: None,
+            prompt_cache_key: None,
             },
             true,
         );
@@ -905,6 +914,7 @@ mod tests {
             enable_reasoning: false,
             reasoning_effort: ReasoningEffort::Off,
             max_tokens: None,
+            prompt_cache_key: None,
         };
 
         let r1 = provider.complete(&req).await.unwrap();
@@ -973,6 +983,7 @@ mod tests {
             enable_reasoning: false,
             reasoning_effort: ReasoningEffort::Off,
             max_tokens: None,
+            prompt_cache_key: None,
         };
 
         let resp = provider.complete(&req).await.unwrap();
@@ -1035,6 +1046,7 @@ mod tests {
             enable_reasoning: false,
             reasoning_effort: ReasoningEffort::Off,
             max_tokens: None,
+            prompt_cache_key: None,
         };
         p_404.complete(&req_txt).await.unwrap();
         p_404.complete(&req_txt).await.unwrap();
@@ -1146,6 +1158,7 @@ mod tests {
             enable_reasoning: true,
             reasoning_effort: ReasoningEffort::High,
             max_tokens: None,
+            prompt_cache_key: None,
         };
         let payload = provider.build_anthropic_payload(&req, false);
         let msg1_blocks = payload["messages"][1]["content"].as_array().unwrap();
@@ -1157,5 +1170,97 @@ mod tests {
         let msg3_blocks = payload["messages"][3]["content"].as_array().unwrap();
         assert_eq!(msg3_blocks.len(), 1);
         assert_eq!(msg3_blocks[0]["type"], "tool_use");
+    }
+
+    #[test]
+    fn responses_sse_captures_encrypted_reasoning_and_replays_with_cache_key() {
+        let mut acc = ResponsesSseAccumulator::new("gpt-6.3-astra");
+        let lines = [
+            r#"data: {"type":"response.created","response":{"model":"gpt-6.3-astra","status":"in_progress"}}"#,
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_abc","encrypted_content":"enc_blob_123","summary":[{"type":"summary_text","text":"Plan kernel"}]}}"#,
+            r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_42","name":"read_file","arguments":""}}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\"path\":"}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"\"Cargo.toml\"}"}"#,
+            r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_42","name":"read_file","arguments":"{\"path\":\"Cargo.toml\"}"}}"#,
+            r#"data: {"type":"response.completed","response":{"model":"gpt-6.3-astra","status":"completed","usage":{"input_tokens":8000,"input_tokens_details":{"cached_tokens":7500},"output_tokens":120,"output_tokens_details":{"reasoning_tokens":80}}}}"#,
+        ];
+        let mut ready_calls = Vec::new();
+        for l in lines {
+            for d in acc.feed_sse_line(l).unwrap() {
+                if let StreamDelta::ToolCallReady(tc) = d {
+                    ready_calls.push(tc);
+                }
+            }
+        }
+        assert_eq!(ready_calls.len(), 1);
+        assert_eq!(ready_calls[0].id, "call_42");
+        assert_eq!(ready_calls[0].name, "read_file");
+
+        let resp = acc.finish();
+        assert_eq!(resp.reasoning_content.as_deref(), Some("Plan kernel"));
+        assert!(resp.reasoning_signature.is_some());
+        assert_eq!(resp.prompt_cache_hit_tokens, Some(7500));
+        assert_eq!(resp.usage.unwrap().cache_hit_tokens, 7500);
+
+        let provider = DeepSeekProvider::new(DeepSeekConfig::with_protocol(
+            ProviderProtocol::OpenAiResponses,
+            "https://llm.modelhub.online/v1",
+            "sk-test",
+            "gpt-6.3-astra",
+        ));
+        let mut tools = BTreeMap::new();
+        tools.insert(
+            "read_file".into(),
+            ToolSchema {
+                name: "read_file".into(),
+                description: "Read a file".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        );
+        let req = CompletionRequest {
+            model: "gpt-6.3-astra".into(),
+            system_prompt: "You are Dive.".into(),
+            messages: vec![
+                InferenceMessage::text(ModelRole::User, "inspect Cargo.toml"),
+                InferenceMessage {
+                    role: ModelRole::Assistant,
+                    content: String::new(),
+                    images: vec![],
+                    files: vec![],
+                    reasoning_content: resp.reasoning_content.clone(),
+                    reasoning_signature: resp.reasoning_signature.clone(),
+                    tool_call_id: None,
+                    tool_calls: resp.tool_calls.clone(),
+                    is_error: false,
+                },
+                InferenceMessage::tool_result("call_42", "[package]\nname=\"demo\"", false),
+            ],
+            tools,
+            enable_reasoning: true,
+            reasoning_effort: ReasoningEffort::Medium,
+            max_tokens: Some(32_768),
+            prompt_cache_key: Some("thread-uuid-1".into()),
+        };
+        let payload = provider.build_responses_payload(&req, true);
+        assert!(payload.get("instructions").is_none());
+        assert_eq!(payload["prompt_cache_key"], "thread-uuid-1");
+        assert_eq!(payload["text"]["verbosity"], "low");
+        assert_eq!(payload["reasoning"]["effort"], "medium");
+        assert_eq!(payload["include"][0], "reasoning.encrypted_content");
+        assert_eq!(payload["tools"][0]["type"], "function");
+        assert_eq!(payload["tools"][0]["name"], "read_file");
+        let input = payload["input"].as_array().unwrap();
+        // [0] developer system prompt (prefix-cached), [1] user message,
+        // [2] replayed encrypted reasoning, [3] function_call, [4] function_call_output
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["text"], "You are Dive.");
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[2]["type"], "reasoning");
+        assert_eq!(input[2]["id"], "rs_abc");
+        assert_eq!(input[2]["encrypted_content"], "enc_blob_123");
+        assert_eq!(input[3]["type"], "function_call");
+        assert_eq!(input[3]["call_id"], "call_42");
+        assert_eq!(input[4]["type"], "function_call_output");
+        assert_eq!(input[4]["call_id"], "call_42");
     }
 }

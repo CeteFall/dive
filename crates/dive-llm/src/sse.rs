@@ -2,7 +2,7 @@ use crate::repair::repair_tool_arguments_json;
 use crate::{LlmError, StreamDelta};
 use dive_proto::{InferenceResponse, TokenUsage, ToolCall};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Default)]
 struct PartialToolCall {
@@ -466,6 +466,367 @@ impl AnthropicSseAccumulator {
             (!self.reasoning_signature.is_empty()).then_some(self.reasoning_signature),
             self.tool_calls,
             "toolu",
+            self.prompt_cache_hit_tokens,
+            self.usage,
+            self.finish_reason,
+        )
+    }
+}
+
+/// Normalize a Responses API `type == "reasoning"` output item into the minimal replayable shape
+/// accepted in subsequent `/v1/responses` `input` arrays.
+pub(crate) fn normalize_responses_reasoning_item(item: &Value) -> Option<Value> {
+    if item["type"].as_str() != Some("reasoning") {
+        return None;
+    }
+    let encrypted = item["encrypted_content"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    let summary = item["summary"].as_array().cloned().unwrap_or_default();
+    if encrypted.is_none() && summary.is_empty() {
+        return None;
+    }
+    let mut obj = serde_json::json!({
+        "type": "reasoning",
+        "summary": summary,
+    });
+    if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+        obj["id"] = Value::String(id.to_string());
+    }
+    if let Some(enc) = encrypted {
+        obj["encrypted_content"] = Value::String(enc.to_string());
+    }
+    Some(obj)
+}
+
+/// Extract readable summary text from a Responses API `reasoning` item's `summary` array.
+pub(crate) fn extract_responses_reasoning_summary(item: &Value) -> String {
+    let mut out = String::new();
+    if let Some(arr) = item["summary"].as_array() {
+        for part in arr {
+            if let Some(t) = part["text"].as_str().filter(|s| !s.is_empty()) {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+    }
+    out
+}
+
+/// Incremental parser for OpenAI Responses API (`/v1/responses`) SSE frames.
+///
+/// Captures streaming text, reasoning summaries, encrypted reasoning items (serialized into
+/// `reasoning_signature` for lossless multi-step replay), function calls (with immediate
+/// `StreamDelta::ToolCallReady` dispatch), and prompt cache hit / token usage statistics.
+#[derive(Debug, Default)]
+pub struct ResponsesSseAccumulator {
+    model: String,
+    content: String,
+    reasoning: String,
+    reasoning_items: Vec<Value>,
+    seen_reasoning_ids: HashSet<String>,
+    tool_calls: BTreeMap<usize, PartialToolCall>,
+    item_id_to_index: HashMap<String, usize>,
+    next_fallback_index: usize,
+    emitted_ready: HashSet<usize>,
+    prompt_cache_hit_tokens: Option<u32>,
+    usage: Option<TokenUsage>,
+    finish_reason: Option<String>,
+}
+
+impl ResponsesSseAccumulator {
+    pub fn new(default_model: impl Into<String>) -> Self {
+        Self {
+            model: default_model.into(),
+            ..Self::default()
+        }
+    }
+
+    fn resolve_tool_index(&mut self, output_index: Option<usize>, item_id: Option<&str>) -> usize {
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            if let Some(&idx) = self.item_id_to_index.get(id) {
+                return idx;
+            }
+            let idx = output_index.unwrap_or_else(|| {
+                let i = self.next_fallback_index;
+                self.next_fallback_index += 1;
+                i
+            });
+            self.item_id_to_index.insert(id.to_string(), idx);
+            if idx >= self.next_fallback_index {
+                self.next_fallback_index = idx + 1;
+            }
+            return idx;
+        }
+        let idx = output_index.unwrap_or_else(|| {
+            let i = self.next_fallback_index;
+            self.next_fallback_index += 1;
+            i
+        });
+        if idx >= self.next_fallback_index {
+            self.next_fallback_index = idx + 1;
+        }
+        idx
+    }
+
+    fn record_reasoning_item(&mut self, item: &Value) {
+        if let Some(norm) = normalize_responses_reasoning_item(item) {
+            if let Some(id) = norm["id"].as_str() {
+                if !self.seen_reasoning_ids.insert(id.to_string()) {
+                    return;
+                }
+            }
+            self.reasoning_items.push(norm);
+        }
+        if self.reasoning.is_empty() {
+            let sum = extract_responses_reasoning_summary(item);
+            if !sum.is_empty() {
+                self.reasoning = sum;
+            }
+        }
+    }
+
+    pub fn feed_sse_line(&mut self, line: &str) -> Result<Vec<StreamDelta>, LlmError> {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with(':')
+            || trimmed.starts_with("event:")
+            || trimmed.starts_with("id:")
+        {
+            return Ok(Vec::new());
+        }
+        let Some(data) = trimmed.strip_prefix("data:").map(str::trim) else {
+            return Ok(Vec::new());
+        };
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(Vec::new());
+        }
+
+        let event: Value =
+            serde_json::from_str(data).map_err(|e| LlmError::Malformed(e.to_string()))?;
+        let mut deltas = Vec::new();
+
+        match event["type"].as_str() {
+            Some("response.created" | "response.in_progress") => {
+                if let Some(m) = event["response"]["model"].as_str()
+                    && !m.is_empty()
+                {
+                    self.model = m.to_string();
+                }
+            }
+            Some("response.output_text.delta") => {
+                if let Some(delta) = event["delta"].as_str()
+                    && !delta.is_empty()
+                {
+                    self.content.push_str(delta);
+                    deltas.push(StreamDelta::Content(delta.to_string()));
+                }
+            }
+            Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
+                if let Some(delta) = event["delta"].as_str()
+                    && !delta.is_empty()
+                {
+                    self.reasoning.push_str(delta);
+                    deltas.push(StreamDelta::Reasoning(delta.to_string()));
+                }
+            }
+            Some("response.output_item.added") => {
+                let item = &event["item"];
+                if item["type"].as_str() == Some("function_call") {
+                    let out_idx = event["output_index"].as_u64().map(|n| n as usize);
+                    let item_id = item["id"].as_str();
+                    let idx = self.resolve_tool_index(out_idx, item_id);
+                    let entry = self.tool_calls.entry(idx).or_default();
+                    if let Some(cid) = item["call_id"]
+                        .as_str()
+                        .or(item_id)
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry.id = cid.to_string();
+                    }
+                    if let Some(name) = item["name"].as_str().filter(|s| !s.is_empty()) {
+                        entry.name = name.to_string();
+                    }
+                    if let Some(args) = item["arguments"].as_str().filter(|s| !s.is_empty()) {
+                        entry.arguments.push_str(args);
+                    }
+                }
+            }
+            Some("response.function_call_arguments.delta") => {
+                if let Some(delta) = event["delta"].as_str()
+                    && !delta.is_empty()
+                {
+                    let out_idx = event["output_index"].as_u64().map(|n| n as usize);
+                    let item_id = event["item_id"].as_str();
+                    let idx = self.resolve_tool_index(out_idx, item_id);
+                    let entry = self.tool_calls.entry(idx).or_default();
+                    entry.arguments.push_str(delta);
+                }
+            }
+            Some("response.function_call_arguments.done") => {
+                let out_idx = event["output_index"].as_u64().map(|n| n as usize);
+                let item_id = event["item_id"].as_str();
+                let idx = self.resolve_tool_index(out_idx, item_id);
+                let entry = self.tool_calls.entry(idx).or_default();
+                if entry.arguments.is_empty()
+                    && let Some(args) = event["arguments"].as_str()
+                {
+                    entry.arguments = args.to_string();
+                }
+                if entry.name.is_empty()
+                    && let Some(name) = event["name"].as_str()
+                {
+                    entry.name = name.to_string();
+                }
+                if !self.emitted_ready.contains(&idx)
+                    && let Some(call) = build_ready_tool_call(entry, "call")
+                {
+                    self.emitted_ready.insert(idx);
+                    deltas.push(StreamDelta::ToolCallReady(call));
+                }
+            }
+            Some("response.output_item.done") => {
+                let item = &event["item"];
+                match item["type"].as_str() {
+                    Some("function_call") => {
+                        let out_idx = event["output_index"].as_u64().map(|n| n as usize);
+                        let item_id = item["id"].as_str();
+                        let idx = self.resolve_tool_index(out_idx, item_id);
+                        let entry = self.tool_calls.entry(idx).or_default();
+                        if let Some(cid) = item["call_id"]
+                            .as_str()
+                            .or(item_id)
+                            .filter(|s| !s.is_empty())
+                        {
+                            entry.id = cid.to_string();
+                        }
+                        if let Some(name) = item["name"].as_str().filter(|s| !s.is_empty()) {
+                            entry.name = name.to_string();
+                        }
+                        if let Some(args) = item["arguments"].as_str()
+                            && (entry.arguments.is_empty() || args.len() > entry.arguments.len())
+                        {
+                            entry.arguments = args.to_string();
+                        }
+                        if !self.emitted_ready.contains(&idx)
+                            && let Some(call) = build_ready_tool_call(entry, "call")
+                        {
+                            self.emitted_ready.insert(idx);
+                            deltas.push(StreamDelta::ToolCallReady(call));
+                        }
+                    }
+                    Some("reasoning") => {
+                        self.record_reasoning_item(item);
+                    }
+                    Some("message") => {
+                        if self.content.is_empty()
+                            && let Some(parts) = item["content"].as_array()
+                        {
+                            for part in parts {
+                                if let Some(t) = part["text"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    self.content.push_str(t);
+                                    deltas.push(StreamDelta::Content(t.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("response.completed" | "response.incomplete") => {
+                let resp = &event["response"];
+                if let Some(m) = resp["model"].as_str()
+                    && !m.is_empty()
+                {
+                    self.model = m.to_string();
+                }
+                if let Some(st) = resp["status"].as_str() {
+                    self.finish_reason = Some(st.to_string());
+                }
+                if let Some(arr) = resp["output"].as_array() {
+                    for (pos, item) in arr.iter().enumerate() {
+                        match item["type"].as_str() {
+                            Some("reasoning") => self.record_reasoning_item(item),
+                            Some("function_call") => {
+                                let item_id = item["id"].as_str();
+                                let idx = self.resolve_tool_index(Some(pos), item_id);
+                                let entry = self.tool_calls.entry(idx).or_default();
+                                if entry.id.is_empty()
+                                    && let Some(cid) = item["call_id"].as_str().or(item_id)
+                                {
+                                    entry.id = cid.to_string();
+                                }
+                                if entry.name.is_empty()
+                                    && let Some(name) = item["name"].as_str()
+                                {
+                                    entry.name = name.to_string();
+                                }
+                                if entry.arguments.is_empty()
+                                    && let Some(args) = item["arguments"].as_str()
+                                {
+                                    entry.arguments = args.to_string();
+                                }
+                            }
+                            Some("message") if self.content.is_empty() => {
+                                if let Some(parts) = item["content"].as_array() {
+                                    for part in parts {
+                                        if let Some(t) = part["text"].as_str()
+                                            && !t.is_empty()
+                                        {
+                                            self.content.push_str(t);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(hit) = extract_openai_cache_hit_tokens(&resp["usage"]) {
+                    let hit_u32 = hit as u32;
+                    self.prompt_cache_hit_tokens = Some(hit_u32);
+                    deltas.push(StreamDelta::CacheHitTokens(hit_u32));
+                }
+                if let Some(usage) = parse_openai_usage(&resp["usage"]) {
+                    self.usage = Some(usage);
+                    deltas.push(StreamDelta::Usage(usage));
+                }
+            }
+            Some("response.failed" | "error") => {
+                let msg = event["response"]["error"]["message"]
+                    .as_str()
+                    .or_else(|| event["error"]["message"].as_str())
+                    .or_else(|| event["message"].as_str())
+                    .unwrap_or("OpenAI Responses stream error")
+                    .to_string();
+                return Err(LlmError::Api {
+                    status: 500,
+                    body: msg,
+                });
+            }
+            _ => {}
+        }
+
+        Ok(deltas)
+    }
+
+    pub fn finish(self) -> InferenceResponse {
+        let reasoning_sig = if self.reasoning_items.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&self.reasoning_items).ok()
+        };
+        assemble_response(
+            self.model,
+            self.content,
+            self.reasoning,
+            reasoning_sig,
+            self.tool_calls,
+            "call",
             self.prompt_cache_hit_tokens,
             self.usage,
             self.finish_reason,

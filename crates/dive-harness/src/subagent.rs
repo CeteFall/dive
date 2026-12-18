@@ -171,7 +171,12 @@ impl SubagentRegistry {
 
     /// Atomically collects one-shot completion notices for background subagents that finished
     /// since the last check (and were not already collected via `subagent_output`).
+    ///
+    /// Includes an inline preview of the subagent's result (up to 1,600 chars) so the parent
+    /// agent does not need to spend an extra round-trip polling `subagent_output` for routine
+    /// completions.
     pub fn take_completed_notices(&self) -> Vec<String> {
+        const MAX_INLINE_PREVIEW_CHARS: usize = 1_600;
         let mut notices = Vec::new();
         for item in self.list() {
             if !item.background {
@@ -182,21 +187,46 @@ impl SubagentRegistry {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or(SubagentState::Running);
-            let status_text = match st {
+            let body = match st {
                 SubagentState::Running => continue,
-                SubagentState::Completed { elapsed_secs, .. } => {
+                SubagentState::Completed {
+                    output,
+                    elapsed_secs,
+                } => {
                     let steps = item.steps_seen.load(Ordering::Relaxed);
-                    format!("completed ({elapsed_secs:.1}s, {steps} steps)")
+                    let trimmed = output.trim();
+                    if trimmed.is_empty() {
+                        format!(
+                            "{} ({}) completed ({elapsed_secs:.1}s, {steps} steps, empty output)",
+                            item.id, item.mode
+                        )
+                    } else if trimmed.chars().count() <= MAX_INLINE_PREVIEW_CHARS {
+                        format!(
+                            "{} ({}) completed ({elapsed_secs:.1}s, {steps} steps; complete output below — no need to call `subagent_output`):\n{trimmed}",
+                            item.id, item.mode
+                        )
+                    } else {
+                        let preview: String =
+                            trimmed.chars().take(MAX_INLINE_PREVIEW_CHARS).collect();
+                        format!(
+                            "{} ({}) completed ({elapsed_secs:.1}s, {steps} steps; preview below — call `subagent_output` only if you need the remainder):\n{preview}\n...[truncated]",
+                            item.id, item.mode
+                        )
+                    }
                 }
-                SubagentState::Failed { elapsed_secs, .. } => {
-                    format!("failed ({elapsed_secs:.1}s)")
+                SubagentState::Failed {
+                    error,
+                    elapsed_secs,
+                } => {
+                    let preview: String = error.trim().chars().take(400).collect();
+                    format!(
+                        "{} ({}) failed ({elapsed_secs:.1}s): {preview}",
+                        item.id, item.mode
+                    )
                 }
             };
             if !item.notified_done.swap(true, Ordering::AcqRel) {
-                notices.push(format!(
-                    "{} ({}) {status_text} — call `subagent_output` to collect",
-                    item.id, item.mode
-                ));
+                notices.push(body);
             }
         }
         notices
@@ -957,5 +987,55 @@ impl Tool for SubagentOutputTool {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_notice_inlines_result_preview_once_and_cancels_on_cancel_all() {
+        let reg = SubagentRegistry::new();
+        let entry = Arc::new(SubagentEntry {
+            id: "sub-1".into(),
+            mode: "workspace".into(),
+            background: true,
+            task_preview: "build module".into(),
+            started_at: Instant::now(),
+            steps_seen: Arc::new(AtomicUsize::new(3)),
+            out_tokens: Arc::new(AtomicU64::new(420)),
+            cancel: CancelSignal::new(),
+            done: Arc::new(Notify::new()),
+            state: Arc::new(Mutex::new(SubagentState::Completed {
+                output: "Implemented src/net.rs cleanly.".into(),
+                elapsed_secs: 12.4,
+            })),
+            notified_done: AtomicBool::new(false),
+        });
+        let running = Arc::new(SubagentEntry {
+            id: "sub-2".into(),
+            mode: "workspace".into(),
+            background: true,
+            task_preview: "long task".into(),
+            started_at: Instant::now(),
+            steps_seen: Arc::new(AtomicUsize::new(1)),
+            out_tokens: Arc::new(AtomicU64::new(10)),
+            cancel: CancelSignal::new(),
+            done: Arc::new(Notify::new()),
+            state: Arc::new(Mutex::new(SubagentState::Running)),
+            notified_done: AtomicBool::new(false),
+        });
+        reg.insert(entry);
+        reg.insert(running.clone());
+
+        let first = reg.take_completed_notices();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("Implemented src/net.rs cleanly."));
+        assert!(first[0].contains("no need to call `subagent_output`"));
+        assert!(reg.take_completed_notices().is_empty());
+
+        reg.cancel_all();
+        assert!(running.cancel.is_cancelled());
     }
 }

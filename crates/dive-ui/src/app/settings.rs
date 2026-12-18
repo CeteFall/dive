@@ -1546,6 +1546,13 @@ impl DiveApp {
                                                 theme.accent,
                                             ))
                                         })
+                                        .when(p.protocol == ProviderProtocol::OpenAiResponses, |el| {
+                                            el.child(badge(
+                                                "Responses API",
+                                                theme.accent_surface,
+                                                theme.accent,
+                                            ))
+                                        })
                                         .when(p.protocol == ProviderProtocol::Anthropic, |el| {
                                             el.child(badge(
                                                 "Anthropic API",

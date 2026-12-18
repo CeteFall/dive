@@ -394,6 +394,7 @@ struct TrackedAcpTool {
     title: String,
     started_at: std::time::Instant,
     completed: bool,
+    accumulated_output: String,
 }
 
 /// Stateful translator that converts a stream of ACP [`acp::SessionUpdate`]s from an external
@@ -487,6 +488,10 @@ impl AcpTurnTranslator {
                         title: tc.title.clone(),
                         started_at: std::time::Instant::now(),
                         completed: false,
+                        accumulated_output: format_tool_call_output(
+                            &tc.content,
+                            tc.raw_output.as_ref(),
+                        ),
                     },
                 );
                 chunks.push(TurnStreamChunk::ToolInvoked(call.clone()));
@@ -567,6 +572,7 @@ impl AcpTurnTranslator {
                             title: title.clone(),
                             started_at: std::time::Instant::now(),
                             completed: false,
+                            accumulated_output: String::new(),
                         },
                     );
                     chunks.push(TurnStreamChunk::ToolInvoked(call.clone()));
@@ -593,8 +599,23 @@ impl AcpTurnTranslator {
                     }
                 }
 
+                if let Some(tracked) = self.tools.get_mut(&id) {
+                    let delta_out = format_tool_call_output(
+                        upd.fields.content.as_deref().unwrap_or(&[]),
+                        upd.fields.raw_output.as_ref(),
+                    );
+                    if !delta_out.is_empty() {
+                        if !tracked.accumulated_output.is_empty()
+                            && !tracked.accumulated_output.ends_with('\n')
+                        {
+                            tracked.accumulated_output.push('\n');
+                        }
+                        tracked.accumulated_output.push_str(&delta_out);
+                    }
+                }
+
                 if is_terminal {
-                    let (name, duration_ms, already_completed) =
+                    let (name, duration_ms, already_completed, fallback_output) =
                         if let Some(tracked) = self.tools.get_mut(&id) {
                             let done = tracked.completed;
                             tracked.completed = true;
@@ -602,15 +623,21 @@ impl AcpTurnTranslator {
                                 tracked.name.clone(),
                                 tracked.started_at.elapsed().as_millis() as u64,
                                 done,
+                                std::mem::take(&mut tracked.accumulated_output),
                             )
                         } else {
-                            ("tool".to_string(), 0, false)
+                            ("tool".to_string(), 0, false, String::new())
                         };
                     if !already_completed {
-                        let output = format_tool_call_output(
+                        let direct_output = format_tool_call_output(
                             upd.fields.content.as_deref().unwrap_or(&[]),
                             upd.fields.raw_output.as_ref(),
                         );
+                        let output = if !direct_output.is_empty() {
+                            direct_output
+                        } else {
+                            fallback_output
+                        };
                         let is_error =
                             matches!(upd.fields.status, Some(acp::ToolCallStatus::Failed));
                         let result = ToolResult {
@@ -820,8 +847,22 @@ fn format_tool_call_output(content: &[acp::ToolCallContent], raw_output: Option<
         if let Some(s) = raw.as_str() {
             return s.to_string();
         }
-        if let Some(s) = raw.get("output").and_then(Value::as_str) {
-            return s.to_string();
+        for key in ["formatted_output", "aggregated_output", "output", "text"] {
+            if let Some(s) = raw.get(key).and_then(Value::as_str)
+                && !s.is_empty()
+            {
+                return s.to_string();
+            }
+        }
+        let stdout = raw.get("stdout").and_then(Value::as_str).unwrap_or("");
+        let stderr = raw.get("stderr").and_then(Value::as_str).unwrap_or("");
+        if !stdout.is_empty() || !stderr.is_empty() {
+            return match (stdout.is_empty(), stderr.is_empty()) {
+                (false, true) => stdout.to_string(),
+                (true, false) => stderr.to_string(),
+                (false, false) => format!("{stdout}\n{stderr}"),
+                (true, true) => String::new(),
+            };
         }
         if let Ok(pretty) = serde_json::to_string_pretty(raw) {
             return pretty;

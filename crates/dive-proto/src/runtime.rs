@@ -92,6 +92,8 @@ pub enum ProviderProtocol {
     /// Moonshot, Zhipu, Qwen DashScope, SiliconFlow, Ollama, LM Studio, vLLM, and custom gateways.
     #[default]
     OpenAiCompatible,
+    /// OpenAI Responses API (`/responses`, Bearer auth, encrypted reasoning replay, `prompt_cache_key`).
+    OpenAiResponses,
     /// Anthropic Messages API (`/messages`, `x-api-key` + `anthropic-version` headers).
     Anthropic,
     /// Agent Client Protocol (ACP v1) over stdio JSON-RPC 2.0.
@@ -103,6 +105,7 @@ impl ProviderProtocol {
     pub fn label(self) -> &'static str {
         match self {
             ProviderProtocol::OpenAiCompatible => "OpenAI Compatible",
+            ProviderProtocol::OpenAiResponses => "OpenAI Responses",
             ProviderProtocol::Anthropic => "Anthropic Messages",
             ProviderProtocol::Acp => "ACP Agent",
         }
@@ -111,6 +114,7 @@ impl ProviderProtocol {
     pub fn short_label(self) -> &'static str {
         match self {
             ProviderProtocol::OpenAiCompatible => "OpenAI API",
+            ProviderProtocol::OpenAiResponses => "Responses API",
             ProviderProtocol::Anthropic => "Anthropic API",
             ProviderProtocol::Acp => "ACP",
         }
@@ -120,6 +124,9 @@ impl ProviderProtocol {
         match self {
             ProviderProtocol::OpenAiCompatible => {
                 "POST /chat/completions with Bearer auth (DeepSeek, OpenAI, OpenRouter, Ollama, vLLM, etc.)."
+            }
+            ProviderProtocol::OpenAiResponses => {
+                "POST /responses with Bearer auth, encrypted reasoning replay, prompt_cache_key, and native streaming."
             }
             ProviderProtocol::Anthropic => {
                 "POST /messages with x-api-key header and native extended thinking blocks."
@@ -134,8 +141,13 @@ impl ProviderProtocol {
         matches!(self, ProviderProtocol::Acp)
     }
 
-    pub const ALL: [ProviderProtocol; 3] = [
+    pub fn is_responses(self) -> bool {
+        matches!(self, ProviderProtocol::OpenAiResponses)
+    }
+
+    pub const ALL: [ProviderProtocol; 4] = [
         ProviderProtocol::OpenAiCompatible,
+        ProviderProtocol::OpenAiResponses,
         ProviderProtocol::Anthropic,
         ProviderProtocol::Acp,
     ];
