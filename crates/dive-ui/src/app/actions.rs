@@ -1324,6 +1324,12 @@ impl DiveApp {
 
     pub(super) fn refresh_from_daemon(&mut self, cx: &mut Context<Self>) {
         let req_env_id = self.active_env_id.clone();
+        // Avoid piling up overlapping background polls on a slow remote server unless we are
+        // actively loading a newly clicked thread's events.
+        let already_syncing = !self.syncing_envs.insert(req_env_id.clone());
+        if already_syncing && self.loading_thread.is_none() {
+            return;
+        }
         let env_cfg = self.active_env().clone();
         let hint = self
             .env_states
@@ -1373,6 +1379,7 @@ impl DiveApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
+                app.syncing_envs.remove(&req_env_id);
                 match snap {
                     Ok((
                         route_id,

@@ -279,6 +279,9 @@ impl DiveApp {
         let Some(env_cfg) = self.env_store.get(&env_id).cloned() else {
             return;
         };
+        if !self.syncing_envs.insert(env_id.clone()) {
+            return;
+        }
         let hint = {
             let st = self.env_states.entry(env_id.clone()).or_default();
             if !st.status.is_connected() {
@@ -306,6 +309,7 @@ impl DiveApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
+                app.syncing_envs.remove(&env_id);
                 match res {
                     Ok((route_id, rtt_ms, resps)) => {
                         let mut it = resps.into_iter();
@@ -371,6 +375,7 @@ impl DiveApp {
                             }
                         }
                         if threads_updated {
+                            app.initial_sync_done = true;
                             app.rebuild_unified_threads();
                         }
                     }

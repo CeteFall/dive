@@ -1012,7 +1012,7 @@ impl DiveApp {
         let skel_alpha = 0.35 + 0.35 * (self.anim_epoch.elapsed().as_secs_f32() * 3.8).sin().abs();
         let mut threads_col = div().min_h_full().w_full().flex().flex_col().gap_0p5();
 
-        if !self.initial_sync_done {
+        if !self.initial_sync_done && self.threads.is_empty() {
             for (i, w) in [(0, 148.0), (1, 184.0), (2, 126.0)] {
                 threads_col = threads_col.child(
                     div()

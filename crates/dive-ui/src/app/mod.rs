@@ -156,6 +156,7 @@ pub struct DiveApp {
     editing_remote_env_id: Option<String>,
     adding_route_kind: RouteKindChoice,
     probing_env_routes: HashSet<String>,
+    syncing_envs: HashSet<String>,
     remote_project_modal_open: bool,
     remote_project_target_env_id: Option<String>,
     bg_env_sync_tick: u64,
@@ -727,6 +728,7 @@ impl DiveApp {
             editing_remote_env_id: None,
             adding_route_kind: RouteKindChoice::Tcp,
             probing_env_routes: HashSet::new(),
+            syncing_envs: HashSet::new(),
             remote_project_modal_open: false,
             remote_project_target_env_id: None,
             bg_env_sync_tick: 0,
@@ -897,6 +899,12 @@ impl DiveApp {
         app.sync_appearance(cx);
         app.ensure_anim_loop(cx);
         app.start_sync_loop(cx);
+        // Kick off local daemon immediately if not already listening so Local sessions appear ASAP,
+        // in parallel with all remote servers.
+        if !app.ipc.is_socket_ready() {
+            app.auto_start_attempted = true;
+            app.start_local_daemon(cx);
+        }
         app.refresh_from_daemon(cx);
         app.sync_all_other_environments(cx);
         app.refresh_workspace_info(cx);

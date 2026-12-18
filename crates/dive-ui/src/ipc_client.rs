@@ -203,7 +203,7 @@ impl SshTunnelManager {
                     "SSH tunnel to {target} timed out"
                 )));
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -315,12 +315,16 @@ impl IpcClient {
         let mut errors: Vec<String> = Vec::new();
         for route in candidates {
             let started = Instant::now();
+            let route_connect_timeout = match route.kind {
+                RouteKind::Tcp { .. } => Duration::from_millis(1200),
+                _ => Duration::from_secs(4),
+            };
             match self.call_route_batch(
                 &env.id,
                 route,
                 env.auth_token.as_deref(),
                 requests,
-                Duration::from_secs(4),
+                route_connect_timeout,
                 Duration::from_secs(60),
                 tunnels,
             ) {
