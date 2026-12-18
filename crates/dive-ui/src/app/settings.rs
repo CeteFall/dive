@@ -401,6 +401,12 @@ impl DiveApp {
                             }),
                     ),
             )
+            .when(self.env_dialog_open, |el| {
+                el.child(self.render_env_dialog_overlay(cx))
+            })
+            .when_some(self.env_row_menu.clone(), |el, (env_id, x, y)| {
+                el.child(self.render_env_row_menu_overlay(env_id, x, y, cx))
+            })
     }
 
     fn render_settings_general(&self, cx: &mut Context<Self>) -> impl IntoElement {

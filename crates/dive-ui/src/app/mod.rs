@@ -146,6 +146,10 @@ pub struct DiveApp {
     env_switcher_open: bool,
     env_switcher_opened_at: Option<Instant>,
     connect_server_mode: ConnectServerMode,
+    env_dialog_open: bool,
+    adding_route_for_env_id: Option<String>,
+    expanded_env_routes: HashSet<String>,
+    env_row_menu: Option<(String, f32, f32)>,
     ssh_setup_force_reinstall: bool,
     ssh_setup_running: bool,
     ssh_setup_progress: Option<SshSetupProgress>,
@@ -416,11 +420,7 @@ impl DiveApp {
         let acp_args_input =
             cx.new(|cx| TextInput::new("Optional args (e.g. acp or -y @agentclientprotocol/codex-acp)", cx));
         let env_pair_uri_input = cx.new(|cx| {
-            TextInput::new(
-                "Paste dive-env://... pairing URI or direct host:7420 (no SSH)",
-                cx,
-            )
-            .compact()
+            TextInput::new("dive-env://… or host:7420", cx).compact()
         });
         let ssh_target_input = cx.new(|cx| {
             TextInput::new(
@@ -718,6 +718,10 @@ impl DiveApp {
             env_switcher_open: false,
             env_switcher_opened_at: None,
             connect_server_mode: ConnectServerMode::SshAutoSetup,
+            env_dialog_open: false,
+            adding_route_for_env_id: None,
+            expanded_env_routes: HashSet::new(),
+            env_row_menu: None,
             ssh_setup_force_reinstall: false,
             ssh_setup_running: false,
             ssh_setup_progress: None,

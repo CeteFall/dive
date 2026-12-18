@@ -919,13 +919,15 @@ impl WhaleDaemon {
             }
         }
 
-        routes.push(EnvironmentRoute::ocean_p2p(
-            "ocean-p2p",
-            "Ocean P2P",
-            profile.whale_id.clone(),
-            islands,
-            next_prio,
-        ));
+        if !islands.is_empty() || routes.is_empty() {
+            routes.push(EnvironmentRoute::ocean_p2p(
+                "ocean-p2p",
+                "Ocean P2P",
+                profile.whale_id.clone(),
+                islands,
+                next_prio,
+            ));
+        }
 
         EnvironmentPairingBundle {
             name: profile.display_name,
@@ -1790,7 +1792,11 @@ mod tests {
             LocalIpcResponse::RemotePairingInfo(bundle) => {
                 assert_eq!(bundle.name, "remote-gpu-box");
                 assert_eq!(bundle.auth_token.as_deref(), Some(token.as_str()));
-                assert!(bundle.routes.len() >= 2);
+                assert_eq!(bundle.routes.len(), 1);
+                assert!(matches!(
+                    bundle.routes[0].kind,
+                    dive_proto::RouteKind::Tcp { .. }
+                ));
                 let uri = bundle.encode_uri().unwrap();
                 let decoded = EnvironmentPairingBundle::decode_uri(&uri).unwrap();
                 assert_eq!(decoded.name, "remote-gpu-box");

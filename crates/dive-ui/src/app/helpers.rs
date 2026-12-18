@@ -57,18 +57,23 @@ impl SettingsTab {
 pub enum ConnectServerMode {
     #[default]
     SshAutoSetup,
-    PairUri,
-    Manual,
+    RemoteLink,
 }
 
 impl ConnectServerMode {
-    pub const ALL: [Self; 3] = [Self::SshAutoSetup, Self::PairUri, Self::Manual];
+    pub const ALL: [Self; 2] = [Self::SshAutoSetup, Self::RemoteLink];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::SshAutoSetup => "SSH (Auto-Setup)",
-            Self::PairUri => "Pair URI",
-            Self::Manual => "Manual",
+            Self::SshAutoSetup => "SSH",
+            Self::RemoteLink => "Remote link",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::SshAutoSetup => "Use local SSH config & keys. Sets up Dive automatically.",
+            Self::RemoteLink => "Enter a server address or dive-env:// pairing link.",
         }
     }
 }

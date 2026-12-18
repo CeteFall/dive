@@ -316,6 +316,12 @@ impl DiveApp {
         if tab != Some(SettingsTab::Appearance) {
             self.open_font_picker = None;
         }
+        self.env_row_menu = None;
+        if tab != Some(SettingsTab::Environments) {
+            self.env_dialog_open = false;
+            self.adding_route_for_env_id = None;
+            self.editing_remote_env_id = None;
+        }
         if tab.is_some() && !was_open {
             self.modal_opened_at = Some(Instant::now());
             self.settings_target_env_id = self.active_env_id.clone();
@@ -951,6 +957,16 @@ impl DiveApp {
         }
         if self.open_font_picker.is_some() {
             self.close_font_picker_and_revert(w, cx);
+            return;
+        }
+        if self.env_row_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.env_dialog_open {
+            if !self.ssh_setup_running {
+                self.close_env_dialog(cx);
+            }
             return;
         }
         if self.text_selection.has_selection() {

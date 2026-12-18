@@ -1,6 +1,4 @@
-use dive_proto::{
-    DEFAULT_REMOTE_PORT, EnvironmentPairingBundle, EnvironmentRoute, normalize_tcp_address,
-};
+use dive_proto::{DEFAULT_REMOTE_PORT, EnvironmentPairingBundle, EnvironmentRoute};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -593,7 +591,7 @@ exit 1
     on_progress(SshSetupProgress {
         step: 4,
         total_steps: 4,
-        message: "Registering discovered routes & SSH tunnel…".into(),
+        message: "Finalizing SSH tunnel connection…".into(),
         detail: Some(format!("{server_name} · {target} → :{port}")),
     });
 
@@ -602,23 +600,17 @@ exit 1
         bundle.name = server_name;
     }
 
-    // If the SSH target itself looks like a direct host/IP not yet in routes, include it too?
-    // Keep remote-discovered LAN/Tailscale TCP routes + guaranteed SSH Tunnel + Ocean P2P.
+    // Only register the explicit SSH Tunnel route the user requested — never auto-inject
+    // unrequested LAN IPs or Ocean P2P routes. Users can explicitly add alternate routes later.
     let ssh_route = EnvironmentRoute::ssh_tunnel(
         "ssh-tunnel",
-        "SSH Tunnel",
+        "SSH",
         target.clone(),
         port,
         identity.map(ToString::to_string),
         0,
     );
-
-    // Ensure normalized addresses on any TCP routes.
-    for r in &mut bundle.routes {
-        if let dive_proto::RouteKind::Tcp { address } = &mut r.kind {
-            *address = normalize_tcp_address(address);
-        }
-    }
+    bundle.routes = vec![ssh_route.clone()];
 
     Ok(SshSetupResult {
         bundle,

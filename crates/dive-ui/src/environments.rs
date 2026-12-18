@@ -245,29 +245,16 @@ impl EnvironmentStore {
         })
     }
 
-    /// Import the result of SSH Auto-Setup, combining discovered direct TCP routes (LAN / Tailscale),
-    /// the guaranteed SSH Tunnel route, and Ocean P2P into a single multi-route environment.
+    /// Import the result of SSH Auto-Setup. Strictly registers ONLY the explicit SSH route the
+    /// user connected with (matching T3 Code's explicit route model — never auto-injecting
+    /// unrequested LAN IPs or Ocean P2P routes).
     pub fn import_ssh_setup(
         &mut self,
-        mut bundle: EnvironmentPairingBundle,
+        bundle: EnvironmentPairingBundle,
         ssh_route: EnvironmentRoute,
     ) -> String {
-        // Order routes: TCP routes (LAN/Tailscale) -> SSH Tunnel -> Ocean P2P.
-        let mut tcp_routes = Vec::new();
-        let mut p2p_routes = Vec::new();
-        for r in bundle.routes.drain(..) {
-            match r.kind {
-                dive_proto::RouteKind::OceanP2p { .. } => p2p_routes.push(r),
-                _ => tcp_routes.push(r),
-            }
-        }
-        let mut combined = Vec::with_capacity(tcp_routes.len() + 1 + p2p_routes.len());
-        combined.extend(tcp_routes);
-        combined.push(ssh_route.clone());
-        combined.extend(p2p_routes);
-        bundle.routes = combined;
-
-        // If an environment already matches by SSH target (when whale_id wasn't known yet), merge into it.
+        // If an environment already matches by whale_id or SSH target, update credentials and
+        // ensure only this explicit SSH route is present (without injecting extra routes).
         if let Some(existing) = self.environments.iter_mut().find(|e| {
             !e.is_local
                 && ((bundle.whale_id.is_some() && e.whale_id == bundle.whale_id)
@@ -282,15 +269,13 @@ impl EnvironmentStore {
             if let Some(tok) = bundle.auth_token.filter(|t| !t.trim().is_empty()) {
                 existing.auth_token = Some(tok);
             }
-            for incoming in bundle.routes {
-                if !existing.routes.iter().any(|r| r.kind == incoming.kind) {
-                    let existing_rids: Vec<String> =
-                        existing.routes.iter().map(|r| r.id.clone()).collect();
-                    let mut route = incoming;
-                    route.id = slugify_unique(&route.label, &existing_rids, "route");
-                    route.priority = existing.routes.len() as u32;
-                    existing.routes.push(route);
-                }
+            if !existing.routes.iter().any(|r| r.kind == ssh_route.kind) {
+                let existing_rids: Vec<String> =
+                    existing.routes.iter().map(|r| r.id.clone()).collect();
+                let mut route = ssh_route;
+                route.id = slugify_unique(&route.label, &existing_rids, "route");
+                route.priority = existing.routes.len() as u32;
+                existing.routes.push(route);
             }
             normalize_route_priorities(&mut existing.routes);
             existing.auto_connect = true;
@@ -299,7 +284,21 @@ impl EnvironmentStore {
             return id;
         }
 
-        self.import_pairing_bundle(bundle)
+        let name = if bundle.name.trim().is_empty() {
+            "Remote Server".to_string()
+        } else {
+            bundle.name.trim().to_string()
+        };
+        self.upsert_remote(EnvironmentConfig {
+            id: String::new(),
+            name,
+            is_local: false,
+            whale_id: bundle.whale_id,
+            auth_token: bundle.auth_token.filter(|t| !t.trim().is_empty()),
+            routes: vec![ssh_route],
+            preferred_route_id: None,
+            auto_connect: true,
+        })
     }
 
     pub fn remove_remote(&mut self, id: &str) -> bool {
@@ -351,24 +350,6 @@ impl EnvironmentStore {
             env.preferred_route_id = None;
         }
         normalize_route_priorities(&mut env.routes);
-        self.save();
-        true
-    }
-
-    pub fn toggle_route_enabled(&mut self, env_id: &str, route_id: &str) -> bool {
-        let Some(env) = self.get_mut(env_id) else {
-            return false;
-        };
-        if env.is_local {
-            return false;
-        }
-        let Some(route) = env.routes.iter_mut().find(|r| r.id == route_id) else {
-            return false;
-        };
-        route.enabled = !route.enabled;
-        if !route.enabled && env.preferred_route_id.as_deref() == Some(route_id) {
-            env.preferred_route_id = None;
-        }
         self.save();
         true
     }
@@ -512,6 +493,36 @@ mod tests {
         assert_eq!(env.routes.len(), 3);
         assert_eq!(env.preferred_route_id.as_deref(), Some(ssh_id.as_str()));
         assert!(matches!(env.routes[1].kind, RouteKind::SshTunnel { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_ssh_setup_registers_only_explicit_ssh_route() {
+        let dir = std::env::temp_dir().join(format!("dive-ssh-only-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = EnvironmentStore::load(&dir);
+
+        let bundle = EnvironmentPairingBundle {
+            name: "dev-cpu".into(),
+            whale_id: None,
+            auth_token: Some("tok-secret".into()),
+            routes: vec![
+                EnvironmentRoute::tcp("lan", "LAN", "10.219.64.157:7420", 0),
+                EnvironmentRoute::ocean_p2p(
+                    "p2p",
+                    "Ocean P2P",
+                    dive_proto::WhaleId("a".repeat(64)),
+                    vec![],
+                    1,
+                ),
+            ],
+        };
+        let ssh_route = EnvironmentRoute::ssh_tunnel("ssh-tunnel", "SSH", "dev-cpu", 7420, None, 0);
+        let id = store.import_ssh_setup(bundle, ssh_route);
+        let env = store.get(&id).unwrap();
+        assert_eq!(env.routes.len(), 1);
+        assert!(matches!(env.routes[0].kind, RouteKind::SshTunnel { .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -560,19 +560,55 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         self.connect_server_mode = mode;
-        self.editing_remote_env_id = None;
         self.ssh_setup_error = None;
         match mode {
             ConnectServerMode::SshAutoSetup => {
                 w.focus(&self.ssh_target_input.focus_handle(cx), cx);
             }
-            ConnectServerMode::PairUri => {
+            ConnectServerMode::RemoteLink => {
                 w.focus(&self.env_pair_uri_input.focus_handle(cx), cx);
             }
-            ConnectServerMode::Manual => {
-                w.focus(&self.env_name_input.focus_handle(cx), cx);
-            }
         }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_env_routes_expanded(&mut self, env_id: String, cx: &mut Context<Self>) {
+        if !self.expanded_env_routes.remove(&env_id) {
+            self.expanded_env_routes.insert(env_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_add_route_dialog(
+        &mut self,
+        env_id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.env_row_menu = None;
+        self.env_dialog_open = true;
+        self.adding_route_for_env_id = Some(env_id.clone());
+        self.editing_remote_env_id = None;
+        self.selected_env_in_settings = env_id;
+        self.adding_route_kind = RouteKindChoice::Tcp;
+        self.env_route_label_input.update(cx, |i, cx| i.clear(w, cx));
+        self.env_route_addr_input.update(cx, |i, cx| {
+            i.clear(w, cx);
+            i.set_placeholder(RouteKindChoice::Tcp.address_placeholder(), cx);
+        });
+        self.env_route_extra_input.update(cx, |i, cx| {
+            i.clear(w, cx);
+            i.set_placeholder(RouteKindChoice::Tcp.extra_placeholder(), cx);
+        });
+        w.focus(&self.env_route_addr_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_env_dialog(&mut self, cx: &mut Context<Self>) {
+        self.env_dialog_open = false;
+        self.adding_route_for_env_id = None;
+        self.editing_remote_env_id = None;
+        self.ssh_setup_error = None;
         cx.notify();
     }
 
@@ -649,6 +685,10 @@ impl DiveApp {
             self.show_toast("This environment has no SSH route configured.", true, cx);
             return;
         };
+        self.env_row_menu = None;
+        self.env_dialog_open = true;
+        self.adding_route_for_env_id = None;
+        self.editing_remote_env_id = None;
         self.connect_server_mode = ConnectServerMode::SshAutoSetup;
         self.launch_ssh_auto_setup(
             SshSetupOptions {
@@ -712,12 +752,13 @@ impl DiveApp {
                             app.env_states.entry(id.clone()).or_default();
                             app.selected_env_in_settings = id.clone();
                             app.settings_target_env_id = id.clone();
+                            app.env_dialog_open = false;
+                            app.adding_route_for_env_id = None;
+                            app.editing_remote_env_id = None;
                             app.ssh_target_input
                                 .update(cx, |i, cx| i.set_text_silent(String::new(), cx));
                             app.show_toast(
-                                format!(
-                                    "Ready: {name} ({os_arch} · {action}). Probing routes…"
-                                ),
+                                format!("Connected {name} via SSH ({os_arch} · {action})."),
                                 false,
                                 cx,
                             );
@@ -761,7 +802,7 @@ impl DiveApp {
         let raw = self.env_pair_uri_input.read(cx).text().trim().to_string();
         if raw.is_empty() {
             self.show_toast(
-                "Paste a dive-env:// pairing URI or direct host:7420 address first.",
+                "Enter a dive-env:// pairing link or direct host:7420 address.",
                 true,
                 cx,
             );
@@ -769,51 +810,55 @@ impl DiveApp {
         }
         if raw.starts_with("ssh://") {
             self.show_toast(
-                "Pair URI is for non-SSH direct/mesh pairing. Switch to the SSH (Auto-Setup) tab for SSH.",
+                "Switch to the SSH option to connect over SSH.",
                 true,
                 cx,
             );
             return;
         }
+        let custom_name = Some(self.env_name_input.read(cx).text().trim().to_string())
+            .filter(|s| !s.is_empty());
+        let custom_token = Some(self.env_token_input.read(cx).text().trim().to_string())
+            .filter(|s| !s.is_empty());
+
         match EnvironmentPairingBundle::decode_uri(&raw) {
-            Ok(bundle) => {
-                let route_count = bundle.routes.len();
+            Ok(mut bundle) => {
+                if let Some(name) = custom_name {
+                    bundle.name = name;
+                }
+                if let Some(token) = custom_token {
+                    bundle.auth_token = Some(token);
+                }
                 let name = bundle.name.clone();
                 let id = self.env_store.import_pairing_bundle(bundle);
                 self.env_states.entry(id.clone()).or_default();
                 self.selected_env_in_settings = id.clone();
+                self.settings_target_env_id = id.clone();
+                self.env_dialog_open = false;
+                self.adding_route_for_env_id = None;
                 self.editing_remote_env_id = None;
                 self.env_pair_uri_input.update(cx, |i, cx| i.clear(w, cx));
-                self.show_toast(
-                    format!(
-                        "Paired \"{name}\" with {route_count} route{}. Testing routes…",
-                        if route_count == 1 { "" } else { "s" }
-                    ),
-                    false,
-                    cx,
-                );
+                self.env_name_input.update(cx, |i, cx| i.clear(w, cx));
+                self.env_token_input.update(cx, |i, cx| i.clear(w, cx));
+                self.show_toast(format!("Added \"{name}\". Connecting…"), false, cx);
                 self.probe_env_routes(id, cx);
             }
             Err(err) => {
-                self.show_toast(format!("Failed to parse pairing URI: {err}"), true, cx);
+                self.show_toast(format!("Invalid address or pairing link: {err}"), true, cx);
             }
         }
     }
 
     pub(super) fn start_add_remote_env_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.env_row_menu = None;
+        self.env_dialog_open = true;
+        self.adding_route_for_env_id = None;
         self.connect_server_mode = ConnectServerMode::SshAutoSetup;
         self.editing_remote_env_id = None;
         self.ssh_setup_error = None;
-        self.adding_route_kind = RouteKindChoice::Tcp;
         self.env_name_input.update(cx, |i, cx| i.clear(w, cx));
         self.env_token_input.update(cx, |i, cx| i.clear(w, cx));
-        self.env_route_label_input
-            .update(cx, |i, cx| i.set_text("Direct", w, cx));
-        self.env_route_addr_input.update(cx, |i, cx| {
-            i.clear(w, cx);
-            i.set_placeholder(RouteKindChoice::Tcp.address_placeholder(), cx);
-        });
-        self.env_route_extra_input.update(cx, |i, cx| i.clear(w, cx));
+        self.env_pair_uri_input.update(cx, |i, cx| i.clear(w, cx));
         w.focus(&self.ssh_target_input.focus_handle(cx), cx);
         cx.notify();
     }
@@ -830,6 +875,9 @@ impl DiveApp {
         if env.is_local {
             return;
         }
+        self.env_row_menu = None;
+        self.env_dialog_open = true;
+        self.adding_route_for_env_id = None;
         self.editing_remote_env_id = Some(env_id);
         self.env_name_input
             .update(cx, |i, cx| i.set_text(env.name, w, cx));
@@ -856,46 +904,11 @@ impl DiveApp {
             self.env_store
                 .update_remote_meta(&edit_id, name.clone(), token, auto_connect);
             self.editing_remote_env_id = None;
+            self.env_dialog_open = false;
             self.env_token_input.update(cx, |i, cx| i.clear(w, cx));
             self.show_toast(format!("Updated \"{name}\"."), false, cx);
             self.sync_environment(edit_id, cx);
-            return;
         }
-
-        if name.is_empty() {
-            self.show_toast("Enter a server name (e.g. GPU Box).", true, cx);
-            return;
-        }
-        let route = match self.build_route_from_inputs(0, cx) {
-            Ok(r) => r,
-            Err(err) => {
-                self.show_toast(err, true, cx);
-                return;
-            }
-        };
-        let whale_id = match &route.kind {
-            RouteKind::OceanP2p { whale_id, .. } => Some(whale_id.clone()),
-            _ => None,
-        };
-        let id = self.env_store.upsert_remote(EnvironmentConfig {
-            id: String::new(),
-            name: name.clone(),
-            is_local: false,
-            whale_id,
-            auth_token: token,
-            routes: vec![route],
-            preferred_route_id: None,
-            auto_connect: true,
-        });
-        self.env_states.entry(id.clone()).or_default();
-        self.selected_env_in_settings = id.clone();
-        self.env_name_input.update(cx, |i, cx| i.clear(w, cx));
-        self.env_token_input.update(cx, |i, cx| i.clear(w, cx));
-        self.env_route_label_input.update(cx, |i, cx| i.clear(w, cx));
-        self.env_route_addr_input.update(cx, |i, cx| i.clear(w, cx));
-        self.env_route_extra_input.update(cx, |i, cx| i.clear(w, cx));
-        self.show_toast(format!("Added \"{name}\". Probing routes…"), false, cx);
-        self.probe_env_routes(id, cx);
     }
 
     pub(super) fn delete_remote_environment(&mut self, env_id: String, cx: &mut Context<Self>) {
@@ -1007,7 +1020,10 @@ impl DiveApp {
     }
 
     pub(super) fn add_route_to_selected_env(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let env_id = self.selected_env_in_settings.clone();
+        let env_id = self
+            .adding_route_for_env_id
+            .clone()
+            .unwrap_or_else(|| self.selected_env_in_settings.clone());
         let next_prio = self
             .env_store
             .get(&env_id)
@@ -1022,10 +1038,13 @@ impl DiveApp {
         };
         let label = route.label.clone();
         if self.env_store.add_route(&env_id, route).is_some() {
+            self.expanded_env_routes.insert(env_id.clone());
+            self.env_dialog_open = false;
+            self.adding_route_for_env_id = None;
             self.env_route_label_input.update(cx, |i, cx| i.clear(w, cx));
             self.env_route_addr_input.update(cx, |i, cx| i.clear(w, cx));
             self.env_route_extra_input.update(cx, |i, cx| i.clear(w, cx));
-            self.show_toast(format!("Added route \"{label}\". Probing…"), false, cx);
+            self.show_toast(format!("Added route \"{label}\"."), false, cx);
             self.probe_env_routes(env_id, cx);
         }
     }
@@ -1036,6 +1055,14 @@ impl DiveApp {
         route_id: String,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .env_store
+            .get(&env_id)
+            .is_some_and(|e| e.routes.len() <= 1)
+        {
+            self.show_toast("An environment needs at least one route.", true, cx);
+            return;
+        }
         self.ssh_tunnels
             .close_prefix(&format!("{env_id}::{route_id}"));
         if self.env_store.remove_route(&env_id, &route_id) {
@@ -1049,17 +1076,6 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn toggle_route_enabled(
-        &mut self,
-        env_id: String,
-        route_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        if self.env_store.toggle_route_enabled(&env_id, &route_id) {
-            cx.notify();
-        }
-    }
-
     pub(super) fn move_route_priority(
         &mut self,
         env_id: String,
@@ -1068,23 +1084,8 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         if self.env_store.move_route(&env_id, &route_id, delta) {
+            let _ = self.env_store.set_preferred_route(&env_id, None);
             cx.notify();
-        }
-    }
-
-    pub(super) fn set_preferred_route(
-        &mut self,
-        env_id: String,
-        route_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.env_store.set_preferred_route(&env_id, route_id.clone()) {
-            let msg = match route_id {
-                Some(_) => "Pinned preferred route. Connecting…",
-                None => "Route selection set to Auto failover.",
-            };
-            self.show_toast(msg, false, cx);
-            self.sync_environment(env_id, cx);
         }
     }
 
