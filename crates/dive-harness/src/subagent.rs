@@ -395,7 +395,10 @@ impl SubagentTool {
                 shared_in_ocean: false,
                 pinned: false,
                 archived: false,
+                parent_thread_id: None,
                 snoozed_until: None,
+                last_provider_id: None,
+                last_model: None,
                 created_at: now,
                 updated_at: now,
             })

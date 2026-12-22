@@ -482,6 +482,9 @@ impl DiveApp {
             self.adding_route_for_env_id = None;
             self.editing_remote_env_id = None;
         }
+        if tab != Some(SettingsTab::Providers) {
+            self.collapse_provider_editors(cx);
+        }
         if tab.is_some() && !was_open {
             self.modal_opened_at = Some(Instant::now());
             self.settings_target_env_id = self.active_env_id.clone();
@@ -554,6 +557,7 @@ impl DiveApp {
             || self.sidebar_motion.has_active()
             || self.loading_thread.is_some()
             || self.fetching_provider_models
+            || matches!(self.provider_autosave_state, ProviderAutosaveState::Saving)
             || self.loading_git_changes
             || self.loading_git_diff
             || self.copied_message.is_some()
@@ -761,7 +765,7 @@ impl DiveApp {
             &self.provider_name_input,
             &self.api_key_input,
             &self.base_url_input,
-            &self.model_input,
+            &self.fetch_models_search_input,
             &self.context_window_input,
             &self.max_output_tokens_input,
             &self.acp_command_input,
@@ -785,6 +789,9 @@ impl DiveApp {
             &self.browser_url_input,
         ] {
             input.update(cx, |i, cx| i.apply_theme(palette, cx));
+        }
+        for row in &self.provider_model_inputs {
+            row.input.update(cx, |i, cx| i.apply_theme(palette, cx));
         }
         if let Some(browser) = &self.side_browser {
             browser.set_background(rgb(palette.canvas), cx);
@@ -1102,8 +1109,64 @@ impl DiveApp {
         }
     }
 
-    pub(super) fn on_escape(&mut self, _: &EscapeAction, w: &mut Window, cx: &mut Context<Self>) {
-        if self.active_terminal_is_focused(w, cx) {
+    fn has_blocking_overlay_open(&self) -> bool {
+        self.lightbox_image.is_some()
+            || self.remote_project_modal_open
+            || self.new_session_modal_open
+            || self.settings_open.is_some()
+    }
+
+    fn has_any_overlay_open(&self) -> bool {
+        self.has_blocking_overlay_open()
+            || self.composer_popover.is_some()
+            || self.composer_trigger.is_some()
+            || self.snooze_menu.is_some()
+            || self.thread_menu.is_some()
+            || self.project_menu_open
+            || self.workspace_card_popover_open
+    }
+
+    fn side_browser_visible(&self) -> bool {
+        self.side_panel_open
+            && self.side_panel_tab == SidePanelTab::Browser
+            && self.side_browser.is_some()
+    }
+
+    /// Keep GPUI window focus healthy across modal opens, input unmounts, and backdrop clicks
+    /// so `Escape` and workspace shortcuts never go dead.
+    pub(super) fn ensure_window_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_focus_fetch_search && self.fetch_models_modal_open {
+            self.pending_focus_fetch_search = false;
+            let fh = self.fetch_models_search_input.focus_handle(cx);
+            window.focus(&fh, cx);
+            return;
+        }
+        if self.pending_focus_remote_project && self.remote_project_modal_open {
+            self.pending_focus_remote_project = false;
+            let fh = self.remote_project_path_input.focus_handle(cx);
+            window.focus(&fh, cx);
+            return;
+        }
+        if self.has_blocking_overlay_open() && self.active_terminal_is_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if !self.focus_handle.contains_focused(window, cx)
+            && (!self.side_browser_visible() || self.has_any_overlay_open())
+        {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    pub(crate) fn on_escape(&mut self, _: &EscapeAction, w: &mut Window, cx: &mut Context<Self>) {
+        // Layer 1: Topmost full-screen / cross-surface modals.
+        if self.lightbox_image.take().is_some() {
+            if self.settings_open.is_some() {
+                w.focus(&self.focus_handle, cx);
+            } else {
+                self.focus_prompt(w, cx);
+            }
+            cx.notify();
             return;
         }
         if self.remote_project_modal_open {
@@ -1114,18 +1177,106 @@ impl DiveApp {
             self.close_new_session_modal(w, cx);
             return;
         }
-        if self.open_font_picker.is_some() {
-            self.close_font_picker_and_revert(w, cx);
+
+        // Layer 2: Settings modal owns Esc strictly inside-out while open so background
+        // workspace popovers, selections, or passive toasts never swallow Esc.
+        if self.settings_open.is_some() {
+            if self.recording_keybinding.take().is_some() {
+                w.focus(&self.focus_handle, cx);
+                cx.notify();
+                return;
+            }
+            if self.open_font_picker.is_some() {
+                self.close_font_picker_and_revert(w, cx);
+                w.focus(&self.focus_handle, cx);
+                return;
+            }
+            if self.env_row_menu.take().is_some() {
+                w.focus(&self.focus_handle, cx);
+                cx.notify();
+                return;
+            }
+            if self.fetch_models_modal_open {
+                self.close_fetch_models_modal(cx);
+                w.focus(&self.focus_handle, cx);
+                return;
+            }
+            if self.env_dialog_open {
+                if !self.ssh_setup_running {
+                    self.close_env_dialog(cx);
+                    w.focus(&self.focus_handle, cx);
+                }
+                return;
+            }
+            if self.open_model_protocol_row.take().is_some() {
+                w.focus(&self.focus_handle, cx);
+                cx.notify();
+                return;
+            }
+            if self.provider_add_open || self.expanded_provider_id.is_some() {
+                self.collapse_provider_editors(cx);
+                w.focus(&self.focus_handle, cx);
+                return;
+            }
+            self.set_settings_open(None, cx);
+            self.focus_prompt(w, cx);
             return;
         }
-        if self.env_row_menu.take().is_some() {
+
+        // Layer 3: Floating popovers and context menus over the workspace.
+        if self.composer_trigger.is_some() {
+            self.composer_trigger = None;
+            self.composer_candidates.clear();
+            self.composer_selected_idx = 0;
             cx.notify();
             return;
         }
-        if self.env_dialog_open {
-            if !self.ssh_setup_running {
-                self.close_env_dialog(cx);
-            }
+        if self.composer_popover.take().is_some() {
+            self.popover_opened_at = None;
+            self.effort_slider_dragging = false;
+            self.focus_prompt(w, cx);
+            cx.notify();
+            return;
+        }
+        if self.snooze_menu.take().is_some() {
+            self.snooze_menu_opened_at = None;
+            w.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        if self.thread_menu.take().is_some() {
+            self.menu_opened_at = None;
+            w.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        if self.project_menu_open {
+            self.project_menu_open = false;
+            self.project_menu_opened_at = None;
+            w.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        if self.workspace_card_popover_open {
+            self.workspace_card_popover_open = false;
+            w.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+
+        // Layer 4: Let focused PTY terminal handle bare Esc when no overlay sits above it.
+        if self.active_terminal_is_focused(w, cx) {
+            return;
+        }
+
+        // Layer 5: Inline workspace modes, selections, search, and passive toasts.
+        if self.renaming_thread.take().is_some() {
+            self.focus_prompt(w, cx);
+            cx.notify();
+            return;
+        }
+        if self.execution_dock_tab.is_some() {
+            self.close_execution_dock(cx);
             return;
         }
         if self.text_selection.has_selection() {
@@ -1133,37 +1284,16 @@ impl DiveApp {
             cx.notify();
             return;
         }
-        if self.composer_trigger.is_some() {
-            self.composer_trigger = None;
-            self.composer_candidates.clear();
-            self.composer_selected_idx = 0;
-        } else if self.recording_keybinding.take().is_some()
-            || self.lightbox_image.take().is_some()
-            || self.composer_popover.take().is_some()
-            || self.snooze_menu.take().is_some()
-            || self.thread_menu.take().is_some()
-            || self.toast.take().is_some()
-        {
-        } else if self.project_menu_open {
-            self.project_menu_open = false;
-            self.project_menu_opened_at = None;
-        } else if self.execution_dock_tab.is_some() {
-            self.close_execution_dock(cx);
-            return;
-        } else if self.workspace_card_popover_open {
-            self.workspace_card_popover_open = false;
-        } else if self.renaming_thread.take().is_some() || self.settings_open.take().is_some() {
-            self.focus_prompt(w, cx);
-        } else if !self.sidebar_search_query.is_empty()
+        if !self.sidebar_search_query.is_empty()
             || self.sidebar_search_input.focus_handle(cx).is_focused(w)
         {
             self.clear_sidebar_search(w, cx);
             self.focus_prompt(w, cx);
             return;
-        } else {
-            return;
         }
-        cx.notify();
+        if self.toast.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn cycle_thread(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -2305,6 +2435,7 @@ impl DiveApp {
                 live_tools: Vec::new(),
                 live_entries: Vec::new(),
                 live_subagents: Vec::new(),
+                live_handoff: None,
                 next_live_entry_id: 0,
                 live_work_expanded: self.appearance.working_expanded(),
                 expanded_live_entries: HashSet::new(),
@@ -2604,21 +2735,341 @@ impl DiveApp {
         }
     }
 
+    pub(super) fn new_provider_model_input(
+        &self,
+        initial: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextInput> {
+        let palette = self.theme();
+        let initial_owned = initial.to_string();
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("Model ID (e.g. deepseek-reasoner, gpt-5)", cx);
+            input.apply_theme(palette, cx);
+            if !initial_owned.is_empty() {
+                input.set_text_silent(initial_owned, cx);
+            }
+            input
+        });
+        cx.subscribe(&input, |this, _, _: &InputChangedEvent, cx| {
+            this.schedule_provider_autosave(cx);
+        })
+        .detach();
+        cx.subscribe(&input, |this, _, _: &InputSubmitEvent, cx| {
+            this.commit_provider_edit_now(cx);
+        })
+        .detach();
+        input
+    }
+
+    pub(super) fn new_provider_model_row(
+        &mut self,
+        initial: &str,
+        protocol_override: Option<ProviderProtocol>,
+        cx: &mut Context<Self>,
+    ) -> ProviderModelDraft {
+        let input = self.new_provider_model_input(initial, cx);
+        let cleaned = protocol_override.filter(|p| {
+            !p.is_acp()
+                && !self.editing_provider_protocol.is_acp()
+                && *p != self.editing_provider_protocol
+        });
+        ProviderModelDraft {
+            input,
+            protocol_override: cleaned,
+        }
+    }
+
+    pub(super) fn set_provider_model_inputs(
+        &mut self,
+        models: &[String],
+        overrides: &std::collections::BTreeMap<String, ProviderProtocol>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_model_protocol_row = None;
+        self.provider_model_inputs = models
+            .iter()
+            .map(|m| {
+                let ov = overrides.get(m).copied();
+                self.new_provider_model_row(m, ov, cx)
+            })
+            .collect();
+    }
+
+    pub(super) fn current_form_models(&self, cx: &App) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for row in &self.provider_model_inputs {
+            let trimmed = row.input.read(cx).text().trim().to_string();
+            if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
+
+    pub(super) fn current_form_model_protocols(
+        &self,
+        cx: &App,
+    ) -> std::collections::BTreeMap<String, ProviderProtocol> {
+        let mut out = std::collections::BTreeMap::new();
+        if self.editing_provider_protocol.is_acp() {
+            return out;
+        }
+        for row in &self.provider_model_inputs {
+            let trimmed = row.input.read(cx).text().trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(proto) = row
+                .protocol_override
+                .filter(|p| !p.is_acp() && *p != self.editing_provider_protocol)
+            {
+                out.entry(trimmed).or_insert(proto);
+            }
+        }
+        out
+    }
+
+    pub(super) fn toggle_model_protocol_picker(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.open_model_protocol_row == Some(idx) {
+            self.open_model_protocol_row = None;
+        } else {
+            self.open_model_protocol_row = Some(idx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_provider_model_protocol(
+        &mut self,
+        idx: usize,
+        proto: Option<ProviderProtocol>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.provider_model_inputs.get_mut(idx) {
+            row.protocol_override =
+                proto.filter(|p| !p.is_acp() && *p != self.editing_provider_protocol);
+        }
+        self.open_model_protocol_row = None;
+        if self.expanded_provider_id.is_some() && self.editing_provider_id.is_some() {
+            self.commit_provider_edit_now(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn add_provider_model_row(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let row = self.new_provider_model_row("", None, cx);
+        let fh = row.input.focus_handle(cx);
+        self.provider_model_inputs.push(row);
+        self.open_model_protocol_row = None;
+        w.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub(super) fn remove_provider_model_row(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.provider_model_inputs.len() {
+            self.provider_model_inputs.remove(idx);
+            self.open_model_protocol_row = None;
+            if self.expanded_provider_id.is_some() && self.editing_provider_id.is_some() {
+                self.commit_provider_edit_now(cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn schedule_provider_autosave(&mut self, cx: &mut Context<Self>) {
+        if self.expanded_provider_id.is_none() || self.editing_provider_id.is_none() {
+            return;
+        }
+        self.provider_autosave_dirty = true;
+        self.provider_autosave_seq = self.provider_autosave_seq.wrapping_add(1);
+        let seq = self.provider_autosave_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(450))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.provider_autosave_seq == seq && app.provider_autosave_dirty {
+                    app.commit_provider_edit_now(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn commit_provider_edit_now(&mut self, cx: &mut Context<Self>) {
+        let Some(editing_id) = self.editing_provider_id.clone() else {
+            return;
+        };
+        if self.expanded_provider_id.as_deref() != Some(editing_id.as_str()) {
+            return;
+        }
+        self.provider_autosave_dirty = false;
+        self.provider_autosave_seq = self.provider_autosave_seq.wrapping_add(1);
+        let has_new_key = !self.api_key_input.read(cx).text().trim().is_empty();
+        let req = match self.build_provider_upsert_request_checked(false, cx) {
+            Ok((_, req)) => req,
+            Err(err) => {
+                self.provider_autosave_state = ProviderAutosaveState::Error(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.provider_autosave_state = ProviderAutosaveState::Saving;
+        self.ensure_anim_loop(cx);
+        cx.notify();
+
+        let target_env = self.settings_target_env_id.clone();
+        let target_env_cb = target_env.clone();
+        let editing_id_cb = editing_id.clone();
+        self.spawn_env_ipc(
+            target_env,
+            req,
+            move |app, res, cx| {
+                let ok = matches!(res, Ok(LocalIpcResponse::RuntimeSettings(_)));
+                let err_msg = match &res {
+                    Ok(LocalIpcResponse::Error(e)) => Some(e.message.clone()),
+                    Err(e) => Some(e.clone()),
+                    _ => None,
+                };
+                app.apply_env_runtime_ipc_result(&target_env_cb, res, None, false, cx);
+                if app.settings_target_env_id == target_env_cb
+                    && app.editing_provider_id.as_deref() == Some(editing_id_cb.as_str())
+                {
+                    if ok {
+                        if has_new_key {
+                            app.editing_provider_has_key = true;
+                        }
+                        app.provider_autosave_state = ProviderAutosaveState::Saved;
+                    } else if let Some(msg) = err_msg {
+                        app.provider_autosave_state = ProviderAutosaveState::Error(msg);
+                    }
+                    cx.notify();
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn collapse_provider_editors(&mut self, cx: &mut Context<Self>) {
+        if self.provider_autosave_dirty
+            && self.expanded_provider_id.is_some()
+            && self.editing_provider_id.is_some()
+        {
+            self.commit_provider_edit_now(cx);
+        }
+        self.expanded_provider_id = None;
+        self.provider_add_open = false;
+        self.provider_preset_selected = false;
+        self.fetching_provider_models = false;
+        self.fetch_models_error = None;
+        self.open_model_protocol_row = None;
+        self.provider_autosave_dirty = false;
+        self.provider_autosave_state = ProviderAutosaveState::Idle;
+        self.api_key_input
+            .update(cx, |i, cx| i.set_text_silent(String::new(), cx));
+        self.close_fetch_models_modal(cx);
+    }
+
+    pub(super) fn close_fetch_models_modal(&mut self, cx: &mut Context<Self>) {
+        self.fetch_models_modal_open = false;
+        self.pending_focus_fetch_search = false;
+        self.fetch_models_candidates.clear();
+        self.fetch_models_picked.clear();
+        self.fetch_models_search_query.clear();
+        self.fetch_models_import_protocol = None;
+        self.fetch_models_search_input
+            .update(cx, |i, cx| i.set_text_silent(String::new(), cx));
+        cx.notify();
+    }
+
+    pub(super) fn toggle_expand_provider(
+        &mut self,
+        p: &ProviderProfile,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanded_provider_id.as_deref() == Some(p.id.as_str()) {
+            self.collapse_provider_editors(cx);
+            return;
+        }
+        if self.provider_autosave_dirty
+            && self.expanded_provider_id.is_some()
+            && self.editing_provider_id.is_some()
+        {
+            self.commit_provider_edit_now(cx);
+        }
+        self.provider_add_open = false;
+        self.provider_preset_selected = false;
+        self.fetch_models_error = None;
+        self.open_model_protocol_row = None;
+        self.provider_autosave_dirty = false;
+        self.provider_autosave_state = ProviderAutosaveState::Idle;
+        self.close_fetch_models_modal(cx);
+        self.load_provider_into_form(p, w, cx);
+        self.expanded_provider_id = Some(p.id.clone());
+        cx.notify();
+    }
+
+    pub(super) fn open_inline_add_provider(&mut self, cx: &mut Context<Self>) {
+        if self.provider_autosave_dirty
+            && self.expanded_provider_id.is_some()
+            && self.editing_provider_id.is_some()
+        {
+            self.commit_provider_edit_now(cx);
+        }
+        self.expanded_provider_id = None;
+        self.editing_provider_id = None;
+        self.editing_provider_preset_id = None;
+        self.editing_provider_has_key = false;
+        self.provider_add_open = true;
+        self.provider_add_mode = ProviderAddMode::Preset;
+        self.provider_preset_selected = false;
+        self.fetch_models_error = None;
+        self.open_model_protocol_row = None;
+        self.provider_autosave_dirty = false;
+        self.provider_autosave_state = ProviderAutosaveState::Idle;
+        self.close_fetch_models_modal(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_provider_add_mode(
+        &mut self,
+        mode: ProviderAddMode,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.provider_add_mode = mode;
+        self.fetch_models_error = None;
+        match mode {
+            ProviderAddMode::Preset => {
+                self.provider_preset_selected = false;
+                cx.notify();
+            }
+            ProviderAddMode::Custom => {
+                self.start_custom_provider_form(w, cx);
+            }
+        }
+    }
+
     pub(super) fn load_provider_into_form_silent(
         &mut self,
         p: &ProviderProfile,
         cx: &mut Context<Self>,
     ) {
+        if self.expanded_provider_id.is_some() || self.provider_add_open {
+            return;
+        }
         self.editing_provider_id = Some(p.id.clone());
         self.editing_provider_protocol = p.protocol;
         self.editing_provider_preset_id = p.preset_id.clone();
-        self.discovered_models.clear();
+        self.editing_provider_has_key = p.has_api_key;
         self.provider_name_input
             .update(cx, |i, cx| i.set_text_silent(p.name.clone(), cx));
         self.base_url_input
             .update(cx, |i, cx| i.set_text_silent(p.base_url.clone(), cx));
-        self.model_input
-            .update(cx, |i, cx| i.set_text_silent(p.models.join(", "), cx));
+        self.set_provider_model_inputs(&p.models, &p.model_protocols, cx);
         let cw_text = p.context_window.map(|w| w.to_string()).unwrap_or_default();
         self.context_window_input
             .update(cx, |i, cx| i.set_text_silent(cw_text, cx));
@@ -2650,13 +3101,13 @@ impl DiveApp {
         self.editing_provider_id = Some(p.id.clone());
         self.editing_provider_protocol = p.protocol;
         self.editing_provider_preset_id = p.preset_id.clone();
-        self.discovered_models.clear();
+        self.editing_provider_has_key = p.has_api_key;
+        self.fetch_models_error = None;
         self.provider_name_input
             .update(cx, |i, cx| i.set_text(p.name.clone(), w, cx));
         self.base_url_input
             .update(cx, |i, cx| i.set_text(p.base_url.clone(), w, cx));
-        self.model_input
-            .update(cx, |i, cx| i.set_text(p.models.join(", "), w, cx));
+        self.set_provider_model_inputs(&p.models, &p.model_protocols, cx);
         let cw_text = p.context_window.map(|w| w.to_string()).unwrap_or_default();
         self.context_window_input
             .update(cx, |i, cx| i.set_text(cw_text, w, cx));
@@ -2693,21 +3144,28 @@ impl DiveApp {
             .find(|p| p.preset_id.as_deref() == Some(preset.id.as_str()) || p.id == preset.id)
             .cloned()
         {
+            self.provider_add_open = false;
+            self.provider_preset_selected = false;
             self.load_provider_into_form(&existing, w, cx);
-            w.focus(&self.api_key_input.focus_handle(cx), cx);
+            self.expanded_provider_id = Some(existing.id.clone());
+            cx.notify();
             return;
         }
+        self.expanded_provider_id = None;
         self.editing_provider_id = None;
         self.editing_provider_protocol = preset.protocol;
         self.editing_provider_preset_id = Some(preset.id.clone());
-        self.discovered_models.clear();
+        self.editing_provider_has_key = false;
+        self.provider_add_open = true;
+        self.provider_add_mode = ProviderAddMode::Preset;
+        self.provider_preset_selected = true;
+        self.fetch_models_error = None;
         self.provider_name_input
             .update(cx, |i, cx| i.set_text(preset.name.clone(), w, cx));
         self.base_url_input
             .update(cx, |i, cx| i.set_text(preset.base_url.clone(), w, cx));
-        self.model_input.update(cx, |i, cx| {
-            i.set_text(preset.default_models.join(", "), w, cx)
-        });
+        let empty_overrides = std::collections::BTreeMap::new();
+        self.set_provider_model_inputs(&preset.default_models, &empty_overrides, cx);
         self.api_key_input.update(cx, |i, cx| {
             i.clear(w, cx);
             i.set_placeholder(preset.api_key_placeholder.clone(), cx);
@@ -2732,20 +3190,23 @@ impl DiveApp {
     }
 
     pub(super) fn start_custom_provider_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.expanded_provider_id = None;
         self.editing_provider_id = None;
         self.editing_provider_protocol = ProviderProtocol::OpenAiCompatible;
         self.editing_provider_preset_id = None;
-        self.discovered_models.clear();
+        self.editing_provider_has_key = false;
+        self.provider_add_open = true;
+        self.provider_add_mode = ProviderAddMode::Custom;
+        self.provider_preset_selected = false;
+        self.fetch_models_error = None;
+        self.open_model_protocol_row = None;
+        self.provider_model_inputs = vec![self.new_provider_model_row("", None, cx)];
         for (input, ph) in [
             (
                 &self.provider_name_input,
                 "e.g. Company Gateway, Local SGLang, My Proxy",
             ),
             (&self.base_url_input, "https://api.example.com/v1"),
-            (
-                &self.model_input,
-                "model-1, model-2 (or click Fetch Models)",
-            ),
             (&self.api_key_input, "sk-... (optional for local endpoints)"),
             (&self.context_window_input, "Auto (e.g. 1M, 200k, 1048576)"),
             (&self.max_output_tokens_input, "Auto (e.g. 65536, 16k)"),
@@ -2773,6 +3234,12 @@ impl DiveApp {
         cx: &mut Context<Self>,
     ) {
         self.editing_provider_protocol = protocol;
+        self.open_model_protocol_row = None;
+        for row in &mut self.provider_model_inputs {
+            if protocol.is_acp() || row.protocol_override == Some(protocol) {
+                row.protocol_override = None;
+            }
+        }
         let ph = match protocol {
             ProviderProtocol::OpenAiCompatible | ProviderProtocol::OpenAiResponses => {
                 "https://api.example.com/v1"
@@ -2782,27 +3249,35 @@ impl DiveApp {
         };
         self.base_url_input
             .update(cx, |i, cx| i.set_placeholder(ph, cx));
-        if protocol.is_acp() && self.model_input.read(cx).text().trim().is_empty() {
-            self.model_input
-                .update(cx, |i, cx| i.set_text_silent("default".to_string(), cx));
+        if protocol.is_acp() && self.current_form_models(cx).is_empty() {
+            self.provider_model_inputs = vec![self.new_provider_model_row("default", None, cx)];
         }
-        cx.notify();
+        if self.expanded_provider_id.is_some() && self.editing_provider_id.is_some() {
+            self.commit_provider_edit_now(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub(super) fn fetch_provider_models_for_form(&mut self, cx: &mut Context<Self>) {
         if self.fetching_provider_models {
             return;
         }
+        self.fetch_models_error = None;
         let is_acp = self.editing_provider_protocol.is_acp();
         let acp_cmd = self.acp_command_input.read(cx).text().trim().to_string();
         let acp_args = dive_proto::split_cli_args(self.acp_args_input.read(cx).text().trim());
         let base_url = self.base_url_input.read(cx).text().trim().to_string();
         if is_acp && acp_cmd.is_empty() {
-            self.show_toast("Enter an ACP Command before probing.", true, cx);
+            let msg = "Enter an ACP Command before probing.".to_string();
+            self.fetch_models_error = Some(msg.clone());
+            self.show_toast(msg, true, cx);
             return;
         }
         if !is_acp && base_url.is_empty() {
-            self.show_toast("Enter a Base URL before fetching models.", true, cx);
+            let msg = "Enter a Base URL before fetching models.".to_string();
+            self.fetch_models_error = Some(msg.clone());
+            self.show_toast(msg, true, cx);
             return;
         }
         let api_key =
@@ -2828,30 +3303,41 @@ impl DiveApp {
                 app.fetching_provider_models = false;
                 match res {
                     Ok(LocalIpcResponse::ProviderModels(models)) if models.is_empty() => {
-                        app.show_toast("Connected, but endpoint returned no models.", false, cx);
+                        let msg =
+                            "The provider listed no models. Add model IDs manually below.".to_string();
+                        app.fetch_models_error = Some(msg.clone());
+                        app.show_toast(msg, false, cx);
                     }
                     Ok(LocalIpcResponse::ProviderModels(models)) => {
-                        let count = models.len();
-                        let existing = app.model_input.read(cx).text().trim().to_string();
-                        if existing.is_empty() || existing == "local-model" {
-                            let initial: Vec<String> = models.iter().take(6).cloned().collect();
-                            app.model_input
-                                .update(cx, |i, cx| i.set_text_silent(initial.join(", "), cx));
-                        }
-                        app.discovered_models = models;
-                        app.show_toast(
-                            format!(
-                                "Discovered {count} model{}. Click chips below to add or remove.",
-                                if count == 1 { "" } else { "s" }
-                            ),
-                            false,
-                            cx,
-                        );
+                        let existing: HashSet<String> =
+                            app.current_form_models(cx).into_iter().collect();
+                        let new_only: Vec<&String> =
+                            models.iter().filter(|m| !existing.contains(*m)).collect();
+                        let initial_picked: HashSet<String> = if new_only.len() <= 8 {
+                            new_only.into_iter().cloned().collect()
+                        } else {
+                            HashSet::new()
+                        };
+                        app.fetch_models_candidates = models;
+                        app.fetch_models_picked = initial_picked;
+                        app.fetch_models_search_query.clear();
+                        app.fetch_models_search_input
+                            .update(cx, |i, cx| i.set_text_silent(String::new(), cx));
+                        app.fetch_models_error = None;
+                        app.fetch_models_modal_open = true;
+                        app.pending_focus_fetch_search = true;
+                        cx.notify();
                     }
                     Ok(LocalIpcResponse::Error(e)) => {
-                        app.show_toast(format!("Model discovery failed: {}", e.message), true, cx);
+                        let msg = format!("Model discovery failed: {}", e.message);
+                        app.fetch_models_error = Some(msg.clone());
+                        app.show_toast(msg, true, cx);
                     }
-                    Err(e) => app.show_toast(format!("Model discovery failed: {e}"), true, cx),
+                    Err(e) => {
+                        let msg = format!("Model discovery failed: {e}");
+                        app.fetch_models_error = Some(msg.clone());
+                        app.show_toast(msg, true, cx);
+                    }
                     _ => cx.notify(),
                 }
             },
@@ -2859,28 +3345,97 @@ impl DiveApp {
         );
     }
 
-    pub(super) fn toggle_discovered_model_in_form(
-        &mut self,
-        model: String,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut current: Vec<String> = self
-            .model_input
-            .read(cx)
-            .text()
-            .split([',', '\n'])
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if let Some(pos) = current.iter().position(|m| m == &model) {
-            current.remove(pos);
+    pub(super) fn filtered_fetch_model_candidates(&self) -> Vec<String> {
+        let q = self.fetch_models_search_query.trim().to_lowercase();
+        if q.is_empty() {
+            self.fetch_models_candidates.clone()
         } else {
-            current.push(model);
+            self.fetch_models_candidates
+                .iter()
+                .filter(|m| m.to_lowercase().contains(&q))
+                .cloned()
+                .collect()
         }
-        self.model_input
-            .update(cx, |i, cx| i.set_text(current.join(", "), w, cx));
+    }
+
+    pub(super) fn toggle_fetch_model_candidate(&mut self, model: String, cx: &mut Context<Self>) {
+        if !self.fetch_models_picked.remove(&model) {
+            self.fetch_models_picked.insert(model);
+        }
         cx.notify();
+    }
+
+    pub(super) fn toggle_select_all_visible_fetch_models(&mut self, cx: &mut Context<Self>) {
+        let visible = self.filtered_fetch_model_candidates();
+        if visible.is_empty() {
+            return;
+        }
+        let all_picked = visible
+            .iter()
+            .all(|m| self.fetch_models_picked.contains(m));
+        if all_picked {
+            for m in &visible {
+                self.fetch_models_picked.remove(m);
+            }
+        } else {
+            for m in visible {
+                self.fetch_models_picked.insert(m);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn adopt_picked_fetched_models(&mut self, cx: &mut Context<Self>) {
+        if self.fetch_models_picked.is_empty() {
+            self.close_fetch_models_modal(cx);
+            return;
+        }
+        let mut overrides = self.current_form_model_protocols(cx);
+        let import_proto = self.fetch_models_import_protocol.filter(|p| {
+            !p.is_acp()
+                && !self.editing_provider_protocol.is_acp()
+                && *p != self.editing_provider_protocol
+        });
+        let mut kept: Vec<String> = self
+            .current_form_models(cx)
+            .into_iter()
+            .filter(|m| m != "local-model")
+            .collect();
+        let mut seen: HashSet<String> = kept.iter().cloned().collect();
+        let mut added_count = 0usize;
+        for candidate in &self.fetch_models_candidates {
+            if self.fetch_models_picked.contains(candidate) && seen.insert(candidate.clone()) {
+                kept.push(candidate.clone());
+                if let Some(proto) = import_proto {
+                    overrides.insert(candidate.clone(), proto);
+                }
+                added_count += 1;
+            }
+        }
+        self.set_provider_model_inputs(&kept, &overrides, cx);
+        self.close_fetch_models_modal(cx);
+        if added_count > 0 {
+            if self.expanded_provider_id.is_some() && self.editing_provider_id.is_some() {
+                self.commit_provider_edit_now(cx);
+                self.show_toast(
+                    format!(
+                        "Added {added_count} model{}.",
+                        if added_count == 1 { "" } else { "s" }
+                    ),
+                    false,
+                    cx,
+                );
+            } else {
+                self.show_toast(
+                    format!(
+                        "Added {added_count} model{}.",
+                        if added_count == 1 { "" } else { "s" }
+                    ),
+                    false,
+                    cx,
+                );
+            }
+        }
     }
 
     pub(super) fn toggle_composer_popover(
@@ -3136,45 +3691,30 @@ impl DiveApp {
         );
     }
 
-    pub(super) fn build_provider_upsert_request(
-        &mut self,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<(String, LocalIpcRequest)> {
+    pub(super) fn build_provider_upsert_request_checked(
+        &self,
+        make_active: bool,
+        cx: &Context<Self>,
+    ) -> Result<(String, LocalIpcRequest), String> {
         let name = self.provider_name_input.read(cx).text().trim().to_string();
         let base_url = self.base_url_input.read(cx).text().trim().to_string();
         let api_key =
             Some(self.api_key_input.read(cx).text().trim().to_string()).filter(|s| !s.is_empty());
-        let mut models: Vec<String> = self
-            .model_input
-            .read(cx)
-            .text()
-            .split([',', '\n'])
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut models = self.current_form_models(cx);
         let is_acp = self.editing_provider_protocol.is_acp();
         let acp_cmd = self.acp_command_input.read(cx).text().trim().to_string();
         let acp_args = dive_proto::split_cli_args(self.acp_args_input.read(cx).text().trim());
         if is_acp {
             if name.is_empty() || acp_cmd.is_empty() {
-                self.show_toast(
-                    "Provider name and ACP Command are required.",
-                    true,
-                    cx,
-                );
-                return None;
+                return Err("Provider name and ACP Command are required.".to_string());
             }
             if models.is_empty() {
                 models.push("default".to_string());
             }
         } else if name.is_empty() || base_url.is_empty() || models.is_empty() {
-            self.show_toast(
-                "Provider name, Base URL, and at least one model are required.",
-                true,
-                cx,
+            return Err(
+                "Provider name, Base URL, and at least one model are required.".to_string(),
             );
-            return None;
         }
         let effective_base_url = if is_acp {
             format!("acp://{acp_cmd}")
@@ -3186,16 +3726,12 @@ impl DiveApp {
             None
         } else {
             let Some(val) = dive_proto::parse_token_count_shorthand(&cw_raw) else {
-                self.show_toast(
-                    format!("Invalid Context Window \"{cw_raw}\" (use e.g. 1M, 200k, or 1048576)."),
-                    true,
-                    cx,
-                );
-                return None;
+                return Err(format!(
+                    "Invalid Context Window \"{cw_raw}\" (use e.g. 1M, 200k, or 1048576)."
+                ));
             };
             if val < 1024 {
-                self.show_toast("Context Window must be at least 1024 tokens.", true, cx);
-                return None;
+                return Err("Context Window must be at least 1024 tokens.".to_string());
             }
             Some(val)
         };
@@ -3211,17 +3747,18 @@ impl DiveApp {
             let Some(val) = dive_proto::parse_token_count_shorthand(&mo_raw)
                 .and_then(|n| u32::try_from(n).ok())
             else {
-                self.show_toast(
-                    format!("Invalid Max Output Tokens \"{mo_raw}\" (use e.g. 65536 or 16k)."),
-                    true,
-                    cx,
-                );
-                return None;
+                return Err(format!(
+                    "Invalid Max Output Tokens \"{mo_raw}\" (use e.g. 65536 or 16k)."
+                ));
             };
             Some(val)
         };
-        self.api_key_input.update(cx, |i, cx| i.clear(w, cx));
         let toast_name = name.clone();
+        let model_protocols = if is_acp {
+            std::collections::BTreeMap::new()
+        } else {
+            self.current_form_model_protocols(cx)
+        };
         let req = LocalIpcRequest::UpsertProvider {
             id: self.editing_provider_id.clone().unwrap_or_default(),
             name,
@@ -3229,24 +3766,53 @@ impl DiveApp {
             base_url: effective_base_url,
             api_key: if is_acp { None } else { api_key },
             models,
+            model_protocols,
             preset_id: self.editing_provider_preset_id.clone(),
             context_window,
             max_output_tokens,
             acp_command: is_acp.then_some(acp_cmd),
             acp_args: if is_acp { acp_args } else { Vec::new() },
             acp_env: std::collections::BTreeMap::new(),
-            make_active: true,
+            make_active,
         };
-        Some((toast_name, req))
+        Ok((toast_name, req))
     }
 
-    pub(super) fn save_provider_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some((toast_name, req)) = self.build_provider_upsert_request(w, cx) else {
+    pub(super) fn build_provider_upsert_request(
+        &mut self,
+        make_active: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, LocalIpcRequest)> {
+        match self.build_provider_upsert_request_checked(make_active, cx) {
+            Ok((toast_name, req)) => {
+                self.api_key_input.update(cx, |i, cx| i.clear(w, cx));
+                Some((toast_name, req))
+            }
+            Err(err) => {
+                self.show_toast(err, true, cx);
+                None
+            }
+        }
+    }
+
+    pub(super) fn save_provider_form(
+        &mut self,
+        make_active: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((toast_name, req)) = self.build_provider_upsert_request(make_active, w, cx) else {
             return;
         };
         let target_env = self.settings_target_env_id.clone();
         let env_label = self.env_display_name(&target_env);
         let target_env_cb = target_env.clone();
+        let msg = if make_active {
+            format!("Saved provider \"{toast_name}\" on {env_label} and set active.")
+        } else {
+            format!("Saved provider \"{toast_name}\" on {env_label}.")
+        };
         self.spawn_env_ipc(
             target_env,
             req,
@@ -3255,14 +3821,12 @@ impl DiveApp {
                 app.apply_env_runtime_ipc_result(
                     &target_env_cb,
                     res,
-                    Some(format!(
-                        "Saved provider \"{toast_name}\" on {env_label} and set active."
-                    )),
+                    Some(msg.clone()),
                     false,
                     cx,
                 );
                 if ok && app.settings_target_env_id == target_env_cb {
-                    app.discovered_models.clear();
+                    app.collapse_provider_editors(cx);
                     if let Some(active) = app.settings_target_active_provider() {
                         app.load_provider_into_form_silent(&active, cx);
                     }
@@ -3289,10 +3853,13 @@ impl DiveApp {
                     cx,
                 );
                 if app.settings_target_env_id == target_env_cb
-                    && app.editing_provider_id.as_deref() == Some(deleted.as_str())
-                    && let Some(active) = app.settings_target_active_provider()
+                    && (app.editing_provider_id.as_deref() == Some(deleted.as_str())
+                        || app.expanded_provider_id.as_deref() == Some(deleted.as_str()))
                 {
-                    app.load_provider_into_form_silent(&active, cx);
+                    app.collapse_provider_editors(cx);
+                    if let Some(active) = app.settings_target_active_provider() {
+                        app.load_provider_into_form_silent(&active, cx);
+                    }
                 }
             },
             cx,

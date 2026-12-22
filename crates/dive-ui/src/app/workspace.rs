@@ -140,12 +140,6 @@ impl DiveApp {
         let pulse = 0.45 + 0.55 * (self.anim_epoch.elapsed().as_secs_f32() * 5.0).sin().abs();
         let topbar_pl = 80.0 - 60.0 * (self.sidebar_width_px / SIDEBAR_FULL_WIDTH).clamp(0.0, 1.0);
 
-        let active_stream_elapsed = self
-            .active_stream()
-            .map(|s| s.started_at.elapsed().as_secs_f32());
-        let total_work_secs = compute_total_work_secs(&self.events, active_stream_elapsed);
-        let is_actively_working = active_stream_elapsed.is_some();
-
         let theme = self.theme();
         div()
             .relative()
@@ -166,8 +160,6 @@ impl DiveApp {
                 active_title,
                 title_caret,
                 title_typing,
-                is_actively_working,
-                total_work_secs,
                 cx,
             ))
             .when_some(self.renaming_thread, |el, _| {
@@ -194,8 +186,6 @@ impl DiveApp {
         active_title: String,
         title_caret: bool,
         title_typing: bool,
-        is_actively_working: bool,
-        total_work_secs: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
@@ -243,19 +233,56 @@ impl DiveApp {
                                 .child(icon(Icon::SquarePen, 15.0, theme.text_muted)),
                         )
                     })
-                    .when(self.is_remote_active(), |el| {
-                        let env_label = self.active_env().name.clone();
+                    .when(self.env_store.environments.len() > 1, |el| {
+                        let is_remote = self.is_remote_active();
+                        let env_label = self.env_display_name(&self.active_env_id);
+                        let online = self.daemon_online;
                         el.child(
                             div()
+                                .id("topbar-env-chip")
                                 .flex_shrink_0()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(theme.row_hover)))
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_1()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(rgb(theme.text_secondary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.toggle_project_menu(cx)),
+                                )
+                                .child(icon(
+                                    if is_remote {
+                                        Icon::Server
+                                    } else {
+                                        Icon::Laptop
+                                    },
+                                    12.0,
+                                    theme.text_muted,
+                                ))
+                                .child(
+                                    div()
+                                        .size(px(5.5))
+                                        .rounded_full()
+                                        .bg(rgb(if online {
+                                            theme.success
+                                        } else {
+                                            theme.text_faint
+                                        })),
+                                )
+                                .child(env_label)
+                                .child(icon(Icon::ChevronDown, 10.5, theme.text_faint)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(rgb(theme.text_faint))
-                                .child(icon(Icon::Server, 11.5, theme.text_faint))
-                                .child(env_label)
                                 .child("/"),
                         )
                     })
@@ -338,54 +365,6 @@ impl DiveApp {
                     .items_center()
                     .flex_shrink_0()
                     .gap_1()
-                    .when(is_actively_working || total_work_secs >= 1.0, |el| {
-                        let work_label = if is_actively_working {
-                            format!("Working {}", format_elapsed_compact(total_work_secs))
-                        } else {
-                            format!("Worked {}", format_elapsed_compact(total_work_secs))
-                        };
-                        el.child(
-                            div()
-                                .id("topbar-total-work-badge")
-                                .mr_1()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(if is_actively_working {
-                                    rgb(theme.accent_surface)
-                                } else {
-                                    rgb(theme.surface)
-                                })
-                                .border_1()
-                                .border_color(if is_actively_working {
-                                    rgb(theme.border_strong)
-                                } else {
-                                    rgb(theme.border_subtle)
-                                })
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .whitespace_nowrap()
-                                .text_color(if is_actively_working {
-                                    rgb(theme.accent)
-                                } else {
-                                    rgb(theme.text_muted)
-                                })
-                                .when(is_actively_working, |b| {
-                                    b.child(
-                                        div()
-                                            .size(px(6.0))
-                                            .rounded_full()
-                                            .opacity(pulse)
-                                            .bg(rgb(theme.accent)),
-                                    )
-                                })
-                                .child(work_label),
-                        )
-                    })
                     .child({
                         let can_dock = self.workspace_card_can_dock();
                         let card_active = if can_dock {
@@ -1689,11 +1668,28 @@ impl DiveApp {
                                                         }),
                                                     )
                                                     .child(icon(
-                                                        Icon::MessageSquare,
+                                                        if self.env_store.environments.len() > 1 {
+                                                            if self.is_remote_active() {
+                                                                Icon::Server
+                                                            } else {
+                                                                Icon::Laptop
+                                                            }
+                                                        } else {
+                                                            Icon::MessageSquare
+                                                        },
                                                         12.5,
                                                         theme.text_muted,
                                                     ))
-                                                    .child("No Project")
+                                                    .child(if self.env_store.environments.len() > 1 {
+                                                        format!(
+                                                            "{} · No Project",
+                                                            self.env_display_name(
+                                                                &self.active_env_id
+                                                            )
+                                                        )
+                                                    } else {
+                                                        "No Project".to_string()
+                                                    })
                                                     .into_any_element()
                                             } else {
                                                 let full = sandbox == SandboxMode::FullAccess;
@@ -2290,6 +2286,10 @@ impl DiveApp {
             if self.active_thread.is_none() {
                 let proj_label = self.active_project().map(|p| p.name.clone());
                 let is_no_proj = proj_label.is_none();
+                let multi_env = self.env_store.environments.len() > 1;
+                let env_label = self.env_display_name(&self.active_env_id);
+                let env_is_remote = self.is_remote_active();
+                let env_online = self.daemon_online;
                 scroll_col = scroll_col.child(
                     div()
                         .mt_24()
@@ -2310,41 +2310,101 @@ impl DiveApp {
                         )
                         .child(
                             div()
-                                .id("empty-project-badge")
                                 .mt_1()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .bg(rgb(theme.surface))
-                                .border_1()
-                                .border_color(rgb(theme.border))
-                                .hover(move |s| s.bg(rgb(theme.row_hover)))
-                                .cursor_pointer()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_1p5()
-                                .text_xs()
-                                .text_color(rgb(theme.text_muted))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.toggle_project_menu(cx)),
-                                )
-                                .child(icon(
-                                    if is_no_proj {
-                                        Icon::MessageSquare
-                                    } else {
-                                        Icon::Folder
-                                    },
-                                    12.5,
-                                    if is_no_proj {
-                                        theme.text_muted
-                                    } else {
-                                        theme.accent
-                                    },
-                                ))
-                                .child(proj_label.unwrap_or_else(|| "No Project".into()))
-                                .child(icon(Icon::ChevronDown, 11.0, theme.text_faint)),
+                                .gap_2()
+                                .when(multi_env, |el| {
+                                    el.child(
+                                        div()
+                                            .id("empty-env-badge")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(rgb(theme.surface))
+                                            .border_1()
+                                            .border_color(rgb(theme.border))
+                                            .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .text_color(rgb(theme.text_secondary))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_project_menu(cx)
+                                                }),
+                                            )
+                                            .child(icon(
+                                                if env_is_remote {
+                                                    Icon::Server
+                                                } else {
+                                                    Icon::Laptop
+                                                },
+                                                12.5,
+                                                theme.text_muted,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .size(px(5.5))
+                                                    .rounded_full()
+                                                    .bg(rgb(if env_online {
+                                                        theme.success
+                                                    } else {
+                                                        theme.text_faint
+                                                    })),
+                                            )
+                                            .child(env_label)
+                                            .child(icon(
+                                                Icon::ChevronDown,
+                                                11.0,
+                                                theme.text_faint,
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("empty-project-badge")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_full()
+                                        .bg(rgb(theme.surface))
+                                        .border_1()
+                                        .border_color(rgb(theme.border))
+                                        .hover(move |s| s.bg(rgb(theme.row_hover)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .text_color(rgb(theme.text_muted))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_project_menu(cx)
+                                            }),
+                                        )
+                                        .child(icon(
+                                            if is_no_proj {
+                                                Icon::MessageSquare
+                                            } else {
+                                                Icon::Folder
+                                            },
+                                            12.5,
+                                            if is_no_proj {
+                                                theme.text_muted
+                                            } else {
+                                                theme.accent
+                                            },
+                                        ))
+                                        .child(proj_label.unwrap_or_else(|| "No Project".into()))
+                                        .child(icon(Icon::ChevronDown, 11.0, theme.text_faint)),
+                                ),
                         ),
                 );
             } else {
@@ -2492,9 +2552,39 @@ impl DiveApp {
                 }
             }
 
+            let live_handoff_before_user = self
+                .active_stream()
+                .and_then(|s| s.live_handoff.as_ref())
+                .filter(|notice| {
+                    !self.events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            ThreadEvent::ContextHandoff { handoff_id, .. }
+                                if *handoff_id == notice.handoff_id
+                        )
+                    })
+                });
+            let last_user_event_idx = self
+                .events
+                .iter()
+                .rposition(|e| matches!(e, ThreadEvent::UserMessage { .. }));
+
             for item in feed {
                 match item {
                     FeedItem::Single(idx, ev) => {
+                        if Some(idx) == last_user_event_idx
+                            && let Some(notice) = live_handoff_before_user
+                        {
+                            scroll_col = scroll_col.child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(780.0))
+                                    .min_w_0()
+                                    .flex_shrink_0()
+                                    .child(self.render_live_handoff_notice(notice)),
+                            );
+                            rendered_count += 1;
+                        }
                         if let ThreadEvent::UserMessage {
                             content, images, ..
                         } = ev
@@ -2581,6 +2671,16 @@ impl DiveApp {
                         .min_w_0()
                         .flex_shrink_0()
                         .child(self.render_streaming_block(stream, &select_ctx, cx)),
+                );
+                rendered_count += 1;
+            } else if let Some(pending) = self.render_pending_handoff_divider() {
+                scroll_col = scroll_col.child(
+                    div()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .child(pending),
                 );
                 rendered_count += 1;
             }
@@ -4954,7 +5054,497 @@ impl DiveApp {
                     })
                     .into_any_element()
             }
+            ThreadEvent::ContextHandoff {
+                strategy,
+                from_provider,
+                from_model,
+                to_provider,
+                to_model,
+                reason,
+                selected_items,
+                omitted_items,
+                covered_from_turn,
+                covered_to_turn,
+                delivery_status,
+                summary,
+                ..
+            } => {
+                let expanded = self.expanded_items.contains(&idx);
+                let is_danger = matches!(
+                    delivery_status,
+                    dive_proto::ContextHandoffDeliveryStatus::Failed
+                ) || matches!(strategy, dive_proto::ContextHandoffStrategy::RecoveryFallback);
+                let has_details = !summary.trim().is_empty() || *selected_items > 0;
+                let pill = self.render_t3_handoff_pill(
+                    *strategy,
+                    from_provider.as_deref(),
+                    from_model.as_deref(),
+                    to_provider,
+                    to_model.as_deref(),
+                    reason.as_deref(),
+                    false,
+                    is_danger,
+                );
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .py_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("handoff-toggle-{idx}")))
+                            .w_full()
+                            .when(has_details, |el| el.cursor_pointer())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .when(has_details, |el| {
+                                el.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_item_expanded(idx, cx);
+                                    }),
+                                )
+                            })
+                            .child(div().flex_1().h(px(1.0)).bg(rgb(theme.border_subtle)))
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .when(has_details, |el| {
+                                        el.hover(move |s| s.bg(rgb(theme.row_hover)))
+                                    })
+                                    .child(pill),
+                            )
+                            .child(div().flex_1().h(px(1.0)).bg(rgb(theme.border_subtle))),
+                    )
+                    .when(expanded && has_details, |el| {
+                        let meta_line = {
+                            let mut parts = vec![strategy.label().to_string()];
+                            if *covered_to_turn > 0 {
+                                if *covered_from_turn == *covered_to_turn {
+                                    parts.push(format!("Turn {covered_to_turn}"));
+                                } else {
+                                    parts.push(format!(
+                                        "Turns {covered_from_turn}–{covered_to_turn}"
+                                    ));
+                                }
+                            }
+                            if *selected_items > 0 {
+                                if *omitted_items > 0 {
+                                    parts.push(format!(
+                                        "{selected_items} items carried · {omitted_items} omitted"
+                                    ));
+                                } else {
+                                    parts.push(format!("{selected_items} items carried"));
+                                }
+                            }
+                            parts.join(" · ")
+                        };
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_2p5()
+                                .rounded_xl()
+                                .bg(rgb(theme.surface))
+                                .border_1()
+                                .border_color(rgb(theme.border_subtle))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(if is_danger {
+                                            theme.error
+                                        } else {
+                                            theme.text_secondary
+                                        }))
+                                        .child(meta_line),
+                                )
+                                .when(!summary.trim().is_empty(), |el2| {
+                                    el2.child(render_markdown(
+                                        &format!("handoff-{idx}"),
+                                        summary,
+                                        theme,
+                                        self.appearance.code_font(),
+                                        self.appearance.config.code_font_size as f32,
+                                        select_ctx,
+                                        cx,
+                                    ))
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            }
         }
+    }
+
+    fn provider_display_name(&self, provider_id: &str) -> String {
+        self.runtime_settings
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| provider_id.to_string())
+    }
+
+    fn provider_accent_color(&self, provider_id: &str) -> u32 {
+        let p = self
+            .runtime_settings
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id);
+        provider_brand_color(p)
+    }
+
+    fn format_handoff_endpoint(
+        &self,
+        provider_id: &str,
+        model: Option<&str>,
+        include_provider: bool,
+    ) -> String {
+        let model_trimmed = model.map(str::trim).filter(|s| !s.is_empty());
+        let pname = self.provider_display_name(provider_id);
+        match (include_provider, model_trimmed) {
+            (false, Some(m)) => m.to_string(),
+            (true, Some(m)) if !pname.eq_ignore_ascii_case(m) => format!("{pname} · {m}"),
+            (_, Some(m)) => m.to_string(),
+            (_, None) => pname,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_t3_handoff_pill(
+        &self,
+        strategy: dive_proto::ContextHandoffStrategy,
+        from_provider: Option<&str>,
+        from_model: Option<&str>,
+        to_provider: &str,
+        to_model: Option<&str>,
+        reason: Option<&str>,
+        pending: bool,
+        is_danger: bool,
+    ) -> gpui::Div {
+        let theme = self.theme();
+        let base_color = if is_danger {
+            theme.error
+        } else {
+            theme.text_muted
+        };
+
+        if matches!(strategy, dive_proto::ContextHandoffStrategy::FreshContext) {
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.0))
+                .text_color(rgb(theme.text_muted))
+                .child(icon(Icon::Sparkles, 11.5, theme.text_muted))
+                .child(div().font_weight(FontWeight::MEDIUM).child("New session"));
+        }
+        if matches!(strategy, dive_proto::ContextHandoffStrategy::ForkContext) {
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.0))
+                .text_color(rgb(theme.text_muted))
+                .child(icon(Icon::GitBranch, 11.5, theme.text_muted))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Forked from conversation"),
+                );
+        }
+        if matches!(
+            strategy,
+            dive_proto::ContextHandoffStrategy::WorktreeHandoff
+        ) {
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.0))
+                .text_color(rgb(theme.text_muted))
+                .child(icon(Icon::GitBranch, 11.5, theme.text_muted))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Worktree handoff"),
+                );
+        }
+
+        if reason == Some("model_switch") {
+            let from_lbl = from_model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| from_provider.unwrap_or("previous"));
+            let to_lbl = to_model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(to_provider);
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.0))
+                .text_color(rgb(theme.text_muted))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(from_lbl.to_string()),
+                )
+                .child(icon(Icon::ArrowRight, 11.0, theme.text_faint))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(to_lbl.to_string()),
+                );
+        }
+
+        let label: &'static str = if pending {
+            "Context handoff pending"
+        } else {
+            match strategy {
+                dive_proto::ContextHandoffStrategy::RecoveryFallback => {
+                    "Context handoff · Recovery"
+                }
+                dive_proto::ContextHandoffStrategy::ForkDelta => "Merged from fork",
+                dive_proto::ContextHandoffStrategy::ImportedContext => "Imported context",
+                _ => "Context handoff",
+            }
+        };
+        let lead_icon = if is_danger {
+            Icon::AlertTriangle
+        } else {
+            Icon::ArrowLeftRight
+        };
+        let same_provider = from_provider.is_none_or(|f| f == to_provider);
+        let include_provider = !same_provider;
+
+        let from_chip = from_provider.map(|fp| {
+            let lbl = self.format_handoff_endpoint(fp, from_model, include_provider);
+            let col = if is_danger {
+                theme.error
+            } else {
+                self.provider_accent_color(fp)
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(div().size(px(5.5)).rounded_full().bg(rgb(col)))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if is_danger {
+                            theme.error
+                        } else {
+                            theme.text_secondary
+                        }))
+                        .child(lbl),
+                )
+        });
+        let to_lbl = self.format_handoff_endpoint(to_provider, to_model, include_provider);
+        let to_col = if is_danger {
+            theme.error
+        } else {
+            self.provider_accent_color(to_provider)
+        };
+        let to_chip = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(div().size(px(5.5)).rounded_full().bg(rgb(to_col)))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if is_danger {
+                        theme.error
+                    } else {
+                        theme.text_secondary
+                    }))
+                    .child(to_lbl),
+            );
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_size(px(11.0))
+            .text_color(rgb(base_color))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon(lead_icon, 11.5, base_color))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(label)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .when_some(from_chip, |el, chip| {
+                        el.child(chip)
+                            .child(icon(Icon::ArrowRight, 11.0, theme.text_faint))
+                    })
+                    .child(to_chip),
+            )
+    }
+
+    fn render_live_handoff_notice(&self, notice: &dive_proto::ContextHandoffNotice) -> gpui::Div {
+        let theme = self.theme();
+        let is_danger = matches!(
+            notice.strategy,
+            dive_proto::ContextHandoffStrategy::RecoveryFallback
+        );
+        let pill = self.render_t3_handoff_pill(
+            notice.strategy,
+            notice.from_provider.as_deref(),
+            notice.from_model.as_deref(),
+            &notice.to_provider,
+            notice.to_model.as_deref(),
+            notice.reason.as_deref(),
+            false,
+            is_danger,
+        );
+        div()
+            .w_full()
+            .min_w_0()
+            .py_1p5()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().h(px(1.0)).bg(rgb(theme.border_subtle)))
+            .child(div().px_2p5().py_0p5().rounded_full().child(pill))
+            .child(div().flex_1().h(px(1.0)).bg(rgb(theme.border_subtle)))
+    }
+
+    /// T3-style live `Context handoff pending` divider rendered at the bottom of the timeline
+    /// before the user sends their next message whenever switching provider or model family.
+    fn render_pending_handoff_divider(&self) -> Option<gpui::Div> {
+        let tid = self.active_thread?;
+        let after_fresh = match self.events.iter().rposition(|ev| {
+            matches!(
+                ev,
+                ThreadEvent::ContextHandoff {
+                    strategy: dive_proto::ContextHandoffStrategy::FreshContext,
+                    ..
+                }
+            )
+        }) {
+            Some(i) => &self.events[i + 1..],
+            None => &self.events[..],
+        };
+        let has_prior_turn = after_fresh.iter().any(|e| {
+            matches!(
+                e,
+                ThreadEvent::UserMessage { .. } | ThreadEvent::AssistantMessage { .. }
+            )
+        });
+        if !has_prior_turn {
+            return None;
+        }
+
+        let thread_meta = self.threads.iter().find(|t| t.id == tid);
+        let (last_pid, last_model): (String, Option<String>) = if let Some(pid) =
+            thread_meta.and_then(|t| t.last_provider_id.clone())
+        {
+            (pid, thread_meta.and_then(|t| t.last_model.clone()))
+        } else {
+            after_fresh.iter().rev().find_map(|ev| match ev {
+                ThreadEvent::ContextHandoff {
+                    to_provider,
+                    to_model,
+                    ..
+                } if to_provider != "worktree" && to_provider != "local" => {
+                    Some((to_provider.clone(), to_model.clone()))
+                }
+                _ => None,
+            })?
+        };
+
+        let target_pid = self.runtime_settings.active_provider_id.as_str();
+        let target_model = self.runtime_settings.active_model.as_str();
+        let protocol_changed = last_pid == target_pid
+            && last_model
+                .as_deref()
+                .zip(
+                    self.runtime_settings
+                        .providers
+                        .iter()
+                        .find(|p| p.id == target_pid),
+                )
+                .is_some_and(|(lm, prov)| {
+                    prov.protocol_for_model(lm) != prov.protocol_for_model(target_model)
+                });
+        let needs_handoff = dive_proto::requires_context_handoff(
+            &last_pid,
+            last_model.as_deref(),
+            target_pid,
+            Some(target_model),
+        ) || protocol_changed;
+        let same_family_switch = dive_proto::is_same_family_model_switch(
+            &last_pid,
+            last_model.as_deref(),
+            target_pid,
+            Some(target_model),
+        ) && !protocol_changed;
+        if !needs_handoff && !same_family_switch {
+            return None;
+        }
+
+        let theme = self.theme();
+        let pill = self.render_t3_handoff_pill(
+            dive_proto::ContextHandoffStrategy::FullThread,
+            Some(&last_pid),
+            last_model.as_deref(),
+            target_pid,
+            Some(target_model),
+            if same_family_switch {
+                Some("model_switch")
+            } else {
+                Some("pending")
+            },
+            needs_handoff,
+            false,
+        );
+        Some(
+            div()
+                .w_full()
+                .min_w_0()
+                .py_1p5()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().h(px(1.0)).bg(rgb(theme.border_subtle)))
+                .child(div().px_2p5().py_0p5().rounded_full().child(pill))
+                .child(div().flex_1().h(px(1.0)).bg(rgb(theme.border_subtle))),
+        )
     }
 }
 
@@ -4980,6 +5570,7 @@ fn compute_active_turn_skip_from(
 
 /// Computes cumulative work duration (in seconds) across all turns in a session so the topbar
 /// can display total elapsed work time persistently above the conversation feed.
+#[cfg(test)]
 fn compute_total_work_secs(events: &[ThreadEvent], active_stream_elapsed: Option<f32>) -> f32 {
     let skip_from = compute_active_turn_skip_from(events, active_stream_elapsed.is_some());
     let mut total_secs = 0.0f32;
@@ -5020,7 +5611,9 @@ fn compute_total_work_secs(events: &[ThreadEvent], active_stream_elapsed: Option
                     flush_turn(&mut turn_start, &mut turn_last_work, &mut total_secs);
                 }
             }
-            ThreadEvent::Compacted { .. } | ThreadEvent::SubagentUpdated { .. } => {}
+            ThreadEvent::Compacted { .. }
+            | ThreadEvent::SubagentUpdated { .. }
+            | ThreadEvent::ContextHandoff { .. } => {}
         }
     }
     flush_turn(&mut turn_start, &mut turn_last_work, &mut total_secs);
@@ -5296,7 +5889,10 @@ mod tests {
             shared_in_ocean: false,
             pinned: false,
             archived: false,
+            parent_thread_id: None,
             snoozed_until: None,
+            last_provider_id: None,
+            last_model: None,
             created_at: now,
             updated_at: now,
         };
@@ -5319,7 +5915,10 @@ mod tests {
             shared_in_ocean: false,
             pinned: false,
             archived: false,
+            parent_thread_id: None,
             snoozed_until: None,
+            last_provider_id: None,
+            last_model: None,
             created_at: now,
             updated_at: now,
         };

@@ -4,8 +4,9 @@ use crate::identity::{IslandEndpoint, OceanId, WhaleId, WhaleProfile};
 use crate::presence::{PresenceEvent, WhaleActivity};
 use crate::runtime::{ProviderProtocol, ReasoningEffort, RuntimeSettingsSnapshot, SandboxMode};
 use crate::thread::{
-    FileAttachment, GitWorktreeInfo, ImageAttachment, ModelRole, SubagentActivity, ThreadEvent,
-    ThreadId, ThreadSummary, TokenUsage, ToolCall, ToolResult, WorktreeListSnapshot,
+    ContextHandoffNotice, FileAttachment, GitWorktreeInfo, ImageAttachment, ModelRole,
+    SubagentActivity, ThreadEvent, ThreadHandoffExport, ThreadId, ThreadReadResponse,
+    ThreadReadView, ThreadSummary, TokenUsage, ToolCall, ToolResult, WorktreeListSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -142,6 +143,8 @@ pub enum RpcResponse {
     Profile(WhaleProfile),
     Threads(Vec<ThreadSummary>),
     ThreadEvents(Vec<ThreadEvent>),
+    ThreadRead(ThreadReadResponse),
+    ThreadHandoffExported(ThreadHandoffExport),
     Inference(InferenceResponse),
     Control(Box<LocalIpcResponse>),
     Ack,
@@ -211,6 +214,60 @@ pub enum LocalIpcRequest {
     },
     DuplicateThread {
         thread_id: ThreadId,
+    },
+    /// Fork a thread into a new child thread (with `parent_thread_id` lineage and fresh provider
+    /// session bindings so the next turn automatically receives portable fork context).
+    ForkThread {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up_to_event_index: Option<usize>,
+    },
+    /// Merge a forked child thread's delta back into its parent (or explicit `target_thread_id`)
+    /// by recording a `ForkDelta` context handoff event.
+    MergeBackThread {
+        source_thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_thread_id: Option<ThreadId>,
+    },
+    /// Insert a `FreshContext` (`/clear`) context boundary and evict live ACP sessions for the thread.
+    ClearThreadContext {
+        thread_id: ThreadId,
+    },
+    /// Paginated timeline reader mirroring T3 Code's `t3_thread_read` (used by CLI and omitted-item recovery).
+    ReadThread {
+        thread_id: ThreadId,
+        #[serde(default)]
+        view: ThreadReadView,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_position: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_position: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_chars_per_item: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_offset: Option<usize>,
+    },
+    /// Export a thread into a portable context handoff bundle for cross-machine or cross-daemon move.
+    ExportThreadHandoff {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuation_prompt: Option<String>,
+    },
+    /// Import a portable thread handoff bundle into this daemon as a new thread.
+    ImportThread {
+        export: ThreadHandoffExport,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_label: Option<String>,
     },
     DeleteThread {
         thread_id: ThreadId,
@@ -282,6 +339,8 @@ pub enum LocalIpcRequest {
         base_url: String,
         api_key: Option<String>,
         models: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        model_protocols: std::collections::BTreeMap<String, ProviderProtocol>,
         #[serde(default)]
         preset_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -369,6 +428,7 @@ pub enum TurnStreamChunk {
     ToolCompleted(ToolResult),
     Usage(TokenUsage),
     SubagentUpdated(SubagentActivity),
+    ContextHandoff(ContextHandoffNotice),
     TitleGenerating,
     TitleUpdated(ThreadSummary),
 }
@@ -389,6 +449,8 @@ pub enum LocalIpcResponse {
     ThreadCreated(ThreadSummary),
     ThreadUpdated(ThreadSummary),
     ThreadEvents(Vec<ThreadEvent>),
+    ThreadRead(ThreadReadResponse),
+    ThreadHandoffExported(ThreadHandoffExport),
     StreamChunk {
         thread_id: ThreadId,
         chunk: TurnStreamChunk,

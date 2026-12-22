@@ -6,6 +6,7 @@
 //! can invoke Dive over stdio or any async stream.
 
 use crate::subagent::register_subagent_tool;
+use crate::thread_tools::register_thread_tools;
 use crate::tools::{register_default_tools_with_jobs, register_web_tools};
 use crate::{CancelSignal, HarnessEngine, HarnessError, ToolRegistry};
 use async_trait::async_trait;
@@ -234,6 +235,7 @@ impl CoreAcpBackend {
         let mut registry = ToolRegistry::new();
         register_default_tools_with_jobs(&mut registry, self.jobs.clone());
         register_web_tools(&mut registry, provider.clone());
+        register_thread_tools(&mut registry, self.store.clone(), None);
         let subagents = register_subagent_tool(
             &mut registry,
             provider.clone(),
@@ -318,7 +320,10 @@ impl AcpAgentBackend for CoreAcpBackend {
             shared_in_ocean: false,
             pinned: false,
             archived: false,
+            parent_thread_id: None,
             snoozed_until: None,
+            last_provider_id: None,
+            last_model: None,
             created_at: now,
             updated_at: now,
         };
@@ -412,7 +417,9 @@ impl AcpAgentBackend for CoreAcpBackend {
                         let _ = emitter.emit(req.session_id.clone(), upd);
                     }
                 }
-                ThreadEvent::Compacted { .. } | ThreadEvent::SubagentUpdated { .. } => {}
+                ThreadEvent::Compacted { .. }
+                | ThreadEvent::SubagentUpdated { .. }
+                | ThreadEvent::ContextHandoff { .. } => {}
             }
         }
 

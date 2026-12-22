@@ -70,6 +70,12 @@ fn main() {
         cx.spawn(async move |cx| {
             let window = opening.await?;
             cx.update(|cx| {
+                let win_esc = window;
+                cx.on_action(move |action: &app::EscapeAction, cx| {
+                    let _ = win_esc.update(cx, |app, window, cx| {
+                        app.on_escape(action, window, cx);
+                    });
+                });
                 let _ = window.update(cx, |app, window, cx| {
                     app.focus_prompt(window, cx);
                     cx.activate(true);

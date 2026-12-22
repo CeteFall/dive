@@ -6,8 +6,9 @@ use dive_harness::SandboxAcpClientHandler;
 use dive_island::{IslandConfig, IslandServer};
 use dive_proto::{
     DEFAULT_REMOTE_PORT, IslandEndpoint, LocalIpcRequest, LocalIpcResponse, OceanId, OceanInvite,
-    ProviderProtocol, ReasoningEffort, RolePreset, RpcRequest, SandboxMode, ThreadId, TurnId,
-    TurnStreamChunk, WhaleId, builtin_provider_presets, find_provider_preset,
+    ProviderProtocol, ReasoningEffort, RolePreset, RpcRequest, SandboxMode, ThreadHandoffExport,
+    ThreadId, ThreadReadView, TurnId, TurnStreamChunk, WhaleId, builtin_provider_presets,
+    find_provider_preset,
 };
 use dive_sandbox::SandboxPolicy;
 use dive_server::ipc::{
@@ -174,6 +175,7 @@ enum Commands {
         action: PeerCommands,
     },
     /// Manage local coding Threads on the running Whale daemon.
+    #[command(visible_alias = "thread")]
     Threads {
         #[command(subcommand)]
         action: ThreadCommands,
@@ -298,6 +300,21 @@ enum PeerCommands {
     Revoke { whale_id: String },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliThreadReadView {
+    Messages,
+    Activity,
+}
+
+impl From<CliThreadReadView> for ThreadReadView {
+    fn from(v: CliThreadReadView) -> Self {
+        match v {
+            CliThreadReadView::Messages => ThreadReadView::Messages,
+            CliThreadReadView::Activity => ThreadReadView::Activity,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum ThreadCommands {
     /// List Threads stored in the local Whale daemon.
@@ -319,6 +336,57 @@ enum ThreadCommands {
         /// Repository / project directory (defaults to current working directory).
         #[arg(long)]
         repo: Option<PathBuf>,
+    },
+    /// Read a Thread's paginated timeline or recover an omitted Context Handoff item (`item_id` + `text_offset`).
+    Read {
+        /// Thread UUID.
+        thread_id: String,
+        #[arg(long, value_enum, default_value = "messages")]
+        view: CliThreadReadView,
+        #[arg(long)]
+        item_id: Option<String>,
+        #[arg(long)]
+        after_position: Option<i64>,
+        #[arg(long)]
+        before_position: Option<usize>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long = "max-chars")]
+        max_chars_per_item: Option<usize>,
+        #[arg(long)]
+        text_offset: Option<usize>,
+    },
+    /// Fork a Thread into a new child thread with fresh provider bindings.
+    Fork {
+        thread_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        up_to_event: Option<usize>,
+    },
+    /// Merge a forked Thread's delta back into its parent thread via a ForkDelta handoff.
+    MergeBack {
+        source_thread_id: String,
+        #[arg(long)]
+        target_thread_id: Option<String>,
+    },
+    /// Start a fresh context boundary (`/clear`) on a Thread and evict its live ACP sessions.
+    Clear { thread_id: String },
+    /// Export a portable Context Handoff JSON bundle for moving a Thread across machines.
+    Export {
+        thread_id: String,
+        #[arg(long)]
+        continuation_prompt: Option<String>,
+    },
+    /// Import a portable Context Handoff JSON bundle (file path or inline JSON) as a new Thread.
+    Import {
+        bundle: String,
+        #[arg(long)]
+        worktree: Option<String>,
+        #[arg(long)]
+        project_root: Option<String>,
+        #[arg(long)]
+        source_label: Option<String>,
     },
 }
 
@@ -779,6 +847,15 @@ async fn main() -> Result<()> {
                                         let status = if res.is_error { "ERR" } else { "OK" };
                                         eprintln!("[tool] {} -> {status}", res.name);
                                     }
+                                    TurnStreamChunk::ContextHandoff(h) => {
+                                        eprintln!(
+                                            "\n[handoff] {} -> {} ({} items, {} omitted)",
+                                            h.strategy.label(),
+                                            h.to_provider,
+                                            h.selected_items,
+                                            h.omitted_items
+                                        );
+                                    }
                                     _ => {}
                                 }
                             }
@@ -1036,6 +1113,156 @@ async fn main() -> Result<()> {
                         create_worktree: create_wt,
                         base_ref: base,
                         shared_in_ocean: shared,
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            ThreadCommands::Read {
+                thread_id,
+                view,
+                item_id,
+                after_position,
+                before_position,
+                limit,
+                max_chars_per_item,
+                text_offset,
+            } => {
+                let tid = ThreadId(uuid::Uuid::parse_str(&thread_id).context("invalid thread UUID")?);
+                let proto_view: ThreadReadView = view.into();
+                match call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::ReadThread {
+                        thread_id: tid,
+                        view: proto_view,
+                        item_id: item_id.clone(),
+                        after_position,
+                        before_position,
+                        limit,
+                        max_chars_per_item,
+                        text_offset,
+                    },
+                )
+                .await
+                {
+                    Ok(LocalIpcResponse::ThreadRead(resp)) => {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    Ok(LocalIpcResponse::Error(e)) => bail!("{}: {}", e.code, e.message),
+                    _ => {
+                        // Offline fallback: read directly from local SQLite store so external
+                        // ACP harnesses can always recover omitted handoff items.
+                        let store = open_default_store(Some(&cli.data_dir.join("dive.sqlite")))?;
+                        let thread = store
+                            .get_thread(tid)?
+                            .ok_or_else(|| anyhow::anyhow!("thread `{thread_id}` not found"))?;
+                        let events = store.load_events_with_seq(tid)?;
+                        let resp = dive_harness::read_thread_timeline(
+                            thread,
+                            &events,
+                            &dive_harness::ThreadReadQuery {
+                                view: proto_view,
+                                item_id,
+                                after_position,
+                                before_position,
+                                limit,
+                                max_chars_per_item,
+                                text_offset,
+                            },
+                        );
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                }
+            }
+            ThreadCommands::Fork {
+                thread_id,
+                title,
+                up_to_event,
+            } => {
+                let tid = ThreadId(uuid::Uuid::parse_str(&thread_id).context("invalid thread UUID")?);
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::ForkThread {
+                        thread_id: tid,
+                        title,
+                        up_to_event_index: up_to_event,
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            ThreadCommands::MergeBack {
+                source_thread_id,
+                target_thread_id,
+            } => {
+                let src = ThreadId(
+                    uuid::Uuid::parse_str(&source_thread_id).context("invalid source thread UUID")?,
+                );
+                let dst = match target_thread_id {
+                    Some(s) => Some(ThreadId(
+                        uuid::Uuid::parse_str(&s).context("invalid target thread UUID")?,
+                    )),
+                    None => None,
+                };
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::MergeBackThread {
+                        source_thread_id: src,
+                        target_thread_id: dst,
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            ThreadCommands::Clear { thread_id } => {
+                let tid = ThreadId(uuid::Uuid::parse_str(&thread_id).context("invalid thread UUID")?);
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::ClearThreadContext { thread_id: tid },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            ThreadCommands::Export {
+                thread_id,
+                continuation_prompt,
+            } => {
+                let tid = ThreadId(uuid::Uuid::parse_str(&thread_id).context("invalid thread UUID")?);
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::ExportThreadHandoff {
+                        thread_id: tid,
+                        continuation_prompt,
+                    },
+                )
+                .await?;
+                match resp {
+                    LocalIpcResponse::ThreadHandoffExported(export) => {
+                        println!("{}", serde_json::to_string_pretty(&export)?);
+                    }
+                    other => println!("{}", serde_json::to_string_pretty(&other)?),
+                }
+            }
+            ThreadCommands::Import {
+                bundle,
+                worktree,
+                project_root,
+                source_label,
+            } => {
+                let raw = if std::path::Path::new(&bundle).exists() {
+                    std::fs::read_to_string(&bundle)?
+                } else {
+                    bundle
+                };
+                let export: ThreadHandoffExport =
+                    serde_json::from_str(&raw).context("failed to parse handoff export JSON")?;
+                let resp = call_local_ipc(
+                    &sock,
+                    &LocalIpcRequest::ImportThread {
+                        export,
+                        worktree,
+                        project_root,
+                        source_label,
                     },
                 )
                 .await?;
@@ -1337,6 +1564,7 @@ async fn main() -> Result<()> {
                         base_url: base_url.unwrap_or(meta.base_url),
                         api_key,
                         models: resolved_models,
+                        model_protocols: BTreeMap::new(),
                         preset_id: Some(meta.id),
                         context_window: parsed_cw,
                         max_output_tokens: parsed_max_out,
@@ -1373,6 +1601,7 @@ async fn main() -> Result<()> {
                         base_url: format!("acp://{cmd}"),
                         api_key: None,
                         models: resolved_models,
+                        model_protocols: BTreeMap::new(),
                         preset_id: None,
                         context_window: None,
                         max_output_tokens: None,
@@ -1426,6 +1655,7 @@ async fn main() -> Result<()> {
                         base_url,
                         api_key,
                         models,
+                        model_protocols: BTreeMap::new(),
                         preset_id: None,
                         context_window: parsed_cw,
                         max_output_tokens: parsed_max_out,

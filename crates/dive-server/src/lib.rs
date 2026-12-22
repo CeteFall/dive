@@ -14,7 +14,7 @@ use config::{expand_tilde, slugify_id};
 use dive_auth::{AuthError, PolicyGate, WhaleKeypair};
 use dive_harness::{
     HarnessEngine, ToolRegistry, register_default_tools_with_jobs, register_subagent_tool,
-    register_web_tools,
+    register_thread_tools, register_web_tools,
 };
 use dive_llm::{DeepSeekProvider, ModelProvider};
 use dive_net::{NetError, NetworkConfig, WhaleNetwork};
@@ -147,6 +147,7 @@ pub(crate) fn build_agent_system_prompt(
          - **Batch independent tool calls**: emit independent read-only calls—and independent `write_file`/`edit_file` calls targeting different files—together in the same step so they execute in parallel.\n\
          - **Use `subagent` selectively (avoid overhead on small tasks)**: `subagent` workers share the local workspace directory on disk with a fresh LLM context window. Only spawn subagents for genuinely large, independent multi-module workstreams where parallel context saves real wall time; do **not** delegate quick shell commands, package/asset downloads, or small single-file modules that you can complete directly in 1–2 steps. When delegating parallel `workspace` edits, pass disjoint `files` ownership and avoid repeatedly polling a slow worker once the main thread has already achieved and verified the goal.\n\
          - **External ACP harnesses**: When asked to call or delegate work to another coding harness (`agy`, `pi`, `opencode`, `codex`, `claude`, or any custom ACP command), use the `acp_delegate` tool.\n\
+         - **Thread history & context handoff**: Use `thread_read` (with `view: \"activity\"`, `item_id`, and `text_offset`) to inspect another session or recover omitted items referenced in a context handoff; use `thread_list` to find related threads; use `thread_handoff` to prepare portable context packets, fork/merge-back threads, or propose moving this thread; use `worktree_handoff` to move a repository-root thread into a fresh isolated Git worktree.\n\
          - **Stay concise and verification-driven**: prefer clean, minimal, modular changes verified against real build/test feedback; keep progress notes brief during iterative tool calls, and once acceptance checks pass, deliver a concise, direct final summary without redundant essays.",
     );
     if let Some(rules) = project_rules {
@@ -172,6 +173,7 @@ impl WhaleDaemon {
         let mut registry = ToolRegistry::new();
         register_default_tools_with_jobs(&mut registry, jobs.clone());
         register_web_tools(&mut registry, provider.clone());
+        register_thread_tools(&mut registry, store.clone(), None);
         let subagents = register_subagent_tool(
             &mut registry,
             provider.clone(),
@@ -416,6 +418,7 @@ impl WhaleDaemon {
         base_url: String,
         api_key: Option<String>,
         models: Vec<String>,
+        model_protocols: BTreeMap<String, ProviderProtocol>,
         preset_id: Option<String>,
         context_window: Option<u64>,
         max_output_tokens: Option<u32>,
@@ -511,6 +514,25 @@ impl WhaleDaemon {
             "deepseek-reasoner".to_string()
         };
 
+        let sanitize_model_protocols =
+            |resolved_models: &[String]| -> BTreeMap<String, ProviderProtocol> {
+                if protocol.is_acp() {
+                    return BTreeMap::new();
+                }
+                let mut cleaned = BTreeMap::new();
+                for (m, proto) in &model_protocols {
+                    let trimmed = m.trim();
+                    if !trimmed.is_empty()
+                        && !proto.is_acp()
+                        && *proto != protocol
+                        && resolved_models.iter().any(|cand| cand == trimmed)
+                    {
+                        cleaned.insert(trimmed.to_string(), *proto);
+                    }
+                }
+                cleaned
+            };
+
         let first_model =
             if let Some(existing) = state.providers.iter_mut().find(|p| p.id == target_id) {
                 existing.name = name;
@@ -536,6 +558,7 @@ impl WhaleDaemon {
                         .map(|p| p.default_models)
                         .unwrap_or_else(|| vec![default_fallback_model]);
                 }
+                existing.model_protocols = sanitize_model_protocols(&existing.models);
                 existing.models[0].clone()
             } else {
                 let new_models = if cleaned_models.is_empty() {
@@ -546,6 +569,7 @@ impl WhaleDaemon {
                 } else {
                     cleaned_models
                 };
+                let cleaned_model_protocols = sanitize_model_protocols(&new_models);
                 let explicit_key = api_key
                     .map(|k| k.trim().to_string())
                     .filter(|k| !k.is_empty());
@@ -569,6 +593,7 @@ impl WhaleDaemon {
                     context_window,
                     max_output_tokens,
                     model_context_windows: BTreeMap::new(),
+                    model_protocols: cleaned_model_protocols,
                     acp_command: resolved_acp_command,
                     acp_args: resolved_acp_args,
                     acp_env: resolved_acp_env,
@@ -577,8 +602,17 @@ impl WhaleDaemon {
             };
 
         if make_active {
+            let switching_provider = state.active_provider_id != target_id;
+            let still_present = state
+                .providers
+                .iter()
+                .find(|p| p.id == target_id)
+                .map(|p| p.models.contains(&state.active_model))
+                .unwrap_or(false);
             state.active_provider_id = target_id;
-            state.active_model = first_model;
+            if switching_provider || !still_present {
+                state.active_model = first_model;
+            }
         } else if state.active_provider_id == target_id {
             let still_present = state
                 .providers
@@ -1000,7 +1034,10 @@ impl WhaleDaemon {
             shared_in_ocean,
             pinned: false,
             archived: false,
+            parent_thread_id: None,
             snoozed_until: None,
+            last_provider_id: None,
+            last_model: None,
             created_at: now,
             updated_at: now,
         };
@@ -1343,7 +1380,7 @@ mod tests {
         assert_eq!(snap.reasoning_effort, ReasoningEffort::Medium);
         assert_eq!(snap.sandbox_mode, SandboxMode::WorktreeOnly);
         assert!(snap.providers.iter().any(|p| p.id == "deepseek"));
-        assert!(snap.providers.iter().any(|p| p.id == "ollama"));
+        assert!(!snap.providers.iter().any(|p| p.id == "ollama"));
         assert!(
             snap.providers
                 .iter()
@@ -1391,6 +1428,7 @@ mod tests {
                         "deepseek/deepseek-r1".into(),
                         "deepseek/deepseek-chat".into(),
                     ],
+                    model_protocols: BTreeMap::new(),
                     preset_id: Some("openrouter".into()),
                     context_window: Some(200_000),
                     max_output_tokens: Some(32_768),
@@ -1505,6 +1543,7 @@ mod tests {
                     base_url: "https://api.anthropic.com/v1".into(),
                     api_key: Some("sk-ant-test".into()),
                     models: vec![],
+                    model_protocols: BTreeMap::new(),
                     preset_id: Some("anthropic".into()),
                     context_window: None,
                     max_output_tokens: None,
@@ -1538,6 +1577,7 @@ mod tests {
                     base_url: custom_url.clone(),
                     api_key: Some("sk-custom-secret".into()),
                     models: vec!["placeholder-model".into()],
+                    model_protocols: BTreeMap::new(),
                     preset_id: None,
                     context_window: None,
                     max_output_tokens: None,
@@ -1572,6 +1612,7 @@ mod tests {
                     base_url: "not-a-url".into(),
                     api_key: None,
                     models: vec!["x".into()],
+                    model_protocols: BTreeMap::new(),
                     preset_id: None,
                     context_window: None,
                     max_output_tokens: None,
@@ -1654,6 +1695,7 @@ mod tests {
                     base_url: String::new(),
                     api_key: None,
                     models: vec![],
+                    model_protocols: BTreeMap::new(),
                     preset_id: Some("opencode".into()),
                     context_window: None,
                     max_output_tokens: None,
@@ -1687,6 +1729,7 @@ mod tests {
                     base_url: String::new(),
                     api_key: None,
                     models: vec!["fast".into()],
+                    model_protocols: BTreeMap::new(),
                     preset_id: None,
                     context_window: None,
                     max_output_tokens: None,
@@ -1814,6 +1857,7 @@ mod tests {
                 base_url: "https://openrouter.ai/api/v1".into(),
                 api_key: Some("sk-or-test".into()),
                 models: vec!["openai/gpt-4.1".into()],
+                model_protocols: BTreeMap::new(),
                 preset_id: Some("openrouter".into()),
                 context_window: Some(200_000),
                 max_output_tokens: Some(16_384),
@@ -1876,6 +1920,109 @@ mod tests {
         }
 
         handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persists_and_routes_per_model_protocol_overrides() {
+        let dir = std::env::temp_dir().join(format!("dive-model-proto-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime_path = dir.join("runtime.json");
+
+        let make_daemon = || test_daemon(dir.clone(), Some(runtime_path.clone()));
+        let daemon = make_daemon();
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("gpt-6.3-astra".into(), ProviderProtocol::OpenAiResponses);
+        // Same as provider default -> should be sanitized out.
+        overrides.insert("deepseek-flash".into(), ProviderProtocol::Anthropic);
+        // Not in models list -> should be sanitized out.
+        overrides.insert("orphan-model".into(), ProviderProtocol::OpenAiCompatible);
+        // ACP cannot be used as an HTTP model override -> should be sanitized out.
+        overrides.insert("claude-sonnet-5-6".into(), ProviderProtocol::Acp);
+
+        let resp = daemon
+            .handle_local_ipc(
+                None,
+                LocalIpcRequest::UpsertProvider {
+                    id: String::new(),
+                    name: "ModelHub".into(),
+                    protocol: ProviderProtocol::Anthropic,
+                    base_url: "https://llm.modelhub.online/v1".into(),
+                    api_key: Some("sk-mh".into()),
+                    models: vec![
+                        "deepseek-flash".into(),
+                        "gpt-6.3-astra".into(),
+                        "claude-sonnet-5-6".into(),
+                    ],
+                    model_protocols: overrides,
+                    preset_id: None,
+                    context_window: None,
+                    max_output_tokens: None,
+                    acp_command: None,
+                    acp_args: vec![],
+                    acp_env: BTreeMap::new(),
+                    make_active: true,
+                },
+            )
+            .await;
+
+        let provider_id = match resp {
+            LocalIpcResponse::RuntimeSettings(snap) => {
+                let p = snap.providers.iter().find(|p| p.name == "ModelHub").unwrap();
+                assert_eq!(p.protocol, ProviderProtocol::Anthropic);
+                assert_eq!(p.model_protocols.len(), 1);
+                assert_eq!(
+                    p.model_protocols.get("gpt-6.3-astra"),
+                    Some(&ProviderProtocol::OpenAiResponses)
+                );
+                assert_eq!(
+                    p.protocol_for_model("deepseek-flash"),
+                    ProviderProtocol::Anthropic
+                );
+                assert_eq!(
+                    p.protocol_for_model("gpt-6.3-astra"),
+                    ProviderProtocol::OpenAiResponses
+                );
+                p.id.clone()
+            }
+            other => panic!("expected RuntimeSettings, got {other:?}"),
+        };
+
+        // Active model starts as deepseek-flash -> Anthropic
+        assert_eq!(
+            read_lock(&daemon.runtime_state)
+                .active_deepseek_config()
+                .protocol,
+            ProviderProtocol::Anthropic
+        );
+
+        // Switching to gpt-6.3-astra routes via OpenAiResponses
+        let _ = daemon
+            .select_provider(&provider_id, Some("gpt-6.3-astra".into()))
+            .unwrap();
+        assert_eq!(
+            read_lock(&daemon.runtime_state)
+                .active_deepseek_config()
+                .protocol,
+            ProviderProtocol::OpenAiResponses
+        );
+
+        // Survives daemon reload from runtime.json
+        let reloaded = make_daemon();
+        let snap = reloaded.runtime_settings();
+        let p = snap.providers.iter().find(|p| p.id == provider_id).unwrap();
+        assert_eq!(
+            p.protocol_for_model("gpt-6.3-astra"),
+            ProviderProtocol::OpenAiResponses
+        );
+        assert_eq!(
+            read_lock(&reloaded.runtime_state)
+                .active_deepseek_config()
+                .protocol,
+            ProviderProtocol::OpenAiResponses
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

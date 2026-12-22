@@ -1,4 +1,5 @@
 use crate::identity::WhaleId;
+use crate::runtime::ProviderProtocol;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -168,6 +169,206 @@ pub struct SubagentActivity {
     pub error: Option<String>,
 }
 
+/// Strategy describing how and why historical context was handed off between providers,
+/// native sessions, forks, worktrees, or machines (aligned with T3 Code's ContextHandoff model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextHandoffStrategy {
+    /// Full thread history since the latest context boundary handed off to a new provider/session.
+    FullThread,
+    /// Incremental delta since the target provider session last saw this thread (e.g. A → B → A).
+    DeltaSinceLastSeen,
+    /// Recovery handoff after an unrecoverable session error, resume/load failure, uncertain
+    /// delivery, or context-budget exhaustion forced a fresh native session.
+    RecoveryFallback,
+    /// Portable context handoff inherited when forking a conversation into a new thread.
+    ForkContext,
+    /// Merge-back delta handoff summarizing a forked thread's changes back into its parent thread.
+    ForkDelta,
+    /// Imported conversation context from another machine/environment or external export.
+    ImportedContext,
+    /// Thread moved into an isolated Git worktree, re-anchoring provider sessions to the new cwd.
+    WorktreeHandoff,
+    /// Agent-proposed handoff (e.g. move thread to another environment/provider) awaiting user action.
+    MoveProposal,
+    /// Explicit fresh-session boundary (`/clear`); subsequent handoffs do not pull earlier history.
+    FreshContext,
+}
+
+impl ContextHandoffStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FullThread => "Provider handoff",
+            Self::DeltaSinceLastSeen => "Delta handoff",
+            Self::RecoveryFallback => "Recovered context",
+            Self::ForkContext => "Fork context",
+            Self::ForkDelta => "Merge-back context",
+            Self::ImportedContext => "Imported context",
+            Self::WorktreeHandoff => "Worktree handoff",
+            Self::MoveProposal => "Handoff proposal",
+            Self::FreshContext => "Fresh session",
+        }
+    }
+
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::FullThread => "full_thread_summary",
+            Self::DeltaSinceLastSeen => "delta_since_target_last_seen",
+            Self::RecoveryFallback => "recovery_fallback",
+            Self::ForkContext => "fork_context",
+            Self::ForkDelta => "fork_delta_summary",
+            Self::ImportedContext => "manual_context",
+            Self::WorktreeHandoff => "worktree_handoff",
+            Self::MoveProposal => "move_proposal",
+            Self::FreshContext => "fresh_context",
+        }
+    }
+}
+
+/// Two-phase delivery state tracked per native provider session so crashes or ambiguous errors
+/// trigger clean fresh-session recovery instead of silent history loss or duplicate replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextHandoffDeliveryStatus {
+    /// Written before dispatching a prompt; if observed later without completion, delivery is uncertain.
+    #[default]
+    Pending,
+    /// Delivered inline prepended to the user prompt in the target native session.
+    Inline,
+    /// Injected via a native provider history-injection API.
+    Injected,
+    /// Replayed directly by Dive Core's native SQLite event-log harness.
+    Native,
+    /// Delivery failed before the prompt was accepted.
+    Failed,
+    /// Superseded by a newer fresh-session boundary or recovery handoff.
+    Superseded,
+}
+
+/// Live streaming notification emitted when a context handoff is prepared or triggered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextHandoffNotice {
+    pub handoff_id: Uuid,
+    pub strategy: ContextHandoffStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_model: Option<String>,
+    pub to_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub selected_items: usize,
+    #[serde(default)]
+    pub omitted_items: usize,
+    #[serde(default)]
+    pub covered_from_turn: u64,
+    #[serde(default)]
+    pub covered_to_turn: u64,
+    pub summary: String,
+}
+
+/// Durable per-`(thread_id, provider_id)` session binding persisted in SQLite so Dive can
+/// resume native ACP sessions across restarts, compute incremental deltas on A→B→A switches,
+/// and automatically recover with a full-thread handoff whenever native resume fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSessionBinding {
+    pub thread_id: ThreadId,
+    pub provider_id: String,
+    #[serde(default)]
+    pub provider_protocol: ProviderProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model: Option<String>,
+    /// Highest SQLite `thread_events.seq` already delivered to or produced by this provider session.
+    #[serde(default)]
+    pub last_event_seq: i64,
+    /// Highest 1-based user turn ordinal seen by this provider session.
+    #[serde(default)]
+    pub last_turn_ordinal: u64,
+    #[serde(default)]
+    pub delivery_status: ContextHandoffDeliveryStatus,
+    /// Item IDs (e.g. `ev-12`) already delivered via handoff into `native_session_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered_item_ids: Vec<String>,
+    /// Item IDs omitted by budget during handoff into `native_session_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_item_ids: Vec<String>,
+    /// Marked `true` when the native session failed or became unrecoverable and must be replaced.
+    #[serde(default)]
+    pub errored: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Timeline filter view for `thread_read` (mirroring T3 Code's `t3_thread_read`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadReadView {
+    #[default]
+    Messages,
+    Activity,
+}
+
+/// One paged item returned by `thread_read` (supporting `item_id` + `text_offset` recovery).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadTimelineItem {
+    pub position: usize,
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub role: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub text_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_text_offset: Option<usize>,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Structured paginated timeline response returned by `thread_read` / `LocalIpcRequest::ReadThread`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReadResponse {
+    pub thread: ThreadSummary,
+    pub total_items: usize,
+    pub items: Vec<ThreadTimelineItem>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_position: Option<usize>,
+    pub has_earlier: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_position: Option<usize>,
+}
+
+/// Portable thread handoff export bundle used to move or import a thread across environments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadHandoffExport {
+    pub source_thread_id: ThreadId,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    pub events: Vec<ThreadEvent>,
+    pub handoff_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_prompt: Option<String>,
+    pub selected_items: usize,
+    pub omitted_items: usize,
+    pub omitted_item_ids: Vec<String>,
+    pub exported_at: DateTime<Utc>,
+}
+
 /// Structured append-only event stream for a Thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -230,6 +431,39 @@ pub enum ThreadEvent {
     SubagentUpdated {
         thread_id: ThreadId,
         activity: SubagentActivity,
+        timestamp: DateTime<Utc>,
+    },
+    /// First-class persisted Context Handoff record emitted on provider switches, unrecoverable
+    /// session recovery, fork/merge-back transfers, worktree moves, imports, and `/clear` boundaries.
+    ContextHandoff {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        handoff_id: Uuid,
+        strategy: ContextHandoffStrategy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_model: Option<String>,
+        to_provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default)]
+        selected_items: usize,
+        #[serde(default)]
+        omitted_items: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        omitted_item_ids: Vec<String>,
+        #[serde(default)]
+        covered_from_turn: u64,
+        #[serde(default)]
+        covered_to_turn: u64,
+        #[serde(default)]
+        delivery_status: ContextHandoffDeliveryStatus,
+        summary: String,
         timestamp: DateTime<Utc>,
     },
 }
@@ -295,10 +529,19 @@ pub struct ThreadSummary {
     pub pinned: bool,
     #[serde(default)]
     pub archived: bool,
+    /// Optional parent thread when this thread was forked from another conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<ThreadId>,
     /// Optional UTC timestamp until which this thread is snoozed (hidden in the Snoozed shelf,
     /// waking automatically back into Active once `snoozed_until <= now`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<DateTime<Utc>>,
+    /// Most recent provider ID that executed a turn in this thread (from `provider_session_bindings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_provider_id: Option<String>,
+    /// Most recent model ID that executed a turn in this thread (from `provider_session_bindings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

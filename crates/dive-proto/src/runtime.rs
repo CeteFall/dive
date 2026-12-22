@@ -120,6 +120,15 @@ impl ProviderProtocol {
         }
     }
 
+    pub fn compact_label(self) -> &'static str {
+        match self {
+            ProviderProtocol::OpenAiCompatible => "Chat",
+            ProviderProtocol::OpenAiResponses => "Responses",
+            ProviderProtocol::Anthropic => "Anthropic",
+            ProviderProtocol::Acp => "ACP",
+        }
+    }
+
     pub fn description(self) -> &'static str {
         match self {
             ProviderProtocol::OpenAiCompatible => {
@@ -150,6 +159,12 @@ impl ProviderProtocol {
         ProviderProtocol::OpenAiResponses,
         ProviderProtocol::Anthropic,
         ProviderProtocol::Acp,
+    ];
+
+    pub const HTTP_PROTOCOLS: [ProviderProtocol; 3] = [
+        ProviderProtocol::OpenAiCompatible,
+        ProviderProtocol::OpenAiResponses,
+        ProviderProtocol::Anthropic,
     ];
 }
 
@@ -575,6 +590,108 @@ pub fn default_model_context_window(model: &str) -> u64 {
     }
 }
 
+/// Infer the canonical model family (e.g. `deepseek`, `openai`, `anthropic`, `google`, `qwen`)
+/// from a model identifier so cross-family switches on shared gateways (such as switching from
+/// `deepseek-flash` to `gpt-6.3-astra` on ModelHub or OpenRouter) trigger a proper context handoff
+/// and strip incompatible reasoning blocks.
+pub fn model_family(model: &str) -> String {
+    let trimmed = model.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let tail = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+    if tail.starts_with("deepseek") {
+        return "deepseek".into();
+    }
+    if tail.starts_with("claude") {
+        return "anthropic".into();
+    }
+    if tail.starts_with("gemini") || tail.starts_with("gemma") {
+        return "google".into();
+    }
+    if tail.starts_with("gpt")
+        || tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+        || tail.starts_with("chatgpt")
+        || tail.starts_with("codex")
+        || tail.contains("astra")
+        || tail.contains("sol")
+    {
+        return "openai".into();
+    }
+    if tail.starts_with("qwen") || tail.starts_with("qwq") {
+        return "qwen".into();
+    }
+    if tail.starts_with("kimi") || tail.starts_with("moonshot") {
+        return "kimi".into();
+    }
+    if tail.starts_with("glm") {
+        return "glm".into();
+    }
+    if tail.starts_with("llama") {
+        return "llama".into();
+    }
+    if tail.starts_with("mistral")
+        || tail.starts_with("mixtral")
+        || tail.starts_with("codestral")
+        || tail.starts_with("devstral")
+    {
+        return "mistral".into();
+    }
+    if tail.starts_with("grok") {
+        return "grok".into();
+    }
+    if tail.starts_with("minimax") {
+        return "minimax".into();
+    }
+    tail.split(['-', ':', '_', '.'])
+        .next()
+        .unwrap_or(tail)
+        .to_string()
+}
+
+/// Returns `true` when switching from `(from_provider, from_model)` to `(to_provider, to_model)`
+/// crosses a provider boundary OR crosses model families on a shared gateway (e.g. `deepseek-flash`
+/// -> `gpt-6.3-astra`), requiring a first-class Context Handoff.
+pub fn requires_context_handoff(
+    from_provider: &str,
+    from_model: Option<&str>,
+    to_provider: &str,
+    to_model: Option<&str>,
+) -> bool {
+    if from_provider != to_provider {
+        return true;
+    }
+    match (
+        from_model.map(str::trim).filter(|s| !s.is_empty()),
+        to_model.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) if a != b => model_family(a) != model_family(b),
+        _ => false,
+    }
+}
+
+/// Returns `true` when staying on the same provider and same model family, but changing models
+/// (e.g. `deepseek-chat` -> `deepseek-reasoner` or `gpt-6.2-sol` -> `gpt-6.3-astra`).
+pub fn is_same_family_model_switch(
+    from_provider: &str,
+    from_model: Option<&str>,
+    to_provider: &str,
+    to_model: Option<&str>,
+) -> bool {
+    if from_provider != to_provider {
+        return false;
+    }
+    match (
+        from_model.map(str::trim).filter(|s| !s.is_empty()),
+        to_model.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) if a != b => model_family(a) == model_family(b),
+        _ => false,
+    }
+}
+
 /// Parses human-friendly token count inputs such as `"1048576"`, `"200,000"`, `"200k"`, `"1M"`, or
 /// `"1.5m"`. Returns `None` for empty or invalid strings (or zero).
 pub fn parse_token_count_shorthand(raw: &str) -> Option<u64> {
@@ -628,6 +745,10 @@ pub struct ProviderProfile {
     /// Optional per-model context window overrides (populated from `/models` metadata or manual config).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_context_windows: BTreeMap<String, u64>,
+    /// Optional per-model HTTP wire protocol overrides for multi-protocol gateways.
+    /// Models not present here inherit the provider's default `protocol`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_protocols: BTreeMap<String, ProviderProtocol>,
     /// Executable command for ACP harness providers (`protocol == ProviderProtocol::Acp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_command: Option<String>,
@@ -705,6 +826,19 @@ pub fn split_cli_args(raw: &str) -> Vec<String> {
 }
 
 impl ProviderProfile {
+    /// Resolves the effective wire protocol for `model`:
+    /// per-model HTTP override (when provider is not ACP) > provider default `protocol`.
+    pub fn protocol_for_model(&self, model: &str) -> ProviderProtocol {
+        if self.protocol.is_acp() {
+            return ProviderProtocol::Acp;
+        }
+        self.model_protocols
+            .get(model)
+            .copied()
+            .filter(|p| !p.is_acp())
+            .unwrap_or(self.protocol)
+    }
+
     /// Resolves the effective context window for `model`:
     /// per-model override > provider override > heuristic fallback.
     pub fn resolve_context_window(&self, model: &str) -> u64 {
@@ -799,6 +933,11 @@ mod tests {
         assert_eq!(profile.context_window, None);
         assert_eq!(profile.max_output_tokens, None);
         assert!(profile.model_context_windows.is_empty());
+        assert!(profile.model_protocols.is_empty());
+        assert_eq!(
+            profile.protocol_for_model("deepseek-reasoner"),
+            ProviderProtocol::OpenAiCompatible
+        );
     }
 
     #[test]
@@ -823,10 +962,16 @@ mod tests {
             context_window: Some(512_000),
             max_output_tokens: Some(65_536),
             model_context_windows: BTreeMap::from([("m-large".into(), 1_048_576)]),
+            model_protocols: BTreeMap::from([("m-large".into(), ProviderProtocol::OpenAiResponses)]),
             acp_command: None,
             acp_args: vec![],
             acp_env: BTreeMap::new(),
         };
+        assert_eq!(
+            p.protocol_for_model("m-large"),
+            ProviderProtocol::OpenAiResponses
+        );
+        assert_eq!(p.protocol_for_model("m-other"), ProviderProtocol::Anthropic);
         // Per-model override > provider override > heuristic fallback.
         assert_eq!(p.resolve_context_window("m-large"), 1_048_576);
         assert_eq!(p.resolve_context_window("m-other"), 512_000);
@@ -843,5 +988,51 @@ mod tests {
             vec!["acp", "--model", "gpt 5", "--flag", "hello world", "escaped arg"]
         );
         assert!(split_cli_args("   ").is_empty());
+    }
+
+    #[test]
+    fn model_family_detects_cross_family_handoffs_on_shared_gateways() {
+        assert_eq!(model_family("deepseek-flash"), "deepseek");
+        assert_eq!(model_family("deepseek-reasoner"), "deepseek");
+        assert_eq!(model_family("gpt-6.3-astra"), "openai");
+        assert_eq!(model_family("gpt-6.2-sol"), "openai");
+        assert_eq!(model_family("anthropic/claude-sonnet-4-5"), "anthropic");
+        assert_eq!(model_family("google/gemini-2.5-pro"), "google");
+
+        // Same gateway, different model family -> requires full context handoff.
+        assert!(requires_context_handoff(
+            "modelhub",
+            Some("deepseek-flash"),
+            "modelhub",
+            Some("gpt-6.3-astra")
+        ));
+        assert!(!is_same_family_model_switch(
+            "modelhub",
+            Some("deepseek-flash"),
+            "modelhub",
+            Some("gpt-6.3-astra")
+        ));
+
+        // Same gateway, same family, different model -> lightweight model switch.
+        assert!(!requires_context_handoff(
+            "modelhub",
+            Some("deepseek-chat"),
+            "modelhub",
+            Some("deepseek-reasoner")
+        ));
+        assert!(is_same_family_model_switch(
+            "modelhub",
+            Some("deepseek-chat"),
+            "modelhub",
+            Some("deepseek-reasoner")
+        ));
+
+        // Different provider -> always requires context handoff.
+        assert!(requires_context_handoff(
+            "modelhub",
+            Some("deepseek-chat"),
+            "deepseek",
+            Some("deepseek-chat")
+        ));
     }
 }

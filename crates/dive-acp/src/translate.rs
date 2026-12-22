@@ -341,6 +341,7 @@ pub fn turn_chunk_to_acp_updates(chunk: &TurnStreamChunk) -> Vec<acp::SessionUpd
         TurnStreamChunk::StepStarted { .. }
         | TurnStreamChunk::Usage(_)
         | TurnStreamChunk::SubagentUpdated(_)
+        | TurnStreamChunk::ContextHandoff(_)
         | TurnStreamChunk::TitleGenerating
         | TurnStreamChunk::ReasoningDelta(_)
         | TurnStreamChunk::ContentDelta(_) => Vec::new(),

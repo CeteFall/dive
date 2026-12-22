@@ -1,5 +1,5 @@
 use dive_llm::ToolSchema;
-use dive_proto::{InferenceMessage, ModelRole, ThreadEvent, ToolCall, TurnId};
+use dive_proto::{ContextHandoffStrategy, InferenceMessage, ModelRole, ThreadEvent, ToolCall, TurnId};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -160,14 +160,27 @@ pub fn estimate_messages_tokens(msgs: &[InferenceMessage]) -> usize {
     msgs.iter().map(estimate_message_tokens).sum()
 }
 
-/// Slice of events starting at the latest `ThreadEvent::Compacted` checkpoint (if any).
+/// Slice of events starting after the latest `FreshContext` (`/clear`) boundary, or at the
+/// latest `ThreadEvent::Compacted` checkpoint after that boundary (if any).
 pub fn active_event_window(events: &[ThreadEvent]) -> &[ThreadEvent] {
-    match events
+    let after_fresh = match events.iter().rposition(|ev| {
+        matches!(
+            ev,
+            ThreadEvent::ContextHandoff {
+                strategy: ContextHandoffStrategy::FreshContext,
+                ..
+            }
+        )
+    }) {
+        Some(idx) => &events[idx + 1..],
+        None => events,
+    };
+    match after_fresh
         .iter()
         .rposition(|ev| matches!(ev, ThreadEvent::Compacted { .. }))
     {
-        Some(idx) => &events[idx..],
-        None => events,
+        Some(idx) => &after_fresh[idx..],
+        None => after_fresh,
     }
 }
 
@@ -288,6 +301,23 @@ pub fn render_events_for_compaction(events: &[ThreadEvent], max_chars: usize) ->
                 ));
             }
             ThreadEvent::SubagentUpdated { .. } => {}
+            ThreadEvent::ContextHandoff {
+                strategy, summary, ..
+            } => {
+                if matches!(
+                    strategy,
+                    ContextHandoffStrategy::ForkDelta
+                        | ContextHandoffStrategy::ImportedContext
+                        | ContextHandoffStrategy::WorktreeHandoff
+                ) && !summary.trim().is_empty()
+                {
+                    lines.push(format!(
+                        "CONTEXT HANDOFF ({}): {}",
+                        strategy.label(),
+                        truncate_head_tail(summary, 600, "trimmed")
+                    ));
+                }
+            }
         }
     }
     let joined = lines.join("\n\n");
@@ -357,7 +387,9 @@ pub fn build_deterministic_compaction_summary(events: &[ThreadEvent]) -> String 
                     last_assistant = Some(truncate_head_tail(t, 400, "trimmed"));
                 }
             }
-            ThreadEvent::ToolCompleted { .. } | ThreadEvent::SubagentUpdated { .. } => {}
+            ThreadEvent::ToolCompleted { .. }
+            | ThreadEvent::SubagentUpdated { .. }
+            | ThreadEvent::ContextHandoff { .. } => {}
         }
     }
 
@@ -509,15 +541,27 @@ fn build_active_messages(
     current_turn_id: TurnId,
     budget_tokens: usize,
 ) -> Vec<InferenceMessage> {
-    let Some(compacted_idx) = events
+    let bounded = match events.iter().rposition(|ev| {
+        matches!(
+            ev,
+            ThreadEvent::ContextHandoff {
+                strategy: ContextHandoffStrategy::FreshContext,
+                ..
+            }
+        )
+    }) {
+        Some(idx) => &events[idx + 1..],
+        None => events,
+    };
+    let Some(compacted_idx) = bounded
         .iter()
         .rposition(|ev| matches!(ev, ThreadEvent::Compacted { .. }))
     else {
-        return map_events_to_raw_messages(events, current_turn_id);
+        return map_events_to_raw_messages(bounded, current_turn_id);
     };
 
-    let hot_tail = extract_mid_turn_hot_tail(events, compacted_idx, current_turn_id, budget_tokens);
-    let mut post_msgs = map_events_to_raw_messages(&events[compacted_idx..], current_turn_id);
+    let hot_tail = extract_mid_turn_hot_tail(bounded, compacted_idx, current_turn_id, budget_tokens);
+    let mut post_msgs = map_events_to_raw_messages(&bounded[compacted_idx..], current_turn_id);
     if hot_tail.is_empty() {
         return post_msgs;
     }
@@ -1016,6 +1060,66 @@ fn map_events_to_raw_messages(
                 ));
             }
             ThreadEvent::SubagentUpdated { .. } => {}
+            ThreadEvent::ContextHandoff {
+                strategy,
+                reason,
+                summary,
+                ..
+            } => {
+                // When crossing a provider or model-family boundary, strip reasoning blocks and
+                // encrypted signatures from earlier assistant messages so foreign thinking formats
+                // (e.g. DeepSeek reasoning vs GPT/Astra/Claude thinking) are never replayed to an
+                // incompatible backend.
+                let is_cross_boundary = matches!(
+                    strategy,
+                    ContextHandoffStrategy::FullThread
+                        | ContextHandoffStrategy::DeltaSinceLastSeen
+                        | ContextHandoffStrategy::RecoveryFallback
+                ) && reason.as_deref() != Some("model_switch");
+                if is_cross_boundary {
+                    flush_calls(
+                        &mut out,
+                        &mut pending_calls,
+                        &mut pending_brief,
+                        &mut pending_reasoning,
+                        &mut pending_signature,
+                        &mut pending_turn,
+                        &mut awaiting_tool_ids,
+                    );
+                    for msg in &mut out {
+                        if msg.role == ModelRole::Assistant {
+                            msg.reasoning_content = None;
+                            msg.reasoning_signature = None;
+                        }
+                    }
+                }
+                // Inject external context handoffs (merge-back delta, cross-machine import,
+                // worktree move) as System context so Dive Core receives them immediately.
+                // Provider/recovery handoffs covering events already present in SQLite are
+                // not duplicated because Dive Core replays the raw SQLite events directly.
+                if matches!(
+                    strategy,
+                    ContextHandoffStrategy::ForkDelta
+                        | ContextHandoffStrategy::ImportedContext
+                        | ContextHandoffStrategy::WorktreeHandoff
+                ) && !summary.trim().is_empty()
+                {
+                    flush_calls(
+                        &mut out,
+                        &mut pending_calls,
+                        &mut pending_brief,
+                        &mut pending_reasoning,
+                        &mut pending_signature,
+                        &mut pending_turn,
+                        &mut awaiting_tool_ids,
+                    );
+                    close_orphans(&mut out, &mut awaiting_tool_ids);
+                    out.push(InferenceMessage::text(
+                        ModelRole::System,
+                        format!("[{}]\n{summary}", strategy.label()),
+                    ));
+                }
+            }
         }
     }
     flush_calls(

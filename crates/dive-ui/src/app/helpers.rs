@@ -200,6 +200,22 @@ pub enum ModelPickerTab {
     Provider(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProviderAddMode {
+    #[default]
+    Preset,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProviderAutosaveState {
+    #[default]
+    Idle,
+    Saving,
+    Saved,
+    Error(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderPresetFilter {
     All,
@@ -391,6 +407,7 @@ pub struct ActiveStreamState {
     pub live_tools: Vec<LiveToolEntry>,
     pub live_entries: Vec<LiveWorkEntry>,
     pub live_subagents: Vec<SubagentActivity>,
+    pub live_handoff: Option<dive_proto::ContextHandoffNotice>,
     pub next_live_entry_id: usize,
     pub live_work_expanded: bool,
     pub expanded_live_entries: HashSet<usize>,
@@ -494,6 +511,10 @@ impl ActiveStreamState {
                     } else {
                         self.live_subagents.push(act);
                     }
+                }
+                TurnStreamChunk::ContextHandoff(notice) => {
+                    self.live_handoff = Some(notice);
+                    changed = true;
                 }
                 TurnStreamChunk::TitleGenerating => title_generating = true,
                 TurnStreamChunk::TitleUpdated(s) => title_updated = Some(s),
@@ -702,6 +723,13 @@ pub fn compute_session_telemetry(
                 prev_was_tool_step = false;
             }
             ThreadEvent::SubagentUpdated { .. } => {}
+            ThreadEvent::ContextHandoff { strategy, .. } => {
+                if matches!(strategy, dive_proto::ContextHandoffStrategy::FreshContext) {
+                    fallback_chars = 0;
+                    latest_context = 0;
+                }
+                prev_was_tool_step = false;
+            }
         }
     }
 
@@ -1028,6 +1056,7 @@ pub fn default_runtime_settings() -> RuntimeSettingsSnapshot {
             context_window: None,
             max_output_tokens: None,
             model_context_windows: std::collections::BTreeMap::new(),
+            model_protocols: std::collections::BTreeMap::new(),
             acp_command: None,
             acp_args: Vec::new(),
             acp_env: std::collections::BTreeMap::new(),

@@ -1,7 +1,9 @@
 pub mod acp_server;
 pub mod acp_tool;
 mod context;
+pub mod handoff;
 pub mod subagent;
+pub mod thread_tools;
 pub mod tools;
 
 use async_trait::async_trait;
@@ -31,7 +33,21 @@ pub use acp_tool::{
     AcpAgentResolver, AcpDelegateTool, ConfiguredAcpAgent, SandboxAcpClientHandler,
     register_acp_delegate_tool,
 };
+pub use handoff::{
+    DEFAULT_HANDOFF_TOKEN_CAP, HANDOFF_TOKEN_CAP_ENV, HandoffBudgetExhausted, HandoffBudgetInput,
+    HistoricalItem, MAX_COMMAND_OUTPUT_CHARS, MAX_HANDOFF_TOKEN_CAP, PreparedHandoffPacket,
+    SelectedHistory, ThreadReadQuery, attachment_token_allowance, estimate_handoff_tokens,
+    events_since_context_boundary, extract_historical_items, handoff_budget, handoff_byte_cap,
+    handoff_coverage, handoff_token_cap_from_env, is_fresh_context_command,
+    is_slash_command_message, limit_command_output, make_fork_delta_summary,
+    prepare_handoff_packet, quote_slash_commands, read_thread_timeline, render_historical_item,
+    render_history, select_history, with_inline_context,
+};
 pub use subagent::{SubagentOutputTool, SubagentRegistry, SubagentTool, register_subagent_tool};
+pub use thread_tools::{
+    ThreadHandoffTool, ThreadListTool, ThreadReadTool, WorktreeHandoffHandler,
+    WorktreeHandoffResult, WorktreeHandoffTool, register_thread_tools,
+};
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore};
 pub use tools::{
@@ -173,6 +189,16 @@ impl Drop for PrefetchGuard {
             }
         }
     }
+}
+
+fn is_recoverable_history_error(err: &LlmError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("invalid_encrypted_content")
+        || lower.contains("encrypted_content")
+        || lower.contains("invalid signature")
+        || lower.contains("thinking signature")
+        || (lower.contains("thinking") && lower.contains("signature"))
+        || lower.contains("reasoning_content")
 }
 
 fn result_looks_like_failure(res: &ToolResult) -> bool {
@@ -674,10 +700,88 @@ impl HarnessEngine {
             };
             let prefetched: PrefetchedMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
             let _prefetch_guard = PrefetchGuard(prefetched.clone());
-            let prefetch_target = authorizer.is_none().then_some((prefetched.clone(), policy));
-            let resp = self
+            let prefetch_target = authorizer
+                .is_none()
+                .then_some((prefetched.clone(), policy, Some(thread_id)));
+            let resp = match self
                 .call_provider_cancellable_with_prefetch(&req, cancel, prefetch_target, on_chunk)
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(HarnessError::Llm(err)) if is_recoverable_history_error(&err) => {
+                    tracing::warn!(
+                        thread_id = %thread_id.0,
+                        error = %err,
+                        "provider rejected prior encrypted reasoning/history; recovering with clean handoff replay"
+                    );
+                    let mut recovered_msgs = req.messages.clone();
+                    for m in &mut recovered_msgs {
+                        m.reasoning_signature = None;
+                        if m.role == ModelRole::Assistant {
+                            m.reasoning_content = None;
+                        }
+                    }
+                    let recovered_req = CompletionRequest {
+                        messages: recovered_msgs,
+                        prompt_cache_key: None,
+                        ..req.clone()
+                    };
+                    let handoff_id = uuid::Uuid::new_v4();
+                    let notice = dive_proto::ContextHandoffNotice {
+                        handoff_id,
+                        strategy: dive_proto::ContextHandoffStrategy::RecoveryFallback,
+                        from_provider: None,
+                        from_model: None,
+                        to_provider: "dive-core".into(),
+                        to_model: Some(self.model.clone()),
+                        reason: Some("rejected_native_history".into()),
+                        selected_items: recovered_req.messages.len(),
+                        omitted_items: 0,
+                        covered_from_turn: 1,
+                        covered_to_turn: 1,
+                        summary: format!(
+                            "Recovered context after provider rejected prior encrypted reasoning/history ({err})."
+                        ),
+                    };
+                    on_chunk(TurnStreamChunk::ContextHandoff(notice.clone()));
+                    let handoff_ev = ThreadEvent::ContextHandoff {
+                        thread_id,
+                        turn_id,
+                        handoff_id,
+                        strategy: dive_proto::ContextHandoffStrategy::RecoveryFallback,
+                        from_provider: None,
+                        from_model: None,
+                        to_provider: "dive-core".into(),
+                        to_model: Some(self.model.clone()),
+                        source_thread_id: Some(thread_id),
+                        reason: notice.reason,
+                        selected_items: notice.selected_items,
+                        omitted_items: 0,
+                        omitted_item_ids: vec![],
+                        covered_from_turn: 1,
+                        covered_to_turn: 1,
+                        delivery_status: dive_proto::ContextHandoffDeliveryStatus::Native,
+                        summary: notice.summary,
+                        timestamp: Utc::now(),
+                    };
+                    let _ = self.append_event_async(thread_id, handoff_ev.clone()).await;
+                    history.push(handoff_ev);
+                    let retry_prefetched: PrefetchedMap =
+                        Arc::new(std::sync::Mutex::new(HashMap::new()));
+                    let _retry_guard = PrefetchGuard(retry_prefetched.clone());
+                    let retry_target = authorizer
+                        .is_none()
+                        .then_some((retry_prefetched.clone(), policy, Some(thread_id)));
+                    self.call_provider_cancellable_with_prefetch(
+                        &recovered_req,
+                        cancel,
+                        retry_target,
+                        on_chunk,
+                    )
+                    .await?
+                }
+                Err(other) => return Err(other),
+            };
             let step_usage = resp.usage.map(|mut u| {
                 u.duration_ms = step_started.elapsed().as_millis() as u64;
                 if u.cache_hit_tokens == 0
@@ -859,14 +963,14 @@ impl HarnessEngine {
         &self,
         req: &CompletionRequest,
         cancel: Option<&CancelSignal>,
-        prefetch: Option<(PrefetchedMap, &SandboxPolicy)>,
+        prefetch: Option<(PrefetchedMap, &SandboxPolicy, Option<ThreadId>)>,
         on_chunk: &(dyn Fn(TurnStreamChunk) + Send + Sync),
     ) -> Result<dive_proto::InferenceResponse, HarnessError> {
         let on_delta = |delta: StreamDelta| match delta {
             StreamDelta::Reasoning(s) => on_chunk(TurnStreamChunk::ReasoningDelta(s)),
             StreamDelta::Content(s) => on_chunk(TurnStreamChunk::ContentDelta(s)),
             StreamDelta::ToolCallReady(call) => {
-                if let Some((ref map, policy)) = prefetch {
+                if let Some((ref map, policy, prefetch_tid)) = prefetch {
                     let args: Value =
                         serde_json::from_str(&call.arguments_json).unwrap_or(Value::Null);
                     if let Some(tool) = self.registry.get(&call.name)
@@ -883,7 +987,7 @@ impl HarnessEngine {
                             let ctx = ToolContext {
                                 sandbox: sandbox.as_ref(),
                                 policy: &pol,
-                                thread_id: None,
+                                thread_id: prefetch_tid,
                             };
                             let res = match tool.execute(&ctx, args).await {
                                 Ok(output) => ToolResult {
@@ -2297,7 +2401,10 @@ mod tests {
                 shared_in_ocean: false,
                 pinned: false,
                 archived: false,
+                parent_thread_id: None,
                 snoozed_until: None,
+                last_provider_id: None,
+                last_model: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -3233,5 +3340,167 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn harness_recovers_from_rejected_encrypted_reasoning_and_respects_fresh_context() {
+        struct RecoveringProvider {
+            calls: AtomicUsize,
+            seen_prompts: std::sync::Mutex<Vec<Vec<InferenceMessage>>>,
+        }
+
+        #[async_trait]
+        impl ModelProvider for RecoveringProvider {
+            async fn complete(
+                &self,
+                req: &CompletionRequest,
+            ) -> Result<dive_proto::InferenceResponse, LlmError> {
+                self.seen_prompts.lock().unwrap().push(req.messages.clone());
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Simulate provider rejecting stale encrypted reasoning signature on first call.
+                    return Err(LlmError::Api {
+                        status: 400,
+                        body: "invalid_encrypted_content: thinking signature mismatch".into(),
+                    });
+                }
+                Ok(dive_proto::InferenceResponse {
+                    model: req.model.clone(),
+                    content: "Recovered cleanly!".into(),
+                    reasoning_content: None,
+                    reasoning_signature: None,
+                    tool_calls: vec![],
+                    prompt_cache_hit_tokens: None,
+                    usage: None,
+                    finish_reason: Some("stop".into()),
+                })
+            }
+        }
+
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let tid = ThreadId::new();
+        let whale = WhaleId("aa".repeat(32));
+        let now = Utc::now();
+        store
+            .upsert_thread(&dive_proto::ThreadSummary {
+                id: tid,
+                title: "Recovery Test".into(),
+                worktree: None,
+                project_root: None,
+                worktree_branch: None,
+                managed_worktree: false,
+                shared_in_ocean: false,
+                pinned: false,
+                archived: false,
+                parent_thread_id: None,
+                snoozed_until: None,
+                last_provider_id: None,
+                last_model: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        // Pre-clear history that must NOT leak past FreshContext boundary.
+        store
+            .append_event(
+                tid,
+                &ThreadEvent::UserMessage {
+                    thread_id: tid,
+                    turn_id: TurnId::new(),
+                    author: whale.clone(),
+                    content: "PRE_CLEAR_FORBIDDEN".into(),
+                    images: vec![],
+                    files: vec![],
+                    timestamp: now,
+                },
+            )
+            .unwrap();
+        store
+            .append_event(
+                tid,
+                &ThreadEvent::ContextHandoff {
+                    thread_id: tid,
+                    turn_id: TurnId::new(),
+                    handoff_id: uuid::Uuid::new_v4(),
+                    strategy: dive_proto::ContextHandoffStrategy::FreshContext,
+                    from_provider: None,
+                    from_model: None,
+                    to_provider: "fresh".into(),
+                    to_model: None,
+                    source_thread_id: None,
+                    reason: Some("fresh_session".into()),
+                    selected_items: 0,
+                    omitted_items: 0,
+                    omitted_item_ids: vec![],
+                    covered_from_turn: 0,
+                    covered_to_turn: 0,
+                    delivery_status: dive_proto::ContextHandoffDeliveryStatus::Native,
+                    summary: "Started a fresh session.".into(),
+                    timestamp: now,
+                },
+            )
+            .unwrap();
+        // External ImportedContext handoff after FreshContext MUST be injected as System context.
+        store
+            .append_event(
+                tid,
+                &ThreadEvent::ContextHandoff {
+                    thread_id: tid,
+                    turn_id: TurnId::new(),
+                    handoff_id: uuid::Uuid::new_v4(),
+                    strategy: dive_proto::ContextHandoffStrategy::ImportedContext,
+                    from_provider: Some("remote-mac".into()),
+                    from_model: None,
+                    to_provider: "local".into(),
+                    to_model: None,
+                    source_thread_id: None,
+                    reason: Some("imported_thread".into()),
+                    selected_items: 2,
+                    omitted_items: 0,
+                    omitted_item_ids: vec![],
+                    covered_from_turn: 1,
+                    covered_to_turn: 1,
+                    delivery_status: dive_proto::ContextHandoffDeliveryStatus::Native,
+                    summary: "IMPORTED_WORK_SUMMARY".into(),
+                    timestamp: now,
+                },
+            )
+            .unwrap();
+
+        let provider = Arc::new(RecoveringProvider {
+            calls: AtomicUsize::new(0),
+            seen_prompts: std::sync::Mutex::new(Vec::new()),
+        });
+        let engine = HarnessEngine::new(
+            provider.clone(),
+            Arc::new(LocalProcessSandbox),
+            store.clone(),
+            ToolRegistry::new(),
+            "sys",
+            "gpt-5",
+        );
+        let policy = SandboxPolicy::read_only(std::env::temp_dir());
+        let seen_handoff_chunk = Arc::new(AtomicBool::new(false));
+        let flag = seen_handoff_chunk.clone();
+        let ans = engine
+            .run_turn_streaming(tid, whale, "Continue please", &policy, &move |ch| {
+                if matches!(ch, TurnStreamChunk::ContextHandoff(_)) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(ans, "Recovered cleanly!");
+        assert!(seen_handoff_chunk.load(Ordering::SeqCst));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        let prompts = provider.seen_prompts.lock().unwrap();
+        let all_text: String = prompts[1]
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!all_text.contains("PRE_CLEAR_FORBIDDEN"));
+        assert!(all_text.contains("IMPORTED_WORK_SUMMARY"));
     }
 }

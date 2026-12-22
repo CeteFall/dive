@@ -39,6 +39,8 @@ pub struct StoredProvider {
     pub max_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_context_windows: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_protocols: BTreeMap<String, ProviderProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -60,6 +62,7 @@ impl StoredProvider {
             context_window: self.context_window,
             max_output_tokens: self.max_output_tokens,
             model_context_windows: self.model_context_windows.clone(),
+            model_protocols: self.model_protocols.clone(),
             acp_command: self.acp_command.clone(),
             acp_args: self.acp_args.clone(),
             acp_env: self.acp_env.clone(),
@@ -82,6 +85,17 @@ impl StoredProvider {
             spec = spec.with_cwd(dir);
         }
         Some(spec)
+    }
+
+    pub(crate) fn protocol_for_model(&self, model: &str) -> ProviderProtocol {
+        if self.protocol.is_acp() {
+            return ProviderProtocol::Acp;
+        }
+        self.model_protocols
+            .get(model)
+            .copied()
+            .filter(|p| !p.is_acp())
+            .unwrap_or(self.protocol)
     }
 
     pub(crate) fn resolve_context_window(&self, model: &str) -> usize {
@@ -184,6 +198,7 @@ impl PersistedRuntimeConfig {
                 context_window: None,
                 max_output_tokens: effective.default_max_tokens,
                 model_context_windows: BTreeMap::new(),
+                model_protocols: BTreeMap::new(),
                 acp_command: None,
                 acp_args: Vec::new(),
                 acp_env: BTreeMap::new(),
@@ -214,34 +229,34 @@ impl PersistedRuntimeConfig {
             context_window: None,
             max_output_tokens: None,
             model_context_windows: BTreeMap::new(),
+            model_protocols: BTreeMap::new(),
             acp_command: None,
             acp_args: Vec::new(),
             acp_env: BTreeMap::new(),
         });
 
-        let mut ollama_models = vec!["deepseek-r1:14b".into(), "qwen2.5-coder:14b".into()];
-        if is_default_ollama && !ollama_models.contains(&effective.default_model) {
-            ollama_models.insert(0, effective.default_model.clone());
+        if is_default_ollama {
+            let mut ollama_models = vec!["deepseek-r1:14b".into(), "qwen2.5-coder:14b".into()];
+            if !ollama_models.contains(&effective.default_model) {
+                ollama_models.insert(0, effective.default_model.clone());
+            }
+            providers.push(StoredProvider {
+                id: "ollama".into(),
+                name: "Ollama (Local)".into(),
+                protocol: ProviderProtocol::OpenAiCompatible,
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                api_key: effective.api_key.clone(),
+                models: ollama_models,
+                preset_id: Some("ollama".into()),
+                context_window: None,
+                max_output_tokens: None,
+                model_context_windows: BTreeMap::new(),
+                model_protocols: BTreeMap::new(),
+                acp_command: None,
+                acp_args: Vec::new(),
+                acp_env: BTreeMap::new(),
+            });
         }
-        providers.push(StoredProvider {
-            id: "ollama".into(),
-            name: "Ollama (Local)".into(),
-            protocol: ProviderProtocol::OpenAiCompatible,
-            base_url: "http://127.0.0.1:11434/v1".into(),
-            api_key: if is_default_ollama {
-                effective.api_key.clone()
-            } else {
-                String::new()
-            },
-            models: ollama_models,
-            preset_id: Some("ollama".into()),
-            context_window: None,
-            max_output_tokens: None,
-            model_context_windows: BTreeMap::new(),
-            acp_command: None,
-            acp_args: Vec::new(),
-            acp_env: BTreeMap::new(),
-        });
 
         Self {
             providers,
@@ -302,7 +317,7 @@ impl PersistedRuntimeConfig {
                     .cloned()
                     .unwrap_or_else(|| "deepseek-reasoner".into());
                 return DeepSeekConfig::with_protocol(
-                    http_p.protocol,
+                    http_p.protocol_for_model(&fallback_model),
                     http_p.base_url.clone(),
                     http_p.api_key.clone(),
                     fallback_model,
@@ -311,7 +326,7 @@ impl PersistedRuntimeConfig {
             }
         }
         DeepSeekConfig::with_protocol(
-            p.protocol,
+            p.protocol_for_model(&self.active_model),
             p.base_url.clone(),
             p.api_key.clone(),
             self.active_model.clone(),

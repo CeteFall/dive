@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use dive_proto::{ThreadEvent, ThreadId, ThreadSummary, WhaleId};
+use dive_proto::{ProviderSessionBinding, ThreadEvent, ThreadId, ThreadSummary, WhaleId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::Mutex;
@@ -46,6 +46,20 @@ pub trait EventStore: Send + Sync {
         shared_in_ocean: bool,
     ) -> Result<ThreadSummary, StoreError>;
     fn duplicate_thread(&self, thread_id: ThreadId) -> Result<ThreadSummary, StoreError>;
+    fn fork_thread(
+        &self,
+        thread_id: ThreadId,
+        title: Option<&str>,
+        up_to_event_index: Option<usize>,
+    ) -> Result<ThreadSummary, StoreError>;
+    fn update_thread_worktree(
+        &self,
+        thread_id: ThreadId,
+        worktree: Option<&str>,
+        project_root: Option<&str>,
+        worktree_branch: Option<&str>,
+        managed_worktree: bool,
+    ) -> Result<ThreadSummary, StoreError>;
     fn delete_thread(&self, thread_id: ThreadId) -> Result<(), StoreError>;
     fn append_event(&self, thread_id: ThreadId, event: &ThreadEvent) -> Result<i64, StoreError>;
     fn append_events(&self, thread_id: ThreadId, events: &[ThreadEvent]) -> Result<(), StoreError> {
@@ -55,6 +69,29 @@ pub trait EventStore: Send + Sync {
         Ok(())
     }
     fn load_events(&self, thread_id: ThreadId) -> Result<Vec<ThreadEvent>, StoreError>;
+    /// Load events paired with their monotonic SQLite `seq` row IDs (`ev-{seq}` item identity).
+    fn load_events_with_seq(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<(i64, ThreadEvent)>, StoreError> {
+        Ok(self
+            .load_events(thread_id)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, ev)| ((i + 1) as i64, ev))
+            .collect())
+    }
+    fn upsert_provider_binding(&self, binding: &ProviderSessionBinding) -> Result<(), StoreError>;
+    fn get_provider_binding(
+        &self,
+        thread_id: ThreadId,
+        provider_id: &str,
+    ) -> Result<Option<ProviderSessionBinding>, StoreError>;
+    fn list_provider_bindings(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<ProviderSessionBinding>, StoreError>;
+    fn delete_provider_bindings(&self, thread_id: ThreadId) -> Result<(), StoreError>;
     fn record_audit(&self, actor: &WhaleId, action: &str, detail: &str) -> Result<(), StoreError>;
 }
 
@@ -88,6 +125,7 @@ impl SqliteStore {
                 shared_in_ocean INTEGER NOT NULL DEFAULT 0,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
+                parent_thread_id TEXT,
                 snoozed_until TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -100,6 +138,15 @@ impl SqliteStore {
             );
             CREATE INDEX IF NOT EXISTS idx_thread_events_thread
                 ON thread_events (thread_id, seq);
+            CREATE TABLE IF NOT EXISTS provider_session_bindings (
+                thread_id TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (thread_id, provider_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_provider_bindings_thread
+                ON provider_session_bindings (thread_id, updated_at DESC);
             CREATE TABLE IF NOT EXISTS audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 actor TEXT NOT NULL,
@@ -109,7 +156,7 @@ impl SqliteStore {
             );",
         )?;
 
-        // Idempotent migration for existing SQLite databases created before pinned/archived/worktree columns existed.
+        // Idempotent migration for existing SQLite databases created before pinned/archived/worktree/lineage columns existed.
         let _ = conn.execute(
             "ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
             [],
@@ -124,6 +171,7 @@ impl SqliteStore {
             "ALTER TABLE threads ADD COLUMN managed_worktree INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute("ALTER TABLE threads ADD COLUMN parent_thread_id TEXT", []);
         let _ = conn.execute("ALTER TABLE threads ADD COLUMN snoozed_until TEXT", []);
 
         Ok(Self {
@@ -145,6 +193,7 @@ impl SqliteStore {
             row.get(9)?,
             row.get(10)?,
             row.get(11)?,
+            row.get(12)?,
         ))
     }
 
@@ -159,10 +208,15 @@ impl SqliteStore {
             shared,
             pinned,
             archived,
+            parent_s,
             snoozed_s,
             created_s,
             updated_s,
         ) = raw;
+        let parent_thread_id = match parent_s {
+            Some(s) if !s.trim().is_empty() => Some(ThreadId(Uuid::parse_str(&s)?)),
+            _ => None,
+        };
         let snoozed_until = match snoozed_s {
             Some(s) if !s.trim().is_empty() => {
                 Some(DateTime::parse_from_rfc3339(&s)?.with_timezone(&Utc))
@@ -179,10 +233,31 @@ impl SqliteStore {
             shared_in_ocean: shared != 0,
             pinned: pinned != 0,
             archived: archived != 0,
+            parent_thread_id,
             snoozed_until,
+            last_provider_id: None,
+            last_model: None,
             created_at: DateTime::parse_from_rfc3339(&created_s)?.with_timezone(&Utc),
             updated_at: DateTime::parse_from_rfc3339(&updated_s)?.with_timezone(&Utc),
         })
+    }
+
+    fn latest_binding_meta_for_thread(
+        conn: &Connection,
+        thread_id: ThreadId,
+    ) -> Option<(String, Option<String>)> {
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM provider_session_bindings
+                 WHERE thread_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+                params![thread_id.0.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let binding: ProviderSessionBinding = serde_json::from_str(&payload).ok()?;
+        Some((binding.provider_id, binding.last_model))
     }
 
     fn fetch_thread_locked(
@@ -191,16 +266,118 @@ impl SqliteStore {
     ) -> Result<Option<ThreadSummary>, StoreError> {
         let raw = conn
             .query_row(
-                "SELECT id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, snoozed_until, created_at, updated_at
+                "SELECT id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, parent_thread_id, snoozed_until, created_at, updated_at
                  FROM threads WHERE id = ?1",
                 params![thread_id.0.to_string()],
                 Self::parse_summary_row,
             )
             .optional()?;
         match raw {
-            Some(r) => Ok(Some(Self::build_summary(r)?)),
+            Some(r) => {
+                let mut summary = Self::build_summary(r)?;
+                if let Some((pid, model)) = Self::latest_binding_meta_for_thread(conn, thread_id) {
+                    summary.last_provider_id = Some(pid);
+                    summary.last_model = model;
+                }
+                Ok(Some(summary))
+            }
             None => Ok(None),
         }
+    }
+
+    fn clone_thread_inner(
+        &self,
+        thread_id: ThreadId,
+        title_override: Option<&str>,
+        up_to_event_index: Option<usize>,
+        record_parent: bool,
+    ) -> Result<ThreadSummary, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let orig = Self::fetch_thread_locked(&conn, thread_id)?
+            .ok_or(StoreError::ThreadNotFound(thread_id))?;
+
+        let new_id = ThreadId::new();
+        let now = Utc::now();
+        let default_title = if record_parent {
+            format!("{} (Fork)", orig.title)
+        } else {
+            format!("{} (Copy)", orig.title)
+        };
+        let title = title_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or(default_title);
+        let parent_thread_id = record_parent.then_some(orig.id);
+
+        let new_summary = ThreadSummary {
+            id: new_id,
+            title,
+            worktree: orig.worktree.clone(),
+            project_root: orig.project_root.clone(),
+            worktree_branch: orig.worktree_branch.clone(),
+            managed_worktree: false,
+            shared_in_ocean: false,
+            pinned: false,
+            archived: false,
+            parent_thread_id,
+            snoozed_until: None,
+            last_provider_id: None,
+            last_model: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        conn.execute(
+            "INSERT INTO threads (id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, parent_thread_id, snoozed_until, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0, ?6, NULL, ?7, ?8)",
+            params![
+                new_id.0.to_string(),
+                new_summary.title,
+                new_summary.worktree,
+                new_summary.project_root,
+                new_summary.worktree_branch,
+                parent_thread_id.map(|id| id.0.to_string()),
+                now.to_rfc3339(),
+                now.to_rfc3339(),
+            ],
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM thread_events WHERE thread_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id.0.to_string()], |r| r.get::<_, String>(0))?;
+        let mut payloads = Vec::new();
+        for row in rows {
+            payloads.push(row?);
+        }
+        drop(stmt);
+
+        let limit = up_to_event_index
+            .map(|n| n.min(payloads.len()))
+            .unwrap_or(payloads.len());
+
+        for raw in payloads.into_iter().take(limit) {
+            let mut ev: ThreadEvent = serde_json::from_str(&raw)?;
+            match &mut ev {
+                ThreadEvent::UserMessage { thread_id, .. }
+                | ThreadEvent::AssistantMessage { thread_id, .. }
+                | ThreadEvent::ToolInvoked { thread_id, .. }
+                | ThreadEvent::ToolCompleted { thread_id, .. }
+                | ThreadEvent::Compacted { thread_id, .. }
+                | ThreadEvent::SubagentUpdated { thread_id, .. }
+                | ThreadEvent::ContextHandoff { thread_id, .. } => {
+                    *thread_id = new_id;
+                }
+            }
+            let updated_json = serde_json::to_string(&ev)?;
+            conn.execute(
+                "INSERT INTO thread_events (thread_id, payload_json, created_at) VALUES (?1, ?2, ?3)",
+                params![new_id.0.to_string(), updated_json, now.to_rfc3339()],
+            )?;
+        }
+
+        Ok(new_summary)
     }
 }
 
@@ -215,6 +392,7 @@ type RawSummaryRow = (
     i64,
     i64,
     Option<String>,
+    Option<String>,
     String,
     String,
 );
@@ -223,8 +401,8 @@ impl EventStore for SqliteStore {
     fn upsert_thread(&self, summary: &ThreadSummary) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         conn.execute(
-            "INSERT INTO threads (id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, snoozed_until, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO threads (id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, parent_thread_id, snoozed_until, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 worktree = excluded.worktree,
@@ -234,6 +412,7 @@ impl EventStore for SqliteStore {
                 shared_in_ocean = excluded.shared_in_ocean,
                 pinned = excluded.pinned,
                 archived = excluded.archived,
+                parent_thread_id = excluded.parent_thread_id,
                 snoozed_until = excluded.snoozed_until,
                 updated_at = excluded.updated_at",
             params![
@@ -246,6 +425,7 @@ impl EventStore for SqliteStore {
                 if summary.shared_in_ocean { 1i64 } else { 0i64 },
                 if summary.pinned { 1i64 } else { 0i64 },
                 if summary.archived { 1i64 } else { 0i64 },
+                summary.parent_thread_id.map(|id| id.0.to_string()),
                 summary.snoozed_until.map(|dt| dt.to_rfc3339()),
                 summary.created_at.to_rfc3339(),
                 summary.updated_at.to_rfc3339(),
@@ -261,15 +441,35 @@ impl EventStore for SqliteStore {
 
     fn list_threads(&self) -> Result<Vec<ThreadSummary>, StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut latest_bindings: std::collections::HashMap<String, (String, Option<String>)> =
+            std::collections::HashMap::new();
+        if let Ok(mut bstmt) = conn.prepare(
+            "SELECT thread_id, payload_json FROM provider_session_bindings ORDER BY updated_at DESC",
+        ) && let Ok(brows) = bstmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for brow in brows.flatten() {
+                if !latest_bindings.contains_key(&brow.0)
+                    && let Ok(binding) = serde_json::from_str::<ProviderSessionBinding>(&brow.1)
+                {
+                    latest_bindings.insert(brow.0, (binding.provider_id, binding.last_model));
+                }
+            }
+        }
         let mut stmt = conn.prepare(
-            "SELECT id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, snoozed_until, created_at, updated_at
+            "SELECT id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, parent_thread_id, snoozed_until, created_at, updated_at
              FROM threads ORDER BY pinned DESC, updated_at DESC",
         )?;
         let rows = stmt.query_map([], Self::parse_summary_row)?;
 
         let mut out = Vec::new();
         for row in rows {
-            out.push(Self::build_summary(row?)?);
+            let mut summary = Self::build_summary(row?)?;
+            if let Some((pid, model)) = latest_bindings.get(&summary.id.0.to_string()) {
+                summary.last_provider_id = Some(pid.clone());
+                summary.last_model = model.clone();
+            }
+            out.push(summary);
         }
         Ok(out)
     }
@@ -374,71 +574,44 @@ impl EventStore for SqliteStore {
     }
 
     fn duplicate_thread(&self, thread_id: ThreadId) -> Result<ThreadSummary, StoreError> {
+        self.clone_thread_inner(thread_id, None, None, false)
+    }
+
+    fn fork_thread(
+        &self,
+        thread_id: ThreadId,
+        title: Option<&str>,
+        up_to_event_index: Option<usize>,
+    ) -> Result<ThreadSummary, StoreError> {
+        self.clone_thread_inner(thread_id, title, up_to_event_index, true)
+    }
+
+    fn update_thread_worktree(
+        &self,
+        thread_id: ThreadId,
+        worktree: Option<&str>,
+        project_root: Option<&str>,
+        worktree_branch: Option<&str>,
+        managed_worktree: bool,
+    ) -> Result<ThreadSummary, StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let orig = Self::fetch_thread_locked(&conn, thread_id)?
-            .ok_or(StoreError::ThreadNotFound(thread_id))?;
-
-        let new_id = ThreadId::new();
-        let now = Utc::now();
-        let new_summary = ThreadSummary {
-            id: new_id,
-            title: format!("{} (Copy)", orig.title),
-            worktree: orig.worktree.clone(),
-            project_root: orig.project_root.clone(),
-            worktree_branch: orig.worktree_branch.clone(),
-            managed_worktree: false,
-            shared_in_ocean: false,
-            pinned: false,
-            archived: false,
-            snoozed_until: None,
-            created_at: now,
-            updated_at: now,
-        };
-
-        conn.execute(
-            "INSERT INTO threads (id, title, worktree, project_root, worktree_branch, managed_worktree, shared_in_ocean, pinned, archived, snoozed_until, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0, NULL, ?6, ?7)",
+        let updated = conn.execute(
+            "UPDATE threads
+             SET worktree = ?1, project_root = ?2, worktree_branch = ?3, managed_worktree = ?4, updated_at = ?5
+             WHERE id = ?6",
             params![
-                new_id.0.to_string(),
-                new_summary.title,
-                new_summary.worktree,
-                new_summary.project_root,
-                new_summary.worktree_branch,
-                now.to_rfc3339(),
-                now.to_rfc3339(),
+                worktree,
+                project_root,
+                worktree_branch,
+                if managed_worktree { 1i64 } else { 0i64 },
+                Utc::now().to_rfc3339(),
+                thread_id.0.to_string()
             ],
         )?;
-
-        let mut stmt = conn.prepare(
-            "SELECT payload_json FROM thread_events WHERE thread_id = ?1 ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(params![thread_id.0.to_string()], |r| r.get::<_, String>(0))?;
-        let mut payloads = Vec::new();
-        for row in rows {
-            payloads.push(row?);
+        if updated == 0 {
+            return Err(StoreError::ThreadNotFound(thread_id));
         }
-        drop(stmt);
-
-        for raw in payloads {
-            let mut ev: ThreadEvent = serde_json::from_str(&raw)?;
-            match &mut ev {
-                ThreadEvent::UserMessage { thread_id, .. }
-                | ThreadEvent::AssistantMessage { thread_id, .. }
-                | ThreadEvent::ToolInvoked { thread_id, .. }
-                | ThreadEvent::ToolCompleted { thread_id, .. }
-                | ThreadEvent::Compacted { thread_id, .. }
-                | ThreadEvent::SubagentUpdated { thread_id, .. } => {
-                    *thread_id = new_id;
-                }
-            }
-            let updated_json = serde_json::to_string(&ev)?;
-            conn.execute(
-                "INSERT INTO thread_events (thread_id, payload_json, created_at) VALUES (?1, ?2, ?3)",
-                params![new_id.0.to_string(), updated_json, now.to_rfc3339()],
-            )?;
-        }
-
-        Ok(new_summary)
+        Self::fetch_thread_locked(&conn, thread_id)?.ok_or(StoreError::ThreadNotFound(thread_id))
     }
 
     fn delete_thread(&self, thread_id: ThreadId) -> Result<(), StoreError> {
@@ -467,7 +640,15 @@ impl EventStore for SqliteStore {
                 "DELETE FROM thread_events WHERE thread_id = ?1",
                 params![cid],
             );
+            let _ = conn.execute(
+                "DELETE FROM provider_session_bindings WHERE thread_id = ?1",
+                params![cid],
+            );
         }
+        conn.execute(
+            "DELETE FROM provider_session_bindings WHERE thread_id = ?1",
+            params![thread_id.0.to_string()],
+        )?;
         conn.execute(
             "DELETE FROM thread_events WHERE thread_id = ?1",
             params![thread_id.0.to_string()],
@@ -524,21 +705,97 @@ impl EventStore for SqliteStore {
     }
 
     fn load_events(&self, thread_id: ThreadId) -> Result<Vec<ThreadEvent>, StoreError> {
+        Ok(self
+            .load_events_with_seq(thread_id)?
+            .into_iter()
+            .map(|(_, ev)| ev)
+            .collect())
+    }
+
+    fn load_events_with_seq(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<(i64, ThreadEvent)>, StoreError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn.prepare_cached(
-            "SELECT payload_json FROM thread_events WHERE thread_id = ?1 ORDER BY seq ASC",
+            "SELECT seq, payload_json FROM thread_events WHERE thread_id = ?1 ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map(params![thread_id.0.to_string()], |row| {
-            let json: String = row.get(0)?;
-            Ok(json)
+            let seq: i64 = row.get(0)?;
+            let json: String = row.get(1)?;
+            Ok((seq, json))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let json = row?;
-            out.push(serde_json::from_str(&json)?);
+            let (seq, json) = row?;
+            out.push((seq, serde_json::from_str(&json)?));
         }
         Ok(out)
+    }
+
+    fn upsert_provider_binding(&self, binding: &ProviderSessionBinding) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let payload_json = serde_json::to_string(binding)?;
+        let updated_at = binding.updated_at.to_rfc3339();
+        conn.execute(
+            "INSERT INTO provider_session_bindings (thread_id, provider_id, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(thread_id, provider_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+            params![
+                binding.thread_id.0.to_string(),
+                binding.provider_id,
+                payload_json,
+                updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_provider_binding(
+        &self,
+        thread_id: ThreadId,
+        provider_id: &str,
+    ) -> Result<Option<ProviderSessionBinding>, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM provider_session_bindings WHERE thread_id = ?1 AND provider_id = ?2",
+                params![thread_id.0.to_string(), provider_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn list_provider_bindings(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<ProviderSessionBinding>, StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT payload_json FROM provider_session_bindings WHERE thread_id = ?1 ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![thread_id.0.to_string()], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    fn delete_provider_bindings(&self, thread_id: ThreadId) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "DELETE FROM provider_session_bindings WHERE thread_id = ?1",
+            params![thread_id.0.to_string()],
+        )?;
+        Ok(())
     }
 
     fn record_audit(&self, actor: &WhaleId, action: &str, detail: &str) -> Result<(), StoreError> {
@@ -572,7 +829,10 @@ mod tests {
                 shared_in_ocean: true,
                 pinned: false,
                 archived: false,
+                parent_thread_id: None,
                 snoozed_until: None,
+                last_provider_id: None,
+                last_model: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -635,5 +895,36 @@ mod tests {
 
         store.delete_thread(dup.id).unwrap();
         assert!(store.get_thread(dup.id).unwrap().is_none());
+
+        // Fork lineage, monotonic seq loading, and provider session bindings
+        let forked = store
+            .fork_thread(tid, Some("Forked Ocean Check"), Some(1))
+            .unwrap();
+        assert_eq!(forked.title, "Forked Ocean Check");
+        assert_eq!(forked.parent_thread_id, Some(tid));
+        let forked_seq = store.load_events_with_seq(forked.id).unwrap();
+        assert_eq!(forked_seq.len(), 1);
+        assert!(forked_seq[0].0 > 0);
+
+        let binding = ProviderSessionBinding {
+            thread_id: tid,
+            provider_id: "claude".into(),
+            provider_protocol: dive_proto::ProviderProtocol::Acp,
+            native_session_id: Some("sess-native-1".into()),
+            last_model: Some("claude-sonnet-4".into()),
+            last_event_seq: 2,
+            last_turn_ordinal: 1,
+            delivery_status: dive_proto::ContextHandoffDeliveryStatus::Inline,
+            delivered_item_ids: vec!["ev-1".into()],
+            omitted_item_ids: vec![],
+            errored: false,
+            updated_at: Utc::now(),
+        };
+        store.upsert_provider_binding(&binding).unwrap();
+        let loaded = store.get_provider_binding(tid, "claude").unwrap().unwrap();
+        assert_eq!(loaded.native_session_id.as_deref(), Some("sess-native-1"));
+        assert_eq!(store.list_provider_bindings(tid).unwrap().len(), 1);
+        store.delete_provider_bindings(tid).unwrap();
+        assert!(store.get_provider_binding(tid, "claude").unwrap().is_none());
     }
 }

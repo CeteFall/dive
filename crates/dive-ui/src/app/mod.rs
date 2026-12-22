@@ -5,6 +5,7 @@ mod overlays;
 mod panels;
 mod settings;
 mod settings_envs;
+mod settings_providers;
 mod sidebar;
 mod ui_kit;
 mod workspace;
@@ -133,6 +134,13 @@ pub fn bind_workspace_keys(cx: &mut App, kb: &KeybindingStore) {
     cx.bind_keys(bindings);
 }
 
+#[derive(Clone)]
+pub(super) struct ProviderModelDraft {
+    pub(super) input: Entity<TextInput>,
+    /// `None` inherits the provider's default `protocol`; `Some(proto)` overrides it (HTTP only).
+    pub(super) protocol_override: Option<ProviderProtocol>,
+}
+
 pub struct DiveApp {
     focus_handle: FocusHandle,
     ipc: IpcClient,
@@ -227,9 +235,25 @@ pub struct DiveApp {
     editing_provider_id: Option<String>,
     editing_provider_protocol: ProviderProtocol,
     editing_provider_preset_id: Option<String>,
+    editing_provider_has_key: bool,
+    expanded_provider_id: Option<String>,
+    provider_add_open: bool,
+    provider_add_mode: ProviderAddMode,
+    provider_preset_selected: bool,
     provider_preset_filter: ProviderPresetFilter,
     fetching_provider_models: bool,
-    discovered_models: Vec<String>,
+    fetch_models_modal_open: bool,
+    fetch_models_candidates: Vec<String>,
+    fetch_models_picked: HashSet<String>,
+    fetch_models_search_query: String,
+    fetch_models_import_protocol: Option<ProviderProtocol>,
+    fetch_models_error: Option<String>,
+    open_model_protocol_row: Option<usize>,
+    pending_focus_fetch_search: bool,
+    pending_focus_remote_project: bool,
+    provider_autosave_seq: u64,
+    provider_autosave_dirty: bool,
+    provider_autosave_state: ProviderAutosaveState,
 
     // Streaming & animations (per-thread so multiple sessions run independently)
     active_streams: HashMap<ThreadId, ActiveStreamState>,
@@ -253,7 +277,8 @@ pub struct DiveApp {
     provider_name_input: Entity<TextInput>,
     api_key_input: Entity<TextInput>,
     base_url_input: Entity<TextInput>,
-    model_input: Entity<TextInput>,
+    provider_model_inputs: Vec<ProviderModelDraft>,
+    fetch_models_search_input: Entity<TextInput>,
     context_window_input: Entity<TextInput>,
     max_output_tokens_input: Entity<TextInput>,
     acp_command_input: Entity<TextInput>,
@@ -408,10 +433,11 @@ impl DiveApp {
             i.set_text("https://api.deepseek.com/v1", window, cx);
             i
         });
-        let model_input = cx.new(|cx| {
-            let mut i = TextInput::new("deepseek-reasoner, deepseek-chat", cx);
-            i.set_text("deepseek-reasoner, deepseek-chat", window, cx);
-            i
+        let fetch_models_search_input = cx.new(|cx| {
+            TextInput::new("Search models...", cx)
+                .borderless()
+                .compact()
+                .allow_empty_submit()
         });
         let context_window_input = cx.new(|cx| TextInput::new("Auto (e.g. 1M, 200k, 1048576)", cx));
         let max_output_tokens_input = cx.new(|cx| TextInput::new("Auto (e.g. 65536, 16k)", cx));
@@ -561,6 +587,33 @@ impl DiveApp {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &fetch_models_search_input,
+            window,
+            |this, _, ev: &InputChangedEvent, _, cx| {
+                this.fetch_models_search_query = ev.text.clone();
+                cx.notify();
+            },
+        )
+        .detach();
+        for prov_input in [
+            &provider_name_input,
+            &base_url_input,
+            &api_key_input,
+            &context_window_input,
+            &max_output_tokens_input,
+            &acp_command_input,
+            &acp_args_input,
+        ] {
+            cx.subscribe(prov_input, |this, _, _: &InputChangedEvent, cx| {
+                this.schedule_provider_autosave(cx);
+            })
+            .detach();
+            cx.subscribe(prov_input, |this, _, _: &InputSubmitEvent, cx| {
+                this.commit_provider_edit_now(cx);
+            })
+            .detach();
+        }
         cx.subscribe_in(
             &model_search_input,
             window,
@@ -793,9 +846,25 @@ impl DiveApp {
             editing_provider_id: None,
             editing_provider_protocol: ProviderProtocol::OpenAiCompatible,
             editing_provider_preset_id: None,
+            editing_provider_has_key: false,
+            expanded_provider_id: None,
+            provider_add_open: false,
+            provider_add_mode: ProviderAddMode::Preset,
+            provider_preset_selected: false,
             provider_preset_filter: ProviderPresetFilter::All,
             fetching_provider_models: false,
-            discovered_models: Vec::new(),
+            fetch_models_modal_open: false,
+            fetch_models_candidates: Vec::new(),
+            fetch_models_picked: HashSet::new(),
+            fetch_models_search_query: String::new(),
+            fetch_models_import_protocol: None,
+            fetch_models_error: None,
+            open_model_protocol_row: None,
+            pending_focus_fetch_search: false,
+            pending_focus_remote_project: false,
+            provider_autosave_seq: 0,
+            provider_autosave_dirty: false,
+            provider_autosave_state: ProviderAutosaveState::Idle,
             active_streams: HashMap::new(),
             stream_cancels: HashMap::new(),
             pending_draft_stream_id: None,
@@ -815,7 +884,8 @@ impl DiveApp {
             provider_name_input,
             api_key_input,
             base_url_input,
-            model_input,
+            provider_model_inputs: Vec::new(),
+            fetch_models_search_input,
             context_window_input,
             max_output_tokens_input,
             acp_command_input,
@@ -942,6 +1012,7 @@ impl Render for DiveApp {
             }
         }
         self.sync_side_browser_state(window, cx);
+        self.ensure_window_focus(window, cx);
         let bg_opacity = if self.settings_open.is_some() {
             1.0 - 0.55 * anim_progress(self.modal_opened_at, 150.0)
         } else if self.new_session_modal_open {
@@ -1023,9 +1094,6 @@ impl Render for DiveApp {
             .when(self.project_menu_open, |el| {
                 el.child(self.render_project_menu_overlay(cx))
             })
-            .when(self.remote_project_modal_open, |el| {
-                el.child(self.render_remote_project_modal(cx))
-            })
             .when(
                 self.workspace_card_popover_open && !self.workspace_card_can_dock(),
                 |el| el.child(self.render_workspace_card_popover_overlay(cx)),
@@ -1047,6 +1115,9 @@ impl Render for DiveApp {
             })
             .when_some(self.settings_open, |el, tab| {
                 el.child(self.render_settings_modal(tab, cx))
+            })
+            .when(self.remote_project_modal_open, |el| {
+                el.child(self.render_remote_project_modal(cx))
             })
             .when_some(self.lightbox_image.clone(), |el, (image, filename)| {
                 el.child(self.render_lightbox_overlay(image, filename, cx))

@@ -1112,13 +1112,13 @@ impl DiveApp {
                                             .text_color(rgb(theme.text_muted))
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|this, _, w, cx| {
+                                                cx.listener(|this, _, _, cx| {
                                                     this.composer_popover = None;
                                                     this.set_settings_open(
                                                         Some(SettingsTab::Providers),
                                                         cx,
                                                     );
-                                                    this.start_custom_provider_form(w, cx);
+                                                    this.open_inline_add_provider(cx);
                                                 }),
                                             )
                                             .child(icon(Icon::Plus, 12.0, theme.text_muted))
@@ -2141,8 +2141,153 @@ impl DiveApp {
             }
         }
 
-        let card = popover_card("project-switcher-popover", 292.0, theme)
+        let active_env_id = self.active_env_id.clone();
+        let active_env_label = self.env_display_name(&active_env_id);
+        let active_env_is_remote = self.is_remote_active();
+        let multi_env = self.env_store.environments.len() > 1;
+
+        let mut env_rows = div().flex().flex_col().gap_0p5();
+        if multi_env {
+            for env in &self.env_store.environments {
+                let is_curr = env.id == active_env_id;
+                let st = self.env_states.get(&env.id);
+                let online = st.is_some_and(|s| s.status.is_connected())
+                    || (is_curr && self.daemon_online);
+                let connecting = st.is_some_and(|s| {
+                    matches!(s.status, crate::environments::EnvConnectionStatus::Connecting)
+                });
+                let dot_col = if online {
+                    theme.success
+                } else if connecting {
+                    theme.warning
+                } else {
+                    theme.text_faint
+                };
+                let label = self.env_display_name(&env.id);
+                let sub = if env.is_local {
+                    "This machine".to_string()
+                } else if online {
+                    "Connected".to_string()
+                } else if connecting {
+                    "Connecting…".to_string()
+                } else if !env.auto_connect {
+                    "Paused · click to connect".to_string()
+                } else {
+                    "Offline".to_string()
+                };
+                let eid_click = env.id.clone();
+                env_rows = env_rows.child(
+                    div()
+                        .id(SharedString::from(format!("env-switch-row-{}", env.id)))
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if is_curr {
+                            rgb(theme.row_active)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| s.bg(rgb(theme.row_hover)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_workspace_environment(eid_click.clone(), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(
+                                    if env.is_local {
+                                        Icon::Laptop
+                                    } else {
+                                        Icon::Server
+                                    },
+                                    13.5,
+                                    if is_curr {
+                                        theme.accent
+                                    } else {
+                                        theme.text_muted
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(if is_curr {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(rgb(theme.text))
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .size(px(5.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(dot_col)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(10.0))
+                                                        .text_color(rgb(theme.text_muted))
+                                                        .child(sub),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .when(is_curr, |el| {
+                            el.child(icon(Icon::Check, 12.5, theme.accent))
+                        }),
+                );
+            }
+        }
+
+        let add_proj_env_id = active_env_id.clone();
+        let add_proj_label = if active_env_is_remote {
+            format!("Add folder on {active_env_label}…")
+        } else {
+            "Add project…".to_string()
+        };
+        let no_proj_sub = if multi_env {
+            format!("Chat without a workspace on {active_env_label}")
+        } else {
+            "Chat without a workspace".to_string()
+        };
+
+        let card = popover_card("project-switcher-popover", 304.0, theme)
             .gap_1()
+            .when(multi_env, |el| {
+                el.child(section_heading("ENVIRONMENT", theme))
+                    .child(env_rows)
+                    .child(divider(theme))
+            })
             .child(
                 div()
                     .id("proj-mode-none")
@@ -2200,7 +2345,7 @@ impl DiveApp {
                                         div()
                                             .text_size(px(10.0))
                                             .text_color(rgb(theme.text_muted))
-                                            .child("Chat without a workspace"),
+                                            .child(no_proj_sub),
                                     ),
                             ),
                     )
@@ -2244,10 +2389,18 @@ impl DiveApp {
                     .text_color(rgb(theme.text))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.open_add_project_picker(cx)),
+                        cx.listener(move |this, _, _, cx| {
+                            this.project_menu_open = false;
+                            this.project_menu_opened_at = None;
+                            if active_env_is_remote {
+                                this.open_remote_project_modal(add_proj_env_id.clone(), cx);
+                            } else {
+                                this.open_add_project_picker(cx);
+                            }
+                        }),
                     )
                     .child(icon(Icon::FolderPlus, 13.5, theme.accent))
-                    .child("Add project..."),
+                    .child(add_proj_label),
             );
 
         let left_px = if self.sidebar_open {

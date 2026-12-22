@@ -252,13 +252,46 @@ impl DiveApp {
         }
     }
 
+    /// Explicitly switch the active workspace environment from the topbar / empty-state /
+    /// project switcher menu. Starts a clean draft session if the currently viewed thread
+    /// belongs to another machine, and refreshes runtime settings + workspace info.
+    pub(super) fn select_workspace_environment(&mut self, env_id: String, cx: &mut Context<Self>) {
+        self.project_menu_open = false;
+        self.project_menu_opened_at = None;
+        if let Some(env) = self.env_store.get(&env_id).cloned()
+            && !env.is_local
+            && !env.auto_connect
+        {
+            self.connect_environment(env_id.clone(), cx);
+        }
+        if self.active_env_id == env_id {
+            cx.notify();
+            return;
+        }
+        if self
+            .active_thread
+            .is_some_and(|tid| self.thread_env_id(tid) != env_id)
+        {
+            self.active_thread = None;
+            self.events.clear();
+            self.loading_thread = None;
+            self.expanded_items.clear();
+            self.expanded_full_items.clear();
+            self.text_selection.clear();
+        }
+        self.switch_workspace_env_context(env_id, cx);
+        self.refresh_from_daemon(cx);
+        self.refresh_workspace_info(cx);
+        cx.notify();
+    }
+
     pub(super) fn select_settings_target_env(&mut self, env_id: String, cx: &mut Context<Self>) {
         if self.env_store.get(&env_id).is_none() {
             return;
         }
+        self.collapse_provider_editors(cx);
         self.settings_target_env_id = env_id.clone();
         self.selected_env_in_settings = env_id.clone();
-        self.discovered_models.clear();
         if let Some(active) = self.settings_target_active_provider() {
             self.load_provider_into_form_silent(&active, cx);
         } else {
@@ -1130,6 +1163,7 @@ impl DiveApp {
         self.new_session_modal_open = false;
         self.remote_project_target_env_id = Some(env_id);
         self.remote_project_modal_open = true;
+        self.pending_focus_remote_project = true;
         self.remote_project_path_input
             .update(cx, |i, cx| i.set_text_silent(String::new(), cx));
         cx.notify();
@@ -1140,11 +1174,14 @@ impl DiveApp {
             return;
         }
         self.remote_project_modal_open = false;
+        self.pending_focus_remote_project = false;
         self.remote_project_target_env_id = None;
         self.remote_project_path_input
             .update(cx, |i, cx| i.clear(w, cx));
         if self.settings_open.is_none() {
             self.focus_prompt(w, cx);
+        } else {
+            w.focus(&self.focus_handle, cx);
         }
         cx.notify();
     }
@@ -1226,7 +1263,7 @@ impl DiveApp {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((toast_name, req)) = self.build_provider_upsert_request(w, cx) else {
+        let Some((toast_name, req)) = self.build_provider_upsert_request(true, w, cx) else {
             return;
         };
         let connected = self.connected_env_ids();
@@ -1234,6 +1271,9 @@ impl DiveApp {
             self.show_toast("No connected servers available.", true, cx);
             return;
         }
+        self.provider_autosave_dirty = false;
+        self.provider_autosave_seq = self.provider_autosave_seq.wrapping_add(1);
+        self.collapse_provider_editors(cx);
         let total = connected.len();
         for env_id in connected {
             let target_id = env_id.clone();

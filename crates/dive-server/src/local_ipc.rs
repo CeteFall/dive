@@ -1,20 +1,144 @@
-use crate::{WhaleDaemon, read_lock, write_lock};
+use crate::{AcpSessionManager, WhaleDaemon, read_lock, write_lock};
+use async_trait::async_trait;
+use chrono::Utc;
 use dive_harness::{
-    CancelSignal, HarnessEngine, ToolRegistry, register_acp_delegate_tool,
-    register_default_tools_with_jobs, register_subagent_tool, register_web_tools,
+    CancelSignal, DEFAULT_HANDOFF_TOKEN_CAP, HarnessEngine, ThreadReadQuery, ToolRegistry,
+    WorktreeHandoffHandler, WorktreeHandoffResult, events_since_context_boundary,
+    extract_historical_items, handoff_byte_cap, is_fresh_context_command, make_fork_delta_summary,
+    prepare_handoff_packet, read_thread_timeline, register_acp_delegate_tool,
+    register_default_tools_with_jobs, register_subagent_tool, register_thread_tools,
+    register_web_tools,
 };
 use dive_llm::{CompletionRequest, ModelProvider};
 use dive_net::WhaleNetwork;
 use dive_proto::{
-    ImageAttachment, InferenceMessage, LocalIpcRequest, LocalIpcResponse, ModelRole,
-    ReasoningEffort, RpcError, SandboxMode, ThreadEvent, ThreadId, ThreadSummary, TurnStreamChunk,
-    WhaleActivity,
+    ContextHandoffDeliveryStatus, ContextHandoffNotice, ContextHandoffStrategy, ImageAttachment,
+    InferenceMessage, LocalIpcRequest, LocalIpcResponse, ModelRole, ProviderSessionBinding,
+    ReasoningEffort, RpcError, SandboxMode, ThreadEvent, ThreadHandoffExport, ThreadId,
+    ThreadSummary, TurnId, TurnStreamChunk, WhaleActivity,
 };
 use dive_sandbox::{LocalProcessSandbox, SandboxPolicy};
 use dive_store::EventStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use uuid::Uuid;
+
+struct DaemonWorktreeHandoffHandler {
+    store: Arc<dyn EventStore>,
+    acp_sessions: Arc<AcpSessionManager>,
+    managed_root: PathBuf,
+}
+
+#[async_trait]
+impl WorktreeHandoffHandler for DaemonWorktreeHandoffHandler {
+    async fn handoff_to_worktree(
+        &self,
+        thread_id: ThreadId,
+        branch: Option<String>,
+        base_ref: Option<String>,
+        continuation_prompt: Option<String>,
+    ) -> Result<WorktreeHandoffResult, String> {
+        let store = self.store.clone();
+        let thread = tokio::task::spawn_blocking(move || store.get_thread(thread_id))
+            .await
+            .map_err(|e| format!("store worker failed: {e}"))?
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("thread `{}` not found", thread_id.0))?;
+
+        if thread.is_isolated_worktree() {
+            return Err(format!(
+                "thread is already attached to isolated worktree `{}`",
+                thread.worktree.as_deref().unwrap_or("")
+            ));
+        }
+        let repo_src = thread
+            .project_root
+            .clone()
+            .or_else(|| thread.worktree.clone())
+            .ok_or_else(|| "thread has no repository workspace attached".to_string())?;
+        let title_hint = thread.title.clone();
+        let mroot = self.managed_root.clone();
+        let repo_path = PathBuf::from(&repo_src);
+
+        let (main_root, info) = run_worktree_op(move || {
+            let main_root = crate::worktree::resolve_main_worktree_root(&repo_path)?;
+            let info = crate::worktree::create_worktree(
+                &main_root,
+                &mroot,
+                branch.as_deref(),
+                base_ref.as_deref(),
+                Some(&title_hint),
+            )?;
+            Ok((main_root.display().to_string(), info))
+        })
+        .await?;
+
+        let wt_path = info.path.clone();
+        let wt_branch = info
+            .branch
+            .clone()
+            .unwrap_or_else(|| "detached".to_string());
+        let proj_root = main_root.clone();
+
+        // Update thread record and record a WorktreeHandoff event.
+        let store2 = self.store.clone();
+        let wt_for_db = wt_path.clone();
+        let proj_for_db = proj_root.clone();
+        let br_for_db = info.branch.clone();
+        let mut summary = format!(
+            "Moved thread into isolated Git worktree `{wt_path}` (branch `{wt_branch}`)."
+        );
+        if let Some(cont) = continuation_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+            summary.push_str(&format!("\n\nContinuation instructions:\n{cont}"));
+        }
+        let summary_clone = summary.clone();
+        tokio::task::spawn_blocking(move || {
+            store2.update_thread_worktree(
+                thread_id,
+                Some(&wt_for_db),
+                Some(&proj_for_db),
+                br_for_db.as_deref(),
+                true,
+            )?;
+            let ev = ThreadEvent::ContextHandoff {
+                thread_id,
+                turn_id: TurnId::new(),
+                handoff_id: Uuid::new_v4(),
+                strategy: ContextHandoffStrategy::WorktreeHandoff,
+                from_provider: None,
+                from_model: None,
+                to_provider: "worktree".into(),
+                to_model: None,
+                source_thread_id: Some(thread_id),
+                reason: Some("worktree_handoff".into()),
+                selected_items: 0,
+                omitted_items: 0,
+                omitted_item_ids: vec![],
+                covered_from_turn: 0,
+                covered_to_turn: 0,
+                delivery_status: ContextHandoffDeliveryStatus::Native,
+                summary: summary_clone,
+                timestamp: Utc::now(),
+            };
+            store2.append_event(thread_id, &ev)?;
+            Ok::<_, dive_store::StoreError>(())
+        })
+        .await
+        .map_err(|e| format!("store worker failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+        // Evict any live ACP sessions anchored to the old repository root so the next ACP turn
+        // launches cleanly in the new worktree with full context handoff.
+        self.acp_sessions.evict_thread(thread_id).await;
+
+        Ok(WorktreeHandoffResult {
+            worktree_path: wt_path,
+            project_root: proj_root,
+            branch: wt_branch,
+        })
+    }
+}
 
 impl WhaleDaemon {
     pub async fn generate_thread_title(
@@ -115,6 +239,18 @@ impl WhaleDaemon {
             let _ = self
                 .run_store(move |s| s.set_thread_snoozed(thread_id, None))
                 .await;
+        }
+
+        // Handle `/clear` / `/fresh` fresh-session context boundary (matches T3 Code `freshContext`).
+        if images.is_empty() && files.is_empty() && is_fresh_context_command(&prompt) {
+            let thread_lock = self.thread_turn_lock(thread_id);
+            let _turn_guard = thread_lock.lock().await;
+            let notice = self.clear_thread_context_inner(thread_id).await?;
+            let _ = tx.send(LocalIpcResponse::StreamChunk {
+                thread_id,
+                chunk: TurnStreamChunk::ContextHandoff(notice),
+            });
+            return Ok("Started a fresh session.".to_string());
         }
 
         let prior_user_msgs = self
@@ -247,6 +383,13 @@ impl WhaleDaemon {
             register_default_tools_with_jobs(&mut registry, self.jobs.clone());
             register_web_tools(&mut registry, llm.clone());
             register_acp_delegate_tool(&mut registry, self.configured_acp_agent_resolver());
+            let wt_handler: Arc<dyn WorktreeHandoffHandler> =
+                Arc::new(DaemonWorktreeHandoffHandler {
+                    store: self.store.clone(),
+                    acp_sessions: self.acp_sessions.clone(),
+                    managed_root: self.managed_worktrees_root(),
+                });
+            register_thread_tools(&mut registry, self.store.clone(), Some(wt_handler));
             let subagents = register_subagent_tool(
                 &mut registry,
                 llm.clone(),
@@ -298,7 +441,7 @@ impl WhaleDaemon {
                     self.store.clone(),
                     registry,
                     crate::build_agent_system_prompt(Some(&root), rules.as_deref()),
-                    active_model,
+                    active_model.clone(),
                 )
                 .with_reasoning_effort(effort)
                 .with_context_window(Some(active_context_window))
@@ -311,14 +454,15 @@ impl WhaleDaemon {
             let llm: Arc<dyn ModelProvider> = read_lock(&self.llm).clone();
             let mut web_registry = ToolRegistry::new();
             register_web_tools(&mut web_registry, llm.clone());
+            register_thread_tools(&mut web_registry, self.store.clone(), None);
             let no_project_harness = Arc::new(
                 HarnessEngine::new(
                     llm,
                     Arc::new(LocalProcessSandbox),
                     self.store.clone(),
                     web_registry,
-                    "You are Dive, a DeepSeek-native coding assistant running in No Project mode (no local workspace directory is attached). Use `web_search` and `web_fetch` when the user asks about external projects, documentation, APIs, or current information.",
-                    active_model,
+                    "You are Dive, a DeepSeek-native coding assistant running in No Project mode (no local workspace directory is attached). Use `web_search` and `web_fetch` when the user asks about external projects, documentation, APIs, or current information. Use `thread_read`, `thread_list`, and `thread_handoff` to inspect or hand off conversation threads.",
+                    active_model.clone(),
                 )
                 .with_reasoning_effort(effort)
                 .with_context_window(Some(active_context_window))
@@ -340,6 +484,194 @@ impl WhaleDaemon {
             thread_lock.lock().await
         };
 
+        // Detect in-session provider OR cross-model-family switch onto Dive Core HTTP (e.g.
+        // ACP → HTTP, HTTP A → HTTP B, or `deepseek-flash` → `gpt-6.3-astra` on a shared gateway)
+        // and persist a first-class ContextHandoff event (plus lightweight `model_switch` notices
+        // for same-family model changes), consistent with T3 Code's timeline model.
+        {
+            let active_pid = active_provider.id.clone();
+            let active_model_clone = active_model.clone();
+            if let Ok((prior_events, bindings)) = self
+                .run_store(move |s| {
+                    Ok((
+                        s.load_events_with_seq(thread_id)?,
+                        s.list_provider_bindings(thread_id)?,
+                    ))
+                })
+                .await
+            {
+                let (boundary_seq, _) = events_since_context_boundary(&prior_events);
+                let latest_binding = bindings
+                    .iter()
+                    .filter(|b| b.last_event_seq > boundary_seq)
+                    .max_by(|a, b| {
+                        a.last_event_seq
+                            .cmp(&b.last_event_seq)
+                            .then_with(|| a.updated_at.cmp(&b.updated_at))
+                    });
+                if let Some(prev) = latest_binding {
+                    let active_protocol = active_provider.protocol_for_model(&active_model_clone);
+                    let protocol_changed = prev.provider_protocol != active_protocol;
+                    let needs_handoff = dive_proto::requires_context_handoff(
+                        &prev.provider_id,
+                        prev.last_model.as_deref(),
+                        &active_pid,
+                        Some(&active_model_clone),
+                    ) || protocol_changed;
+                    let same_family_switch = dive_proto::is_same_family_model_switch(
+                        &prev.provider_id,
+                        prev.last_model.as_deref(),
+                        &active_pid,
+                        Some(&active_model_clone),
+                    ) && !protocol_changed;
+                    if needs_handoff {
+                        let provider_changed = prev.provider_id != active_pid;
+                        let existing_self = provider_changed
+                            .then(|| bindings.iter().find(|b| b.provider_id == active_pid))
+                            .flatten();
+                        let min_seq = existing_self
+                            .filter(|b| {
+                                b.last_event_seq > boundary_seq
+                                    && b.provider_protocol == active_protocol
+                                    && !dive_proto::requires_context_handoff(
+                                        &b.provider_id,
+                                        b.last_model.as_deref(),
+                                        &active_pid,
+                                        Some(&active_model_clone),
+                                    )
+                            })
+                            .map(|b| b.last_event_seq)
+                            .unwrap_or(0);
+                        let strategy = if min_seq > 0 {
+                            ContextHandoffStrategy::DeltaSinceLastSeen
+                        } else {
+                            ContextHandoffStrategy::FullThread
+                        };
+                        let reason_str = if provider_changed {
+                            "provider_switch"
+                        } else if protocol_changed {
+                            "protocol_switch"
+                        } else {
+                            "model_family_switch"
+                        };
+                        let (items, from_turn, to_turn) = extract_historical_items(
+                            &prior_events,
+                            min_seq,
+                            &HashSet::new(),
+                            false,
+                        );
+                        if !items.is_empty() {
+                            let handoff_id = Uuid::new_v4();
+                            let from_desc = match prev.last_model.as_deref() {
+                                Some(m) if !provider_changed => format!("`{m}`"),
+                                Some(m) => format!("`{}` ({m})", prev.provider_id),
+                                None => format!("`{}`", prev.provider_id),
+                            };
+                            let to_desc = if provider_changed {
+                                format!("`{active_pid}` ({active_model_clone})")
+                            } else {
+                                format!("`{active_model_clone}`")
+                            };
+                            let summary = format!(
+                                "Switched from {from_desc} to {to_desc}; replaying {} historical items natively from Dive store with sanitized reasoning boundaries (turns {from_turn}-{to_turn}).",
+                                items.len()
+                            );
+                            let notice = ContextHandoffNotice {
+                                handoff_id,
+                                strategy,
+                                from_provider: Some(prev.provider_id.clone()),
+                                from_model: prev.last_model.clone(),
+                                to_provider: active_pid.clone(),
+                                to_model: Some(active_model_clone.clone()),
+                                reason: Some(reason_str.into()),
+                                selected_items: items.len(),
+                                omitted_items: 0,
+                                covered_from_turn: from_turn,
+                                covered_to_turn: to_turn,
+                                summary: summary.clone(),
+                            };
+                            let _ = tx.send(LocalIpcResponse::StreamChunk {
+                                thread_id,
+                                chunk: TurnStreamChunk::ContextHandoff(notice),
+                            });
+                            let handoff_ev = ThreadEvent::ContextHandoff {
+                                thread_id,
+                                turn_id: TurnId::new(),
+                                handoff_id,
+                                strategy,
+                                from_provider: Some(prev.provider_id.clone()),
+                                from_model: prev.last_model.clone(),
+                                to_provider: active_pid,
+                                to_model: Some(active_model_clone),
+                                source_thread_id: Some(thread_id),
+                                reason: Some(reason_str.into()),
+                                selected_items: items.len(),
+                                omitted_items: 0,
+                                omitted_item_ids: vec![],
+                                covered_from_turn: from_turn,
+                                covered_to_turn: to_turn,
+                                delivery_status: ContextHandoffDeliveryStatus::Native,
+                                summary,
+                                timestamp: Utc::now(),
+                            };
+                            let _ = self
+                                .run_store(move |s| {
+                                    s.append_event(thread_id, &handoff_ev).map(|_| ())
+                                })
+                                .await;
+                        }
+                    } else if same_family_switch {
+                        let handoff_id = Uuid::new_v4();
+                        let prev_m = prev.last_model.clone().unwrap_or_default();
+                        let summary = format!(
+                            "Switched model from `{prev_m}` to `{active_model_clone}` on `{active_pid}`."
+                        );
+                        let notice = ContextHandoffNotice {
+                            handoff_id,
+                            strategy: ContextHandoffStrategy::DeltaSinceLastSeen,
+                            from_provider: Some(prev.provider_id.clone()),
+                            from_model: prev.last_model.clone(),
+                            to_provider: active_pid.clone(),
+                            to_model: Some(active_model_clone.clone()),
+                            reason: Some("model_switch".into()),
+                            selected_items: 0,
+                            omitted_items: 0,
+                            covered_from_turn: 0,
+                            covered_to_turn: 0,
+                            summary: summary.clone(),
+                        };
+                        let _ = tx.send(LocalIpcResponse::StreamChunk {
+                            thread_id,
+                            chunk: TurnStreamChunk::ContextHandoff(notice),
+                        });
+                        let handoff_ev = ThreadEvent::ContextHandoff {
+                            thread_id,
+                            turn_id: TurnId::new(),
+                            handoff_id,
+                            strategy: ContextHandoffStrategy::DeltaSinceLastSeen,
+                            from_provider: Some(prev.provider_id.clone()),
+                            from_model: prev.last_model.clone(),
+                            to_provider: active_pid,
+                            to_model: Some(active_model_clone),
+                            source_thread_id: Some(thread_id),
+                            reason: Some("model_switch".into()),
+                            selected_items: 0,
+                            omitted_items: 0,
+                            omitted_item_ids: vec![],
+                            covered_from_turn: 0,
+                            covered_to_turn: 0,
+                            delivery_status: ContextHandoffDeliveryStatus::Native,
+                            summary,
+                            timestamp: Utc::now(),
+                        };
+                        let _ = self
+                            .run_store(move |s| s.append_event(thread_id, &handoff_ev).map(|_| ()))
+                            .await;
+                    }
+                }
+            }
+        }
+
         let tx_chunks = tx.clone();
         let res = harness
             .run_turn_cancellable(
@@ -357,6 +689,40 @@ impl WhaleDaemon {
             )
             .await
             .map_err(|e| e.to_string());
+
+        // Persist Dive Core HTTP provider binding so switching from HTTP → ACP (or HTTP A → HTTP B
+        // → HTTP A) tracks exact last seen event sequence & source provider metadata.
+        {
+            let pid = active_provider.id.clone();
+            let proto = active_provider.protocol_for_model(&active_model);
+            let model_used = active_model.clone();
+            let succeeded = res.is_ok();
+            let _ = self
+                .run_store(move |s| {
+                    let evs = s.load_events_with_seq(thread_id)?;
+                    let max_seq = evs.last().map(|(seq, _)| *seq).unwrap_or(0);
+                    let turn_count = evs
+                        .iter()
+                        .filter(|(_, e)| matches!(e, ThreadEvent::UserMessage { .. }))
+                        .count() as u64;
+                    let binding = ProviderSessionBinding {
+                        thread_id,
+                        provider_id: pid,
+                        provider_protocol: proto,
+                        native_session_id: None,
+                        last_model: Some(model_used),
+                        last_event_seq: max_seq,
+                        last_turn_ordinal: turn_count,
+                        delivery_status: ContextHandoffDeliveryStatus::Native,
+                        delivered_item_ids: vec![],
+                        omitted_item_ids: vec![],
+                        errored: !succeeded,
+                        updated_at: Utc::now(),
+                    };
+                    s.upsert_provider_binding(&binding)
+                })
+                .await;
+        }
         if let Ok(mut map) = self.active_subagents.lock()
             && let Some(subs) = map.remove(&thread_id)
         {
@@ -372,6 +738,56 @@ impl WhaleDaemon {
             }
         }
         res
+    }
+
+    async fn clear_thread_context_inner(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<ContextHandoffNotice, String> {
+        self.acp_sessions.evict_thread(thread_id).await;
+        let handoff_id = Uuid::new_v4();
+        let summary = "Started a fresh session. Earlier conversation context will not be carried forward.".to_string();
+        let notice = ContextHandoffNotice {
+            handoff_id,
+            strategy: ContextHandoffStrategy::FreshContext,
+            from_provider: None,
+            from_model: None,
+            to_provider: "fresh".into(),
+            to_model: None,
+            reason: Some("fresh_session".into()),
+            selected_items: 0,
+            omitted_items: 0,
+            covered_from_turn: 0,
+            covered_to_turn: 0,
+            summary: summary.clone(),
+        };
+        let ev = ThreadEvent::ContextHandoff {
+            thread_id,
+            turn_id: TurnId::new(),
+            handoff_id,
+            strategy: ContextHandoffStrategy::FreshContext,
+            from_provider: None,
+            from_model: None,
+            to_provider: "fresh".into(),
+            to_model: None,
+            source_thread_id: Some(thread_id),
+            reason: Some("fresh_session".into()),
+            selected_items: 0,
+            omitted_items: 0,
+            omitted_item_ids: vec![],
+            covered_from_turn: 0,
+            covered_to_turn: 0,
+            delivery_status: ContextHandoffDeliveryStatus::Native,
+            summary,
+            timestamp: Utc::now(),
+        };
+        self.run_store(move |s| {
+            s.delete_provider_bindings(thread_id)?;
+            s.append_event(thread_id, &ev)?;
+            Ok(())
+        })
+        .await?;
+        Ok(notice)
     }
 
     /// Handle a trusted local control-plane IPC command from `dive-cli` or `dive-ui`.
@@ -503,7 +919,10 @@ impl WhaleDaemon {
                             shared_in_ocean,
                             pinned: false,
                             archived: false,
+                            parent_thread_id: None,
                             snoozed_until: None,
+                            last_provider_id: None,
+                            last_model: None,
                             created_at: now,
                             updated_at: now,
                         };
@@ -557,6 +976,234 @@ impl WhaleDaemon {
                 .run_store(move |s| s.duplicate_thread(thread_id))
                 .await
                 .map_or_else(store_err, LocalIpcResponse::ThreadCreated),
+            LocalIpcRequest::ForkThread {
+                thread_id,
+                title,
+                up_to_event_index,
+            } => self
+                .run_store(move |s| s.fork_thread(thread_id, title.as_deref(), up_to_event_index))
+                .await
+                .map_or_else(store_err, LocalIpcResponse::ThreadCreated),
+            LocalIpcRequest::MergeBackThread {
+                source_thread_id,
+                target_thread_id,
+            } => {
+                let res = self
+                    .run_store(move |s| {
+                        let source = s
+                            .get_thread(source_thread_id)?
+                            .ok_or(dive_store::StoreError::ThreadNotFound(source_thread_id))?;
+                        let target_id = target_thread_id
+                            .or(source.parent_thread_id)
+                            .ok_or(dive_store::StoreError::ThreadNotFound(source_thread_id))?;
+                        let target = s
+                            .get_thread(target_id)?
+                            .ok_or(dive_store::StoreError::ThreadNotFound(target_id))?;
+                        let evs = s.load_events_with_seq(source_thread_id)?;
+                        let summary = make_fork_delta_summary(source_thread_id, target_id, &evs);
+                        let ev = ThreadEvent::ContextHandoff {
+                            thread_id: target_id,
+                            turn_id: TurnId::new(),
+                            handoff_id: Uuid::new_v4(),
+                            strategy: ContextHandoffStrategy::ForkDelta,
+                            from_provider: None,
+                            from_model: None,
+                            to_provider: "parent".into(),
+                            to_model: None,
+                            source_thread_id: Some(source_thread_id),
+                            reason: Some("merge_back".into()),
+                            selected_items: evs.len(),
+                            omitted_items: 0,
+                            omitted_item_ids: vec![],
+                            covered_from_turn: 1,
+                            covered_to_turn: 1,
+                            delivery_status: ContextHandoffDeliveryStatus::Pending,
+                            summary,
+                            timestamp: Utc::now(),
+                        };
+                        s.append_event(target_id, &ev)?;
+                        Ok(target)
+                    })
+                    .await;
+                res.map_or_else(store_err, LocalIpcResponse::ThreadUpdated)
+            }
+            LocalIpcRequest::ClearThreadContext { thread_id } => {
+                match self.clear_thread_context_inner(thread_id).await {
+                    Ok(_) => LocalIpcResponse::Ok,
+                    Err(m) => err_resp("HANDOFF_ERROR", m),
+                }
+            }
+            LocalIpcRequest::ReadThread {
+                thread_id,
+                view,
+                item_id,
+                after_position,
+                before_position,
+                limit,
+                max_chars_per_item,
+                text_offset,
+            } => {
+                let query = ThreadReadQuery {
+                    view,
+                    item_id,
+                    after_position,
+                    before_position,
+                    limit,
+                    max_chars_per_item,
+                    text_offset,
+                };
+                let res = self
+                    .run_store(move |s| {
+                        let thread = s
+                            .get_thread(thread_id)?
+                            .ok_or(dive_store::StoreError::ThreadNotFound(thread_id))?;
+                        let events = s.load_events_with_seq(thread_id)?;
+                        Ok(read_thread_timeline(thread, &events, &query))
+                    })
+                    .await;
+                res.map_or_else(store_err, LocalIpcResponse::ThreadRead)
+            }
+            LocalIpcRequest::ExportThreadHandoff {
+                thread_id,
+                continuation_prompt,
+            } => {
+                let res = self
+                    .run_store(move |s| {
+                        let thread = s
+                            .get_thread(thread_id)?
+                            .ok_or(dive_store::StoreError::ThreadNotFound(thread_id))?;
+                        let seq_events = s.load_events_with_seq(thread_id)?;
+                        let byte_cap = handoff_byte_cap(DEFAULT_HANDOFF_TOKEN_CAP);
+                        let pkt = prepare_handoff_packet(
+                            thread_id,
+                            &seq_events,
+                            ContextHandoffStrategy::ImportedContext,
+                            0,
+                            &HashSet::new(),
+                            0,
+                            &[],
+                            byte_cap,
+                            continuation_prompt.as_deref(),
+                        )
+                        .ok()
+                        .flatten();
+                        let events = seq_events.into_iter().map(|(_, ev)| ev).collect();
+                        let (handoff_summary, selected_items, omitted_items, omitted_item_ids) =
+                            match pkt {
+                                Some(p) => (
+                                    p.rendered_context,
+                                    p.selected_items,
+                                    p.omitted_items,
+                                    p.omitted_item_ids,
+                                ),
+                                None => (
+                                    "Empty thread export.".to_string(),
+                                    0,
+                                    0,
+                                    Vec::new(),
+                                ),
+                            };
+                        Ok(ThreadHandoffExport {
+                            source_thread_id: thread_id,
+                            title: thread.title,
+                            worktree: thread.worktree,
+                            project_root: thread.project_root,
+                            worktree_branch: thread.worktree_branch,
+                            events,
+                            handoff_summary,
+                            continuation_prompt,
+                            selected_items,
+                            omitted_items,
+                            omitted_item_ids,
+                            exported_at: Utc::now(),
+                        })
+                    })
+                    .await;
+                res.map_or_else(store_err, LocalIpcResponse::ThreadHandoffExported)
+            }
+            LocalIpcRequest::ImportThread {
+                export,
+                worktree,
+                project_root,
+                source_label,
+            } => {
+                let res = self
+                    .run_store(move |s| {
+                        let new_id = ThreadId::new();
+                        let now = Utc::now();
+                        let summary = ThreadSummary {
+                            id: new_id,
+                            title: export.title.clone(),
+                            worktree: worktree.or(export.worktree.clone()),
+                            project_root: project_root.or(export.project_root.clone()),
+                            worktree_branch: export.worktree_branch.clone(),
+                            managed_worktree: false,
+                            shared_in_ocean: false,
+                            pinned: false,
+                            archived: false,
+                            parent_thread_id: Some(export.source_thread_id),
+                            snoozed_until: None,
+                            last_provider_id: None,
+                            last_model: None,
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        s.upsert_thread(&summary)?;
+                        for mut ev in export.events {
+                            match &mut ev {
+                                ThreadEvent::UserMessage { thread_id, .. }
+                                | ThreadEvent::AssistantMessage { thread_id, .. }
+                                | ThreadEvent::ToolInvoked { thread_id, .. }
+                                | ThreadEvent::ToolCompleted { thread_id, .. }
+                                | ThreadEvent::Compacted { thread_id, .. }
+                                | ThreadEvent::SubagentUpdated { thread_id, .. }
+                                | ThreadEvent::ContextHandoff { thread_id, .. } => {
+                                    *thread_id = new_id;
+                                }
+                            }
+                            s.append_event(new_id, &ev)?;
+                        }
+                        let mut import_note = format!(
+                            "Imported conversation context from thread {}{}.",
+                            export.source_thread_id.0,
+                            source_label
+                                .as_deref()
+                                .map(|l| format!(" ({l})"))
+                                .unwrap_or_default()
+                        );
+                        if let Some(cont) = export
+                            .continuation_prompt
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            import_note.push_str(&format!("\n\nContinuation instructions:\n{cont}"));
+                        }
+                        let handoff_ev = ThreadEvent::ContextHandoff {
+                            thread_id: new_id,
+                            turn_id: TurnId::new(),
+                            handoff_id: Uuid::new_v4(),
+                            strategy: ContextHandoffStrategy::ImportedContext,
+                            from_provider: source_label,
+                            from_model: None,
+                            to_provider: "local".into(),
+                            to_model: None,
+                            source_thread_id: Some(export.source_thread_id),
+                            reason: Some("imported_thread".into()),
+                            selected_items: export.selected_items,
+                            omitted_items: export.omitted_items,
+                            omitted_item_ids: export.omitted_item_ids,
+                            covered_from_turn: 1,
+                            covered_to_turn: 1,
+                            delivery_status: ContextHandoffDeliveryStatus::Native,
+                            summary: import_note,
+                            timestamp: now,
+                        };
+                        s.append_event(new_id, &handoff_ev)?;
+                        Ok(summary)
+                    })
+                    .await;
+                res.map_or_else(store_err, LocalIpcResponse::ThreadCreated)
+            }
             LocalIpcRequest::DeleteThread {
                 thread_id,
                 remove_worktree,
@@ -719,6 +1366,7 @@ impl WhaleDaemon {
                 base_url,
                 api_key,
                 models,
+                model_protocols,
                 preset_id,
                 context_window,
                 max_output_tokens,
@@ -737,6 +1385,7 @@ impl WhaleDaemon {
                     base_url,
                     api_key,
                     models,
+                    model_protocols,
                     preset_id,
                     context_window,
                     max_output_tokens,
